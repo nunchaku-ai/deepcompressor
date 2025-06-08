@@ -5,6 +5,8 @@ import pprint
 import traceback
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from diffusers import DiffusionPipeline
 
 from deepcompressor.app.llm.nn.patch import patch_attention, patch_gemma_rms_norm
@@ -24,36 +26,39 @@ from .quant import (
 __all__ = ["ptq"]
 
 
-def ptq(  # noqa: C901
+def ptq(
     model: DiffusionModelStruct,
-    config: DiffusionQuantConfig,
-    cache: DiffusionPtqCacheConfig | None = None,
+    config: DiffusionPtqConfig,
+    cache: tp.Optional[DiffusionQuantCacheConfig] = None,
     load_dirpath: str = "",
     save_dirpath: str = "",
     copy_on_save: bool = False,
     save_model: bool = False,
+    num_gpus: int = 1,  # Add parameter for number of GPUs
 ) -> DiffusionModelStruct:
     """Post-training quantization of a diffusion model.
 
     Args:
         model (`DiffusionModelStruct`):
-            The diffusion model.
-        config (`DiffusionQuantConfig`):
+            The diffusion model structure.
+        config (`DiffusionPtqConfig`):
             The diffusion model post-training quantization configuration.
-        cache (`DiffusionPtqCacheConfig`, *optional*, defaults to `None`):
-            The diffusion model quantization cache path configuration.
+        cache (`DiffusionQuantCacheConfig`, *optional*, defaults to `None`):
+            The cache configuration for quantization.
         load_dirpath (`str`, *optional*, defaults to `""`):
-            The directory path to load the quantization checkpoint.
+            Path to load precomputed quantization parameters.
         save_dirpath (`str`, *optional*, defaults to `""`):
-            The directory path to save the quantization checkpoint.
+            Path to save quantization parameters.
         copy_on_save (`bool`, *optional*, defaults to `False`):
-            Whether to copy the cache to the save directory.
+            Whether to copy files when saving.
         save_model (`bool`, *optional*, defaults to `False`):
-            Whether to save the quantized model checkpoint.
+            Whether to save the quantized model.
+        num_gpus (`int`, *optional*, defaults to `1`):
+            Number of GPUs to use for distributed execution.
 
     Returns:
         `DiffusionModelStruct`:
-            The quantized diffusion model.
+            The quantized diffusion model structure.
     """
     logger = tools.logging.getLogger(__name__)
     if not isinstance(model, DiffusionModelStruct):
@@ -111,166 +116,202 @@ def ptq(  # noqa: C901
         gc.collect()
         torch.cuda.empty_cache()
 
-    # region smooth quantization
-    if quant and config.enabled_smooth:
-        logger.info("* Smoothing model for quantization")
-        tools.logging.Formatter.indent_inc()
-        load_from = ""
-        if load_path and os.path.exists(load_path.smooth):
-            load_from = load_path.smooth
-        elif cache and cache.path.smooth and os.path.exists(cache.path.smooth):
-            load_from = cache.path.smooth
-        if load_from:
-            logger.info(f"- Loading smooth scales from {load_from}")
-            smooth_cache = torch.load(load_from)
-            smooth_diffusion(model, config, smooth_cache=smooth_cache)
-        else:
-            logger.info("- Generating smooth scales")
-            smooth_cache = smooth_diffusion(model, config)
-            if cache and cache.path.smooth:
-                logger.info(f"- Saving smooth scales to {cache.path.smooth}")
-                os.makedirs(cache.dirpath.smooth, exist_ok=True)
-                torch.save(smooth_cache, cache.path.smooth)
-                load_from = cache.path.smooth
-        if save_path:
-            if not copy_on_save and load_from:
-                logger.info(f"- Linking smooth scales to {save_path.smooth}")
-                os.symlink(os.path.relpath(load_from, save_dirpath), save_path.smooth)
-            else:
-                logger.info(f"- Saving smooth scales to {save_path.smooth}")
-                torch.save(smooth_cache, save_path.smooth)
-        del smooth_cache
-        tools.logging.Formatter.indent_dec()
-        gc.collect()
-        torch.cuda.empty_cache()
-    # endregion
-    # region collect original state dict
-    if config.needs_acts_quantizer_cache:
-        if load_path and os.path.exists(load_path.acts):
-            orig_state_dict = None
-        elif cache and cache.path.acts and os.path.exists(cache.path.acts):
-            orig_state_dict = None
-        else:
-            orig_state_dict: dict[str, torch.Tensor] = {
-                name: param.detach().clone() for name, param in model.module.named_parameters() if param.ndim > 1
-            }
+    # Initialize distributed training if using multiple GPUs
+    if num_gpus > 1:
+        dist.init_process_group(backend='nccl')
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        
+        # Move model to GPU and wrap with DistributedDataParallel
+        device = rank % torch.cuda.device_count()
+        torch.cuda.set_device(device)
+        model = model.to(device)
+        model = DDP(model, device_ids=[device])
     else:
-        orig_state_dict = None
-    # endregion
-    if load_model:
-        logger.info(f"* Loading model checkpoint from {load_model_path}")
-        load_diffusion_weights_state_dict(
-            model,
-            config,
-            state_dict=torch.load(load_model_path),
-            branch_state_dict=torch.load(load_path.branch) if os.path.exists(load_path.branch) else None,
-        )
-        gc.collect()
-        torch.cuda.empty_cache()
-    elif quant_wgts:
-        logger.info("* Quantizing weights")
-        tools.logging.Formatter.indent_inc()
-        quantizer_state_dict, quantizer_load_from = None, ""
-        if load_path and os.path.exists(load_path.wgts):
-            quantizer_load_from = load_path.wgts
-        elif cache and cache.path.wgts and os.path.exists(cache.path.wgts):
-            quantizer_load_from = cache.path.wgts
-        if quantizer_load_from:
-            logger.info(f"- Loading weight settings from {quantizer_load_from}")
-            quantizer_state_dict = torch.load(quantizer_load_from)
-        branch_state_dict, branch_load_from = None, ""
-        if load_path and os.path.exists(load_path.branch):
-            branch_load_from = load_path.branch
-        elif cache and cache.path.branch and os.path.exists(cache.path.branch):
-            branch_load_from = cache.path.branch
-        if branch_load_from:
-            logger.info(f"- Loading branch settings from {branch_load_from}")
-            branch_state_dict = torch.load(branch_load_from)
-        if not quantizer_load_from:
-            logger.info("- Generating weight settings")
-        if not branch_load_from:
-            logger.info("- Generating branch settings")
-        quantizer_state_dict, branch_state_dict, scale_state_dict = quantize_diffusion_weights(
-            model,
-            config,
-            quantizer_state_dict=quantizer_state_dict,
-            branch_state_dict=branch_state_dict,
-            return_with_scale_state_dict=bool(save_dirpath),
-        )
-        if not quantizer_load_from and cache and cache.dirpath.wgts:
-            logger.info(f"- Saving weight settings to {cache.path.wgts}")
-            os.makedirs(cache.dirpath.wgts, exist_ok=True)
-            torch.save(quantizer_state_dict, cache.path.wgts)
-            quantizer_load_from = cache.path.wgts
-        if not branch_load_from and cache and cache.dirpath.branch:
-            logger.info(f"- Saving branch settings to {cache.path.branch}")
-            os.makedirs(cache.dirpath.branch, exist_ok=True)
-            torch.save(branch_state_dict, cache.path.branch)
-            branch_load_from = cache.path.branch
-        if save_path:
-            if not copy_on_save and quantizer_load_from:
-                logger.info(f"- Linking weight settings to {save_path.wgts}")
-                os.symlink(os.path.relpath(quantizer_load_from, save_dirpath), save_path.wgts)
-            else:
-                logger.info(f"- Saving weight settings to {save_path.wgts}")
-                torch.save(quantizer_state_dict, save_path.wgts)
-            if not copy_on_save and branch_load_from:
-                logger.info(f"- Linking branch settings to {save_path.branch}")
-                os.symlink(os.path.relpath(branch_load_from, save_dirpath), save_path.branch)
-            else:
-                logger.info(f"- Saving branch settings to {save_path.branch}")
-                torch.save(branch_state_dict, save_path.branch)
-        if save_model:
-            logger.info(f"- Saving model to {save_dirpath}")
-            torch.save(scale_state_dict, os.path.join(save_dirpath, "scale.pt"))
-            torch.save(model.module.state_dict(), os.path.join(save_dirpath, "model.pt"))
-        del quantizer_state_dict, branch_state_dict, scale_state_dict
-        tools.logging.Formatter.indent_dec()
-        gc.collect()
-        torch.cuda.empty_cache()
-    if quant_acts:
-        logger.info("  * Quantizing activations")
-        tools.logging.Formatter.indent_inc()
-        if config.needs_acts_quantizer_cache:
+        # Single GPU or CPU execution
+        device = 0
+        model = model.to(device)
+    
+    try:
+        # region smooth quantization
+        if quant and config.enabled_smooth:
+            logger.info("* Smoothing model for quantization")
+            tools.logging.Formatter.indent_inc()
             load_from = ""
-            if load_path and os.path.exists(load_path.acts):
-                load_from = load_path.acts
-            elif cache and cache.path.acts and os.path.exists(cache.path.acts):
-                load_from = cache.path.acts
+            if load_path and os.path.exists(load_path.smooth):
+                load_from = load_path.smooth
+            elif cache and cache.path.smooth and os.path.exists(cache.path.smooth):
+                load_from = cache.path.smooth
             if load_from:
-                logger.info(f"- Loading activation settings from {load_from}")
-                quantizer_state_dict = torch.load(load_from)
-                quantize_diffusion_activations(
-                    model, config, quantizer_state_dict=quantizer_state_dict, orig_state_dict=orig_state_dict
-                )
+                logger.info(f"- Loading smooth scales from {load_from}")
+                smooth_cache = torch.load(load_from)
+                smooth_diffusion(model, config, smooth_cache=smooth_cache)
             else:
-                logger.info("- Generating activation settings")
-                quantizer_state_dict = quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
-                if cache and cache.dirpath.acts and quantizer_state_dict is not None:
-                    logger.info(f"- Saving activation settings to {cache.path.acts}")
-                    os.makedirs(cache.dirpath.acts, exist_ok=True)
-                    torch.save(quantizer_state_dict, cache.path.acts)
-                load_from = cache.path.acts
-            if save_dirpath:
+                logger.info("- Generating smooth scales")
+                smooth_cache = smooth_diffusion(model, config)
+                if cache and cache.path.smooth:
+                    logger.info(f"- Saving smooth scales to {cache.path.smooth}")
+                    os.makedirs(cache.dirpath.smooth, exist_ok=True)
+                    torch.save(smooth_cache, cache.path.smooth)
+                    load_from = cache.path.smooth
+            if save_path:
                 if not copy_on_save and load_from:
-                    logger.info(f"- Linking activation quantizer settings to {save_path.acts}")
-                    os.symlink(os.path.relpath(load_from, save_dirpath), save_path.acts)
+                    logger.info(f"- Linking smooth scales to {save_path.smooth}")
+                    os.symlink(os.path.relpath(load_from, save_dirpath), save_path.smooth)
                 else:
-                    logger.info(f"- Saving activation quantizer settings to {save_path.acts}")
-                    torch.save(quantizer_state_dict, save_path.acts)
-            del quantizer_state_dict
+                    logger.info(f"- Saving smooth scales to {save_path.smooth}")
+                    torch.save(smooth_cache, save_path.smooth)
+            del smooth_cache
+            tools.logging.Formatter.indent_dec()
+            gc.collect()
+            torch.cuda.empty_cache()
+        # endregion
+        # region collect original state dict
+        if config.needs_acts_quantizer_cache:
+            if load_path and os.path.exists(load_path.acts):
+                orig_state_dict = None
+            elif cache and cache.path.acts and os.path.exists(cache.path.acts):
+                orig_state_dict = None
+            else:
+                orig_state_dict: dict[str, torch.Tensor] = {
+                    name: param.detach().clone() for name, param in model.module.named_parameters() if param.ndim > 1
+                }
         else:
-            logger.info("- No need to generate/load activation quantizer settings")
-            quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
-        tools.logging.Formatter.indent_dec()
-        del orig_state_dict
-        gc.collect()
-        torch.cuda.empty_cache()
+            orig_state_dict = None
+        # endregion
+        if load_model:
+            logger.info(f"* Loading model checkpoint from {load_model_path}")
+            load_diffusion_weights_state_dict(
+                model,
+                config,
+                state_dict=torch.load(load_model_path),
+                branch_state_dict=torch.load(load_path.branch) if os.path.exists(load_path.branch) else None,
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+        elif quant_wgts:
+            logger.info("* Quantizing weights")
+            tools.logging.Formatter.indent_inc()
+            quantizer_state_dict, quantizer_load_from = None, ""
+            if load_path and os.path.exists(load_path.wgts):
+                quantizer_load_from = load_path.wgts
+            elif cache and cache.path.wgts and os.path.exists(cache.path.wgts):
+                quantizer_load_from = cache.path.wgts
+            if quantizer_load_from:
+                logger.info(f"- Loading weight settings from {quantizer_load_from}")
+                quantizer_state_dict = torch.load(quantizer_load_from)
+            branch_state_dict, branch_load_from = None, ""
+            if load_path and os.path.exists(load_path.branch):
+                branch_load_from = load_path.branch
+            elif cache and cache.path.branch and os.path.exists(cache.path.branch):
+                branch_load_from = cache.path.branch
+            if branch_load_from:
+                logger.info(f"- Loading branch settings from {branch_load_from}")
+                branch_state_dict = torch.load(branch_load_from)
+            if not quantizer_load_from:
+                logger.info("- Generating weight settings")
+            if not branch_load_from:
+                logger.info("- Generating branch settings")
+            quantizer_state_dict, branch_state_dict, scale_state_dict = quantize_diffusion_weights(
+                model,
+                config,
+                quantizer_state_dict=quantizer_state_dict,
+                branch_state_dict=branch_state_dict,
+                return_with_scale_state_dict=bool(save_dirpath),
+            )
+            if not quantizer_load_from and cache and cache.dirpath.wgts:
+                logger.info(f"- Saving weight settings to {cache.path.wgts}")
+                os.makedirs(cache.dirpath.wgts, exist_ok=True)
+                torch.save(quantizer_state_dict, cache.path.wgts)
+                quantizer_load_from = cache.path.wgts
+            if not branch_load_from and cache and cache.dirpath.branch:
+                logger.info(f"- Saving branch settings to {cache.path.branch}")
+                os.makedirs(cache.dirpath.branch, exist_ok=True)
+                torch.save(branch_state_dict, cache.path.branch)
+                branch_load_from = cache.path.branch
+            if save_path:
+                if not copy_on_save and quantizer_load_from:
+                    logger.info(f"- Linking weight settings to {save_path.wgts}")
+                    os.symlink(os.path.relpath(quantizer_load_from, save_dirpath), save_path.wgts)
+                else:
+                    logger.info(f"- Saving weight settings to {save_path.wgts}")
+                    torch.save(quantizer_state_dict, save_path.wgts)
+                if not copy_on_save and branch_load_from:
+                    logger.info(f"- Linking branch settings to {save_path.branch}")
+                    os.symlink(os.path.relpath(branch_load_from, save_dirpath), save_path.branch)
+                else:
+                    logger.info(f"- Saving branch settings to {save_path.branch}")
+                    torch.save(branch_state_dict, save_path.branch)
+            if save_model:
+                logger.info(f"- Saving model to {save_dirpath}")
+                torch.save(scale_state_dict, os.path.join(save_dirpath, "scale.pt"))
+                
+                # Save only the model state dict from the main process in distributed mode
+                if num_gpus > 1:
+                    if dist.get_rank() == 0:
+                        torch.save(model.module.state_dict(), os.path.join(save_dirpath, "model.pt"))
+                else:
+                    torch.save(model.state_dict(), os.path.join(save_dirpath, "model.pt"))
+                    
+            del quantizer_state_dict, branch_state_dict, scale_state_dict
+            tools.logging.Formatter.indent_dec()
+            gc.collect()
+            torch.cuda.empty_cache()
+        if quant_acts:
+            logger.info("  * Quantizing activations")
+            tools.logging.Formatter.indent_inc()
+            if config.needs_acts_quantizer_cache:
+                load_from = ""
+                if load_path and os.path.exists(load_path.acts):
+                    load_from = load_path.acts
+                elif cache and cache.path.acts and os.path.exists(cache.path.acts):
+                    load_from = cache.path.acts
+                if load_from:
+                    logger.info(f"- Loading activation settings from {load_from}")
+                    quantizer_state_dict = torch.load(load_from)
+                    quantize_diffusion_activations(
+                        model, config, quantizer_state_dict=quantizer_state_dict, orig_state_dict=orig_state_dict
+                    )
+                else:
+                    logger.info("- Generating activation settings")
+                    quantizer_state_dict = quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
+                    if cache and cache.dirpath.acts and quantizer_state_dict is not None:
+                        logger.info(f"- Saving activation settings to {cache.path.acts}")
+                        os.makedirs(cache.dirpath.acts, exist_ok=True)
+                        torch.save(quantizer_state_dict, cache.path.acts)
+                    load_from = cache.path.acts
+                if save_dirpath:
+                    if not copy_on_save and load_from:
+                        logger.info(f"- Linking activation quantizer settings to {save_path.acts}")
+                        os.symlink(os.path.relpath(load_from, save_dirpath), save_path.acts)
+                    else:
+                        logger.info(f"- Saving activation quantizer settings to {save_path.acts}")
+                        torch.save(quantizer_state_dict, save_path.acts)
+                del quantizer_state_dict
+            else:
+                logger.info("- No need to generate/load activation quantizer settings")
+                quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
+            tools.logging.Formatter.indent_dec()
+            del orig_state_dict
+            gc.collect()
+            torch.cuda.empty_cache()
+    finally:
+        # Clean up distributed training resources
+        if num_gpus > 1:
+            dist.destroy_process_group()
     return model
 
 
-def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG) -> DiffusionPipeline:
+def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG, num_gpus: int = 1) -> DiffusionPipeline:
     """Post-training quantization of a diffusion model.
+
+    Args:
+        config (`DiffusionPtqRunConfig`):
+            The diffusion model post-training quantization configuration.
+        logging_level (`int`, *optional*, defaults to `logging.DEBUG`):
+            The logging level.
+        num_gpus (`int`, *optional*, defaults to `1`):
+            Number of GPUs to use for distributed execution.
 
     Args:
         config (`DiffusionPtqRunConfig`):
@@ -319,6 +360,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             save_dirpath=save_dirpath,
             copy_on_save=config.copy_on_save,
             save_model=save_model,
+            num_gpus=num_gpus,
         )
     if config.pipeline.lora is not None:
         load_from = ""
@@ -373,7 +415,10 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
 
 
 if __name__ == "__main__":
-    config, _, unused_cfgs, unused_args, unknown_args = DiffusionPtqRunConfig.get_parser().parse_known_args()
+    import argparse
+    parser = DiffusionPtqRunConfig.get_parser()
+    parser.add_argument("--num-gpus", type=int, default=1, help="Number of GPUs to use for distributed execution")
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args()
     assert isinstance(config, DiffusionPtqRunConfig)
     if len(unused_cfgs) > 0:
         tools.logging.warning(f"Unused configurations: {unused_cfgs}")
@@ -381,7 +426,7 @@ if __name__ == "__main__":
         tools.logging.warning(f"Unused arguments: {unused_args}")
     assert len(unknown_args) == 0, f"Unknown arguments: {unknown_args}"
     try:
-        main(config, logging_level=tools.logging.DEBUG)
+        main(config, logging_level=tools.logging.DEBUG, num_gpus=config.num_gpus if hasattr(config, "num_gpus") else 1)
     except Exception as e:
         tools.logging.Formatter.indent_reset()
         tools.logging.error("=== Error ===")
