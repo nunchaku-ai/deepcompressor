@@ -71,7 +71,7 @@ class DiffusionEvalConfig:
     num_gpus: int = field(
         default=1,
         metadata={omniconfig.ARGPARSE_ARGS: ("--num-gpus", "-n")},
-        help="Number of GPUs to use for distributed execution",
+        
     )
     batch_size: int = 1
     batch_size_per_gpu: int | None = None
