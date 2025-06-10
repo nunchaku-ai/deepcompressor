@@ -1,3 +1,4 @@
+name: deepcompressor_env
 channels:
   - defaults
 dependencies:
