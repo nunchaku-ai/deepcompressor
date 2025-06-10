@@ -426,7 +426,7 @@ if __name__ == "__main__":
         tools.logging.warning(f"Unused arguments: {unused_args}")
     assert len(unknown_args) == 0, f"Unknown arguments: {unknown_args}"
     try:
-        main(config, logging_level=tools.logging.DEBUG, num_gpus=config.num_gpus if hasattr(config, "num_gpus") else 1)
+        main(config, logging_level=tools.logging.DEBUG, num_gpus=config.num_gpus)
     except Exception as e:
         tools.logging.Formatter.indent_reset()
         tools.logging.error("=== Error ===")
