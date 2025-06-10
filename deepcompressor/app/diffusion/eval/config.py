@@ -68,7 +68,11 @@ class DiffusionEvalConfig:
 
     protocol: str
 
-    num_gpus: int = field(default=1, metadata={omniconfig.ARGPARSE_ARGS: ("--num-gpus", "-n")})
+    num_gpus: int = field(
+        default=1,
+        metadata={omniconfig.ARGPARSE_ARGS: ("--num-gpus", "-n")},
+        
+    )
     batch_size: int = 1
     batch_size_per_gpu: int | None = None
 
@@ -249,3 +253,4 @@ class DiffusionEvalConfig:
             )
         else:
             return {}
+

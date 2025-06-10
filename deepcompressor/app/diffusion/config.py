@@ -72,6 +72,7 @@ class DiffusionPtqRunConfig:
     load_from: str = ""
     save_model: str = ""
     copy_on_save: bool = False
+    num_gpus: int = 1
 
     def __post_init__(self):
         # region set text encoder quanatization scale default dtype
