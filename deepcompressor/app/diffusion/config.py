@@ -72,6 +72,7 @@ class DiffusionPtqRunConfig:
     load_from: str = ""
     save_model: str = ""
     copy_on_save: bool = False
+    quant_num_gpus: int = 1
 
     def __post_init__(self):
         # region set text encoder quanatization scale default dtype
@@ -89,6 +90,13 @@ class DiffusionPtqRunConfig:
             )
         # endregion
         self.eval.num_gpus = min(torch.cuda.device_count(), self.eval.num_gpus)
+        available_gpus = torch.cuda.device_count()
+        if self.quant_num_gpus > available_gpus:
+            # logger.warning(f"Requested quant_num_gpus ({self.quant_num_gpus}) exceeds available GPUs ({available_gpus}). Using {available_gpus} GPUs.")
+            self.quant_num_gpus = available_gpus
+        if self.quant_num_gpus < 1:
+            # logger.warning(f"Requested quant_num_gpus ({self.quant_num_gpus}) is less than 1. Using 1 GPU.")
+            self.quant_num_gpus = 1
         if self.eval.batch_size_per_gpu is None:
             self.eval.batch_size_per_gpu = max(1, self.eval.batch_size // self.eval.num_gpus)
             self.eval.batch_size = self.eval.batch_size_per_gpu * self.eval.num_gpus

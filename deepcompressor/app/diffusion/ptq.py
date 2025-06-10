@@ -300,6 +300,31 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     pipeline = config.pipeline.build()
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
         model = DiffusionModelStruct.construct(pipeline)
+        if config.quant_num_gpus > 1:
+            logger.info(f"* Using {config.quant_num_gpus} GPUs for quantization with DataParallel.")
+            if not torch.cuda.is_available() or torch.cuda.device_count() < config.quant_num_gpus:
+                logger.warning(
+                    f"Requested {config.quant_num_gpus} GPUs but only {torch.cuda.device_count()} are available. "
+                    "Proceeding with available GPUs or CPU if none."
+                )
+                # DataParallel will handle device_ids=None if no GPUs, or use available ones.
+                # However, our config validation should prevent quant_num_gpus > device_count.
+                # This is an additional safeguard.
+
+            # Assuming 'model.module' holds the actual nn.Module to be parallelized
+            if hasattr(model, 'module') and isinstance(model.module, torch.nn.Module):
+                # Determine device_ids. If quant_num_gpus is 1 after validation, this won't run.
+                # If it's > 1, it implies CUDA is available and device_count >= quant_num_gpus.
+                device_ids = list(range(config.quant_num_gpus))
+                model.module = torch.nn.DataParallel(model.module, device_ids=device_ids)
+                logger.info(f"  - Wrapped model.module with DataParallel on devices: {device_ids}")
+
+                # Optional: Move model to the primary device of DataParallel if not already there.
+                # DataParallel by default places the model on device_ids[0].
+                # The HuggingFace pipeline likely loaded it to cuda:0 already if GPUs are used.
+                # model.module.to(f'cuda:{device_ids[0]}') # This might be redundant.
+            else:
+                logger.warning("  - 'model.module' not found or not an nn.Module. Cannot apply DataParallel.")
         tools.logging.Formatter.indent_dec()
         save_dirpath = os.path.join(config.output.running_job_dirpath, "cache")
         if config.save_model:
