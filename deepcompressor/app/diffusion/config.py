@@ -94,6 +94,7 @@ class DiffusionPtqRunConfig:
             self.eval.batch_size = self.eval.batch_size_per_gpu * self.eval.num_gpus
         else:
             self.eval.batch_size = self.eval.batch_size_per_gpu * self.eval.num_gpus
+        self.quant.num_gpus = self.eval.num_gpus
         # region setup calib dataset path
         self.quant.calib.path = self.quant.calib.path.format(
             dtype=self.pipeline.dtype,

@@ -617,9 +617,14 @@ def smooth_diffusion(
         `dict[str, torch.Tensor]`:
             The smoothing scales cache.
     """
+    logger = tools.logging.getLogger(__name__)
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
+
+    num_gpus = config.num_gpus
+    model_was_wrapped = False
+
     smooth_cache = smooth_cache or {}
     if config.smooth.enabled_proj:
         if smooth_cache:
@@ -627,18 +632,31 @@ def smooth_diffusion(
     if config.smooth.enabled_attn:
         if smooth_cache:
             assert smooth_cache.get("attn.fuse_when_possible", True) == config.smooth.attn.fuse_when_possible
+
+    if num_gpus > 1 and not smooth_cache:
+        logger.info(f"- Wrapping model with DataParallel for {num_gpus} GPUs.")
+        # Ensure the main model component is on the primary GPU of the DataParallel setup
+        # DataParallel will scatter parts of the model and data to other GPUs
+        primary_gpu_idx = list(range(num_gpus))[0]
+        primary_device = torch.device(f'cuda:{primary_gpu_idx}')
+        model.module.to(primary_device) # Move the main module to the primary device first
+
+        model.module = torch.nn.DataParallel(model.module, device_ids=list(range(num_gpus)))
+        model_was_wrapped = True
+        # Note: DataParallel will output results to the primary_device by default.
+
     if not smooth_cache:
         with tools.logging.redirect_tqdm():
             for _, (layer, layer_cache, layer_kwargs) in tqdm(
                 config.calib.build_loader().iter_layer_activations(
-                    model,
-                    needs_inputs_fn=get_needs_inputs_fn(model, config),
+                    model, # Reverted
+                    needs_inputs_fn=get_needs_inputs_fn(model, config), # Reverted
                     skip_pre_modules=True,
                     skip_post_modules=True,
                 ),
                 desc="smoothing",
                 leave=False,
-                total=model.num_blocks,
+                total=model.num_blocks, # Reverted
                 dynamic_ncols=True,
             ):
                 smooth_diffusion_layer(
@@ -649,8 +667,17 @@ def smooth_diffusion(
                     layer_kwargs=layer_kwargs,
                 )
     else:
-        for layer in model.block_structs:
+        # Ensure model.module is used if wrapped, though this path might not be hit if smooth_cache implies no DataParallel
+        for layer in model.block_structs: # Reverted
             smooth_diffusion_layer(layer=layer, config=config, smooth_cache=smooth_cache)
+
+    if model_was_wrapped:
+        logger.info("- Unwrapping model from DataParallel.")
+        model.module = model.module.module # Unwrap
+        # It's good practice to ensure the model is on a predictable device after DataParallel,
+        # e.g., CPU or the first GPU, or its original device if tracked.
+        # For now, let's assume subsequent operations handle device placement or it defaults to cuda:0.
+
     if config.smooth.enabled_proj:
         smooth_cache.setdefault("proj.fuse_when_possible", config.smooth.proj.fuse_when_possible)
     if config.smooth.enabled_attn:
