@@ -1,20 +1,27 @@
+# SDXL R128 SVDQ-FP4 Nunchaku configuration
 pipeline:
-  name: flux.1-dev
+  name: sdxl
+  path: stabilityai/stable-diffusion-xl-base-1.0
+  unet_path: D:/nu/koronemixIllustrious_v70.safetensors
   dtype: torch.bfloat16
 eval:
   num_steps: 50
-  guidance_scale: 3.5
-  protocol: fmeuler{num_steps}-g{guidance_scale}
+  guidance_scale: 7.5
+  protocol: ddim{num_steps}-g{guidance_scale}
 quant:
   calib:
     batch_size: 16
   wgts:
+    enable_calib_range: false
     calib_range:
       element_batch_size: 64
       sample_batch_size: 16
       element_size: 512
       sample_size: -1
     low_rank:
+      rank: 128
+      compensate: true
+      num_iters: 1
       sample_batch_size: 16
       sample_size: -1
     skips: 
@@ -47,7 +54,10 @@ quant:
       sample_batch_size: 16
       element_size: 512
       sample_size: -1
+  enable_smooth: false
   smooth:
+    enable_proj: false
+    enable_attn: false
     proj:
       element_batch_size: -1
       sample_batch_size: 16
@@ -56,3 +66,4 @@ quant:
     attn:
       sample_batch_size: 16
       sample_size: -1
+

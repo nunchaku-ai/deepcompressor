@@ -83,6 +83,7 @@ class DiffusionPipelineConfig:
 
     name: str
     path: str = ""
+    unet_path: str = ""
     dtype: torch.dtype = field(
         default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False, with_none=False)
     )
