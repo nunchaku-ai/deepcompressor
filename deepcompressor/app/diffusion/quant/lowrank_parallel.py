@@ -1,0 +1,24 @@
+# -*- coding: utf-8 -*-
+"""Pure helpers for low-rank task parallelism."""
+
+import torch
+
+__all__ = ["get_local_task_indexes", "merge_branch_shards"]
+
+
+def get_local_task_indexes(num_tasks: int, rank: int, world_size: int) -> list[int]:
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if rank < 0 or rank >= world_size:
+        raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
+    return [idx for idx in range(num_tasks) if idx % world_size == rank]
+
+
+def merge_branch_shards(shards: list[dict[str, dict[str, torch.Tensor]]]) -> dict[str, dict[str, torch.Tensor]]:
+    merged: dict[str, dict[str, torch.Tensor]] = {}
+    for shard in shards:
+        overlap = set(merged).intersection(shard)
+        if overlap:
+            raise RuntimeError(f"Duplicate low-rank branch task results: {sorted(overlap)}")
+        merged.update(shard)
+    return merged

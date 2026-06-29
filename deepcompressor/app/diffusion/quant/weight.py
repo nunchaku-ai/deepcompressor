@@ -21,6 +21,7 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
+from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .utils import get_needs_inputs_fn, wrap_joint_attn
 
@@ -59,6 +60,15 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
     logger.debug("- Calibrating low-rank branches of block %s", layer.name)
     layer_cache = layer_cache or {}
     layer_kwargs = layer_kwargs or {}
+    if config.wgts.low_rank.task_parallel:
+        execute_low_rank_branch_tasks(
+            build_low_rank_branch_tasks(layer, config, layer_kwargs),
+            config,
+            branch_state_dict,
+            layer_cache,
+            task_parallel=True,
+        )
+        return
     for module_key, module_name, module, parent, field_name in layer.named_key_modules():
         input_cache_name = _get_input_cache_name(module_name, parent, field_name)
         modules, module_names = [module], [module_name]
@@ -368,6 +378,7 @@ def quantize_diffusion_weights(
     quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]] | None = None,
     branch_state_dict: dict[str, dict[str, torch.Tensor]] | None = None,
     return_with_scale_state_dict: bool = False,
+    branch_only: bool = False,
 ) -> tuple[
     dict[str, dict[str, torch.Tensor | float | None]],
     dict[str, dict[str, torch.Tensor]],
@@ -437,6 +448,9 @@ def quantize_diffusion_weights(
                         layer_kwargs=layer_kwargs,
                     )
         tools.logging.Formatter.indent_dec()
+
+    if branch_only:
+        return quantizer_state_dict, branch_state_dict, {}
 
     skip_pre_modules = all(key in config.wgts.skips for key in model.get_prev_module_keys())
     skip_post_modules = all(key in config.wgts.skips for key in model.get_post_module_keys())

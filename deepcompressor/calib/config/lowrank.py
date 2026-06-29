@@ -39,6 +39,8 @@ class QuantLowRankCalibConfig(SearchBasedCalibConfig, QuantLowRankConfig):
             The number of iterations.
         early_stop (`bool`, *optional*, default=`False`):
             Whether to stop the calibration early.
+        task_parallel (`bool`, *optional*, default=`False`):
+            Whether to distribute independent low-rank SVD tasks across torchrun ranks.
     """
 
     granularity: SearchBasedCalibGranularity = field(init=False, default=SearchBasedCalibGranularity.Layer)
@@ -47,6 +49,7 @@ class QuantLowRankCalibConfig(SearchBasedCalibConfig, QuantLowRankConfig):
     pre_reshape: bool = field(init=False, default=True)
     num_iters: int = 1
     early_stop: bool = False
+    task_parallel: bool = False
 
     def __post_init__(self):
         if self.strategy != SearchBasedCalibStrategy.Manual:
