@@ -246,11 +246,15 @@ class TensorsCache:
         _args, _kwargs = [], {}
         _kwargs.update(kwargs)
         for key, tensor in self.tensors.items():
+            if len(tensor.data) == 0:
+                value = None
+            else:
+                value = tensor.data[index].to(tensor.orig_device, non_blocking=True)
             if isinstance(key, int):
                 assert len(_args) == key, f"Expected {key} args, but got {len(_args)}"
-                _args.append(tensor.data[index].to(tensor.orig_device, non_blocking=True))
+                _args.append(value)
             else:
-                _kwargs[key] = tensor.data[index].to(tensor.orig_device, non_blocking=True)
+                _kwargs[key] = value
         return ModuleForwardInput(args=_args, kwargs=_kwargs)
 
 

@@ -266,20 +266,22 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             assert self.objective == SearchBasedCalibObjective.TensorError
             batch_size = -1
             calib_size = -1
-        prev_size = len(ipts.front().data)
-        parsed_ipts = TensorsCache(
-            {
-                key: ipt.repartition(
-                    max_batch_size=batch_size,
-                    max_size=calib_size,
-                    standardize=self.objective == SearchBasedCalibObjective.ProductsError,
-                    reshape=self.tensor_type == TensorType.Weights,
-                )
-                for key, ipt in ipts.items()
-            }
-        )
-        curr_size = len(parsed_ipts.front().data)
-        assert all(len(ipt.data) == curr_size for ipt in parsed_ipts.values())
+        non_empty_ipts = {key: ipt for key, ipt in ipts.items() if len(ipt.data) > 0}
+        assert len(non_empty_ipts) > 0, "All input caches are empty, no data to parse."
+        prev_size = len(next(iter(non_empty_ipts.values())).data)
+        parsed_non_empty = {
+            key: ipt.repartition(
+                max_batch_size=batch_size,
+                max_size=calib_size,
+                standardize=self.objective == SearchBasedCalibObjective.ProductsError,
+                reshape=self.tensor_type == TensorType.Weights,
+            )
+            for key, ipt in non_empty_ipts.items()
+        }
+        empty_ipts = {key: ipt for key, ipt in ipts.items() if len(ipt.data) == 0}
+        parsed_ipts = TensorsCache({**parsed_non_empty, **empty_ipts})
+        curr_size = len(next(iter(parsed_non_empty.values())).data)
+        assert all(len(ipt.data) == curr_size for ipt in parsed_non_empty.values())
         if set_device and prev_size != curr_size:
             self.opts_device = self.config.outputs_device
         return parsed_ipts

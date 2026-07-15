@@ -38,11 +38,35 @@ from diffusers.models.transformers.transformer_flux import (
     FluxTransformer2DModel,
     FluxTransformerBlock,
 )
+
+try:
+    from diffusers.models.transformers.transformer_flux2 import (
+        Flux2Attention,
+        Flux2FeedForward,
+        Flux2Modulation,
+        Flux2ParallelSelfAttention,
+        Flux2SingleTransformerBlock,
+        Flux2Transformer2DModel,
+        Flux2TransformerBlock,
+    )
+except ImportError:
+    Flux2Transformer2DModel = None
+    Flux2TransformerBlock = None
+    Flux2SingleTransformerBlock = None
+    Flux2Attention = None
+    Flux2ParallelSelfAttention = None
+    Flux2FeedForward = None
+    Flux2Modulation = None
 from diffusers.models.transformers.transformer_qwenimage import (
     QwenImageTransformer2DModel,
     QwenImageTransformerBlock,
 )
 from diffusers.models.transformers.transformer_sd3 import SD3Transformer2DModel
+from diffusers.models.transformers.transformer_wan import (
+    WanAttention,
+    WanTransformer3DModel,
+    WanTransformerBlock,
+)
 from diffusers.models.unets.unet_2d import UNet2DModel
 from diffusers.models.unets.unet_2d_blocks import (
     CrossAttnDownBlock2D,
@@ -56,6 +80,7 @@ from diffusers.models.unets.unet_2d_condition import UNet2DConditionModel
 from diffusers.pipelines import (
     FluxControlPipeline,
     FluxFillPipeline,
+    FluxKontextPipeline,
     FluxPipeline,
     PixArtAlphaPipeline,
     PixArtSigmaPipeline,
@@ -65,8 +90,13 @@ from diffusers.pipelines import (
     StableDiffusionXLPipeline,
 )
 
+try:
+    from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline
+except ImportError:
+    Flux2KleinPipeline = None
+
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear
+from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear, SplitOutputLinear
 from deepcompressor.nn.struct.attn import (
     AttentionConfigStruct,
     AttentionStruct,
@@ -80,6 +110,7 @@ from deepcompressor.utils.common import join_name
 
 from .attention import DiffusionAttentionProcessor
 from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
+#from ..wan_i2v import WanImageToVideoPipelineForQuant
 
 # endregion
 
@@ -87,14 +118,18 @@ from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
 __all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct"]
 
 
-DIT_BLOCK_CLS = tp.Union[
+_DIT_BLOCK_CLS_LIST = [
     BasicTransformerBlock,
     JointTransformerBlock,
     FluxSingleTransformerBlock,
     FluxTransformerBlock,
     QwenImageTransformerBlock,
+    WanTransformerBlock,
     SanaTransformerBlock,
 ]
+if Flux2TransformerBlock is not None:
+    _DIT_BLOCK_CLS_LIST.extend([Flux2TransformerBlock, Flux2SingleTransformerBlock])
+DIT_BLOCK_CLS = tp.Union[tuple(_DIT_BLOCK_CLS_LIST)]
 UNET_BLOCK_CLS = tp.Union[
     DownBlock2D,
     CrossAttnDownBlock2D,
@@ -103,27 +138,36 @@ UNET_BLOCK_CLS = tp.Union[
     UpBlock2D,
     CrossAttnUpBlock2D,
 ]
-DIT_CLS = tp.Union[
+_DIT_CLS_LIST = [
     Transformer2DModel,
     PixArtTransformer2DModel,
     QwenImageTransformer2DModel,
     SD3Transformer2DModel,
     FluxTransformer2DModel,
+    WanTransformer3DModel,
     SanaTransformer2DModel,
 ]
+if Flux2Transformer2DModel is not None:
+    _DIT_CLS_LIST.append(Flux2Transformer2DModel)
+DIT_CLS = tp.Union[tuple(_DIT_CLS_LIST)]
 UNET_CLS = tp.Union[UNet2DModel, UNet2DConditionModel]
 MODEL_CLS = tp.Union[DIT_CLS, UNET_CLS]
 UNET_PIPELINE_CLS = tp.Union[StableDiffusionPipeline, StableDiffusionXLPipeline]
-DIT_PIPELINE_CLS = tp.Union[
+_DIT_PIPELINE_CLS_LIST = [
     StableDiffusion3Pipeline,
     PixArtAlphaPipeline,
     PixArtSigmaPipeline,
     FluxPipeline,
     FluxControlPipeline,
     FluxFillPipeline,
+    FluxKontextPipeline,
     QwenImagePipeline,
+    #WanImageToVideoPipelineForQuant,
     SanaPipeline,
 ]
+if Flux2KleinPipeline is not None:
+    _DIT_PIPELINE_CLS_LIST.append(Flux2KleinPipeline)
+DIT_PIPELINE_CLS = tp.Union[tuple(_DIT_PIPELINE_CLS_LIST)]
 PIPELINE_CLS = tp.Union[UNET_PIPELINE_CLS, DIT_PIPELINE_CLS]
 
 
@@ -282,12 +326,15 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         unet_key_map = UNetStruct._get_default_key_map()
         dit_key_map = DiTStruct._get_default_key_map()
         flux_key_map = FluxStruct._get_default_key_map()
+        flux2_key_map = Flux2Struct._get_default_key_map()
         key_map: dict[str, set[str]] = defaultdict(set)
         for rkey, keys in unet_key_map.items():
             key_map[rkey].update(keys)
         for rkey, keys in dit_key_map.items():
             key_map[rkey].update(keys)
         for rkey, keys in flux_key_map.items():
+            key_map[rkey].update(keys)
+        for rkey, keys in flux2_key_map.items():
             key_map[rkey].update(keys)
         return {k: v for k, v in key_map.items() if v}
 
@@ -321,7 +368,6 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         return sorted(skeys)
 
 
-@dataclass(kw_only=True)
 class DiffusionAttentionStruct(AttentionStruct):
     module: Attention = field(repr=False, kw_only=False)
     """the module of AttentionBlock"""
@@ -354,9 +400,56 @@ class DiffusionAttentionStruct(AttentionStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionAttentionStruct":
+        # Initialize internal add projections (only used for WanAttention self-attention)
+        internal_add_k_proj = None
+        internal_add_v_proj = None
+        internal_add_k_proj_rname = ""
+        internal_add_v_proj_rname = ""
+
+        # WanAttention: check is_cross_attention to determine structure
+        if isinstance(module, WanAttention):
+            if module.is_cross_attention:
+                # Cross-attention: q from hidden_states, k/v from encoder_hidden_states
+                # WanAttention cross-attention may also have add_k_proj/add_v_proj for image conditioning
+                # We store add_k_proj/add_v_proj as internal projections to avoid joint attention classification
+                q_proj, k_proj, v_proj = module.to_q, module.to_k, module.to_v
+                add_q_proj, add_k_proj, add_v_proj = None, None, None  # Don't expose at framework level
+                add_o_proj = None
+                q_proj_rname, k_proj_rname, v_proj_rname = "to_q", "to_k", "to_v"
+                add_q_proj_rname, add_k_proj_rname, add_v_proj_rname = "", "", ""
+                add_o_proj_rname = ""
+                # Store internal add projections (similar to self-attention case)
+                internal_add_k_proj = getattr(module, "add_k_proj", None)
+                internal_add_v_proj = getattr(module, "add_v_proj", None)
+                internal_add_k_proj_rname = "add_k_proj" if internal_add_k_proj is not None else ""
+                internal_add_v_proj_rname = "add_v_proj" if internal_add_v_proj is not None else ""
+            else:
+                # Self-attention: WanAttention may have add_k_proj/add_v_proj for image conditioning
+                # These are internal implementation details but need to be quantized
+                # We'll store them separately in WanAttentionStruct
+                q_proj, k_proj, v_proj = module.to_q, module.to_k, module.to_v
+                add_q_proj, add_k_proj, add_v_proj = None, None, None
+                add_o_proj = None
+                q_proj_rname, k_proj_rname, v_proj_rname = "to_q", "to_k", "to_v"
+                add_q_proj_rname, add_k_proj_rname, add_v_proj_rname = "", "", ""
+                add_o_proj_rname = ""
+                # Store internal add projections
+                internal_add_k_proj = getattr(module, "add_k_proj", None)
+                internal_add_v_proj = getattr(module, "add_v_proj", None)
+                internal_add_k_proj_rname = "add_k_proj" if internal_add_k_proj is not None else ""
+                internal_add_v_proj_rname = "add_v_proj" if internal_add_v_proj is not None else ""
+        elif Flux2ParallelSelfAttention is not None and isinstance(module, Flux2ParallelSelfAttention):
+            assert isinstance(module.to_qkv_mlp_proj, SplitOutputLinear)
+            q_proj = module.to_qkv_mlp_proj.linears[0]
+            k_proj = module.to_qkv_mlp_proj.linears[1]
+            v_proj = module.to_qkv_mlp_proj.linears[2]
+            q_proj_rname = "to_qkv_mlp_proj.linears.0"
+            k_proj_rname = "to_qkv_mlp_proj.linears.1"
+            v_proj_rname = "to_qkv_mlp_proj.linears.2"
+            add_q_proj, add_k_proj, add_v_proj, add_o_proj = None, None, None, None
+            add_q_proj_rname, add_k_proj_rname, add_v_proj_rname, add_o_proj_rname = "", "", "", ""
         # FluxAttention doesn't have is_cross_attention attribute
-        if isinstance(module, FluxAttention):
-            # FluxAttention always has to_q, to_k, to_v
+        elif isinstance(module, FluxAttention) or (Flux2Attention is not None and isinstance(module, Flux2Attention)):
             q_proj, k_proj, v_proj = module.to_q, module.to_k, module.to_v
             add_q_proj = getattr(module, "add_q_proj", None)
             add_k_proj = getattr(module, "add_k_proj", None)
@@ -384,15 +477,34 @@ class DiffusionAttentionStruct(AttentionStruct):
             add_v_proj_rname = "add_v_proj" if add_v_proj is not None else ""
             add_o_proj_rname = "to_add_out" if add_o_proj is not None else ""
         if getattr(module, "to_out", None) is not None:
-            o_proj = module.to_out[0]
-            o_proj_rname = "to_out.0"
+            if isinstance(module.to_out, nn.ModuleList):
+                o_proj = module.to_out[0]
+                o_proj_rname = "to_out.0"
+            elif isinstance(module.to_out, ConcatLinear):
+                o_proj = module.to_out.linears[0]
+                o_proj_rname = "to_out.linears.0"
+            elif isinstance(module.to_out, nn.Linear):
+                o_proj = module.to_out
+                o_proj_rname = "to_out"
+            else:
+                raise RuntimeError(f"Unsupported to_out type: {type(module.to_out)}")
             assert isinstance(o_proj, nn.Linear)
         elif parent is not None:
-            assert isinstance(parent.module, FluxSingleTransformerBlock)
-            assert isinstance(parent.module.proj_out, ConcatLinear)
-            assert len(parent.module.proj_out.linears) == 2
-            o_proj = parent.module.proj_out.linears[0]
-            o_proj_rname = ".proj_out.linears.0"
+            _is_flux1_single = isinstance(parent.module, FluxSingleTransformerBlock)
+            _is_flux2_single = Flux2SingleTransformerBlock is not None and isinstance(
+                parent.module, Flux2SingleTransformerBlock
+            )
+            assert _is_flux1_single or _is_flux2_single
+            if _is_flux1_single:
+                assert isinstance(parent.module.proj_out, ConcatLinear)
+                assert len(parent.module.proj_out.linears) == 2
+                o_proj = parent.module.proj_out.linears[0]
+                o_proj_rname = ".proj_out.linears.0"
+            else:
+                assert isinstance(parent.module.attn.to_out, ConcatLinear)
+                assert len(parent.module.attn.to_out.linears) == 2
+                o_proj = parent.module.attn.to_out.linears[0]
+                o_proj_rname = ".attn.to_out.linears.0"
         else:
             raise RuntimeError("Cannot find the output projection.")
         if isinstance(module.processor, DiffusionAttentionProcessor):
@@ -421,37 +533,252 @@ class DiffusionAttentionStruct(AttentionStruct):
             with_rope=with_rope,
             linear_attn=isinstance(module.processor, SanaLinearAttnProcessor2_0),
         )
-        return DiffusionAttentionStruct(
-            module=module,
-            parent=parent,
-            fname=fname,
-            idx=idx,
-            rname=rname,
-            rkey=rkey,
-            config=config,
-            q_proj=q_proj,
-            k_proj=k_proj,
-            v_proj=v_proj,
-            o_proj=o_proj,
-            add_q_proj=add_q_proj,
-            add_k_proj=add_k_proj,
-            add_v_proj=add_v_proj,
-            add_o_proj=add_o_proj,
-            q=None,  # TODO: add q, k, v
-            k=None,
-            v=None,
-            q_proj_rname=q_proj_rname,
-            k_proj_rname=k_proj_rname,
-            v_proj_rname=v_proj_rname,
-            o_proj_rname=o_proj_rname,
-            add_q_proj_rname=add_q_proj_rname,
-            add_k_proj_rname=add_k_proj_rname,
-            add_v_proj_rname=add_v_proj_rname,
-            add_o_proj_rname=add_o_proj_rname,
-            q_rname="",
-            k_rname="",
-            v_rname="",
-        )
+        # For WanAttention, always use WanAttentionStruct (to handle cross-attention correctly)
+        if WanAttention is not None and isinstance(module, WanAttention):
+            return WanAttentionStruct(
+                module=module,
+                parent=parent,
+                fname=fname,
+                idx=idx,
+                rname=rname,
+                rkey=rkey,
+                config=config,
+                q_proj=q_proj,
+                k_proj=k_proj,
+                v_proj=v_proj,
+                o_proj=o_proj,
+                add_q_proj=add_q_proj,
+                add_k_proj=add_k_proj,
+                add_v_proj=add_v_proj,
+                add_o_proj=add_o_proj,
+                q=None,  # TODO: add q, k, v
+                k=None,
+                v=None,
+                q_proj_rname=q_proj_rname,
+                k_proj_rname=k_proj_rname,
+                v_proj_rname=v_proj_rname,
+                o_proj_rname=o_proj_rname,
+                add_q_proj_rname=add_q_proj_rname,
+                add_k_proj_rname=add_k_proj_rname,
+                add_v_proj_rname=add_v_proj_rname,
+                add_o_proj_rname=add_o_proj_rname,
+                q_rname="",
+                k_rname="",
+                v_rname="",
+                internal_add_k_proj=internal_add_k_proj,
+                internal_add_v_proj=internal_add_v_proj,
+                internal_add_k_proj_rname=internal_add_k_proj_rname,
+                internal_add_v_proj_rname=internal_add_v_proj_rname,
+            )
+        else:
+            return DiffusionAttentionStruct(
+                module=module,
+                parent=parent,
+                fname=fname,
+                idx=idx,
+                rname=rname,
+                rkey=rkey,
+                config=config,
+                q_proj=q_proj,
+                k_proj=k_proj,
+                v_proj=v_proj,
+                o_proj=o_proj,
+                add_q_proj=add_q_proj,
+                add_k_proj=add_k_proj,
+                add_v_proj=add_v_proj,
+                add_o_proj=add_o_proj,
+                q=None,  # TODO: add q, k, v
+                k=None,
+                v=None,
+                q_proj_rname=q_proj_rname,
+                k_proj_rname=k_proj_rname,
+                v_proj_rname=v_proj_rname,
+                o_proj_rname=o_proj_rname,
+                add_q_proj_rname=add_q_proj_rname,
+                add_k_proj_rname=add_k_proj_rname,
+                add_v_proj_rname=add_v_proj_rname,
+                add_o_proj_rname=add_o_proj_rname,
+                q_rname="",
+                k_rname="",
+                v_rname="",
+            )
+
+
+@dataclass(kw_only=True)
+class WanAttentionStruct(DiffusionAttentionStruct):
+    """WanAttention struct with special handling for add_k_proj/add_v_proj.
+
+    WanAttention has different semantics from standard attention:
+    - Self-attention (attn1): q/k/v from same input
+    - Cross-attention (attn2):
+      * q from hidden_states (video features)
+      * k/v from encoder_hidden_states (text features)
+      * add_k/add_v from image_encoder_hidden_states (image features)
+
+    For cross-attention, projections should be grouped as:
+    - q separately (attn_q_proj)
+    - k/v together (attn_kv_proj)
+    - add_k/add_v together (attn_add_kv_proj)
+
+    Note: Inherits from DiffusionAttentionStruct (not AttentionStruct) to ensure proper
+    smooth quantization handling in smooth_diffusion_layer.
+    """
+
+    # region relative keys
+    q_proj_rkey: tp.ClassVar[str] = "q_proj"
+    kv_proj_rkey: tp.ClassVar[str] = "kv_proj"
+    add_kv_proj_rkey: tp.ClassVar[str] = "add_kv_proj"
+    # endregion
+
+    # Store the add projections that aren't part of the main joint attention structure
+    internal_add_k_proj: nn.Linear | None = None
+    internal_add_v_proj: nn.Linear | None = None
+    internal_add_k_proj_rname: str = ""
+    internal_add_v_proj_rname: str = ""
+
+    # region absolute keys
+    q_proj_key: str = field(init=False, repr=False)
+    kv_proj_key: str = field(init=False, repr=False)
+    add_kv_proj_key: str = field(init=False, repr=False)
+    # endregion
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # Initialize cross-attention specific keys
+        self.q_proj_key = join_name(self.key, self.q_proj_rkey, sep="_")
+        self.kv_proj_key = join_name(self.key, self.kv_proj_rkey, sep="_")
+        self.add_kv_proj_key = join_name(self.key, self.add_kv_proj_rkey, sep="_")
+
+    # region property overrides for WanAttention semantics
+
+    @property
+    def qkv_proj(self) -> list[nn.Linear]:
+        """Override qkv_proj for WanAttention.
+
+        For WanAttention cross-attention, projections come from different inputs and cannot
+        be smoothed together. Return empty list to skip the default qkv_proj smooth.
+        Individual projections will be handled through named_key_modules grouping.
+        """
+        if self.is_self_attn():
+            # Self-attention: q/k/v together
+            return [self.q_proj, self.k_proj, self.v_proj]
+        else:
+            # Cross-attention: return empty to skip qkv_proj smooth
+            # Each group (q, kv, add_kv) has different inputs and needs separate smooth
+            return []
+
+    @property
+    def add_qkv_proj(self) -> list[nn.Linear]:
+        """Override add_qkv_proj for WanAttention.
+
+        For WanAttention, add_k_proj/add_v_proj are stored as internal projections.
+        """
+        if self.is_self_attn():
+            return []
+        else:
+            # Cross-attention: return internal add_k/add_v projections
+            result = []
+            if self.internal_add_k_proj is not None:
+                result.append(self.internal_add_k_proj)
+            if self.internal_add_v_proj is not None:
+                result.append(self.internal_add_v_proj)
+            return result
+
+    # endregion
+
+    def is_self_attn(self) -> bool:
+        """Override for WanAttention semantics.
+
+        WanAttention self-attention: q/k/v from same input (may have internal_add_k/v_proj)
+        Standard check: add_k_proj is None AND (k_proj is not None OR is_cross_attn)
+
+        For WanAttention:
+        - has internal_add_k/v_proj -> not self-attention
+        - is cross-attention (module.is_cross_attention) -> not self-attention
+        """
+        # If has internal add projections, it's not pure self-attention
+        if self.internal_add_k_proj is not None or self.internal_add_v_proj is not None:
+            return False
+
+        # Check if this is a cross-attention based on the original module
+        # We stored this information during construction
+        if hasattr(self.module, 'is_cross_attention') and self.module.is_cross_attention:
+            return False
+
+        # Otherwise use the standard check
+        return super().is_self_attn()
+
+    def is_cross_attn(self) -> bool:
+        """Override for WanAttention semantics.
+
+        For WanAttention, cross-attention is identified by:
+        1. Has k_proj (standard cross-attention has k_proj)
+        2. Does NOT have add projections (neither internal_add_k_proj nor add_k_proj)
+        3. Is marked as cross-attention on the module
+
+        This handles the case where WanAttention is used for standard cross-attention
+        without additional image conditioning.
+        """
+        # Check if module is marked as cross-attention
+        if hasattr(self.module, 'is_cross_attention') and self.module.is_cross_attention:
+            # Has k_proj but no add projections -> pure cross-attention
+            has_k_proj = self.k_proj is not None
+            has_no_add_proj = (self.internal_add_k_proj is None) and (self.add_k_proj is None)
+            if has_k_proj and has_no_add_proj:
+                return True
+
+        # Otherwise use the standard check (k_proj is None)
+        return super().is_cross_attn()
+
+    def is_joint_attn(self) -> bool:
+        """Override for WanAttention semantics.
+
+        For WanAttention, we check both internal_add_k_proj (WanAttention-specific)
+        and add_k_proj (standard). A WanAttention is considered joint attention
+        if it has k_proj and either internal_add_k_proj or add_k_proj.
+
+        Standard joint attention: has both k_proj and add_k_proj
+        WanAttention joint attention: has both k_proj and (internal_add_k_proj or add_k_proj)
+        """
+        # Check for add projections (either WanAttention-specific or standard)
+        has_add_proj = (self.internal_add_k_proj is not None) or (self.add_k_proj is not None)
+        has_k_proj = self.k_proj is not None
+
+        return has_add_proj and has_k_proj
+
+    def named_key_modules(self) -> tp.Generator[tp.Tuple[str, str, nn.Module, "BaseModuleStruct", str], None, None]:
+        """Yield modules with proper grouping keys for WanAttention.
+
+        For self-attention: q/k/v grouped as qkv_proj
+        For cross-attention:
+          - q separately as q_proj
+          - k/v together as kv_proj
+          - add_k/add_v together as add_kv_proj
+        """
+        if self.is_self_attn():
+            # Self-attention: use standard qkv grouping
+            yield from super().named_key_modules()
+        else:
+            # Cross-attention: separate grouping
+            # Q projection separately
+            yield self.q_proj_key, self.q_proj_name, self.q_proj, self, "q_proj"
+
+            # K/V projections together
+            if self.k_proj is not None:
+                yield self.kv_proj_key, self.k_proj_name, self.k_proj, self, "k_proj"
+            if self.v_proj is not None:
+                yield self.kv_proj_key, self.v_proj_name, self.v_proj, self, "v_proj"
+
+            # Add K/V projections together (for image conditioning)
+            if self.internal_add_k_proj is not None:
+                internal_add_k_name = join_name(self.name, self.internal_add_k_proj_rname)
+                yield self.add_kv_proj_key, internal_add_k_name, self.internal_add_k_proj, self, "internal_add_k_proj"
+            if self.internal_add_v_proj is not None:
+                internal_add_v_name = join_name(self.name, self.internal_add_v_proj_rname)
+                yield self.add_kv_proj_key, internal_add_v_name, self.internal_add_v_proj, self, "internal_add_v_proj"
+
+            # Output projection
+            yield self.out_proj_key, self.o_proj_name, self.o_proj, self, "o_proj"
 
 
 @dataclass(kw_only=True)
@@ -543,6 +870,33 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
             else:
                 down_proj, down_proj_rname = layer_2, "proj_out.linears.1"
             ffn = nn.Sequential(up_proj, module.act_mlp, layer_2)
+            assert not rname, f"Unsupported rname: {rname}"
+        elif Flux2FeedForward is not None and isinstance(module, Flux2FeedForward):
+            up_proj, up_proj_rname = module.linear_in, "linear_in"
+            down_proj, down_proj_rname = module.linear_out, "linear_out"
+            act_type = "swish_glu"
+            if isinstance(up_proj, ConcatLinear):
+                pass
+            else:
+                assert isinstance(up_proj, nn.Linear)
+            assert isinstance(down_proj, nn.Linear)
+            ffn = module
+        elif Flux2SingleTransformerBlock is not None and isinstance(module, Flux2SingleTransformerBlock):
+            psa = module.attn
+            assert isinstance(psa.to_qkv_mlp_proj, SplitOutputLinear)
+            assert len(psa.to_qkv_mlp_proj.linears) == 4
+            up_proj = psa.to_qkv_mlp_proj.linears[3]
+            up_proj_rname = "attn.to_qkv_mlp_proj.linears.3"
+            act_type = "swish_glu"
+            assert isinstance(psa.to_out, ConcatLinear)
+            assert len(psa.to_out.linears) == 2
+            layer_2 = psa.to_out.linears[1]
+            if isinstance(layer_2, ShiftedLinear):
+                down_proj, down_proj_rname = layer_2.linear, "attn.to_out.linears.1.linear"
+                act_type = "swish_glu_shifted"
+            else:
+                down_proj, down_proj_rname = layer_2, "attn.to_out.linears.1"
+            ffn = nn.Sequential(up_proj, psa.mlp_act_fn, layer_2)
             assert not rname, f"Unsupported rname: {rname}"
         elif isinstance(module, GLUMBConv):
             ffn = module
@@ -785,6 +1139,58 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
             add_ffn, add_ffn_rname = module.txt_mlp, "txt_mlp"
             mod, mod_rname = module.img_mod, "img_mod"
             add_mod, add_mod_rname = module.txt_mod, "txt_mod"
+        elif isinstance(module, WanTransformerBlock):
+            # Wan block structure:
+            # - norm1 + attn1 (self-attention)
+            # - attn2 (cross-attention) with optional norm2 (may be Identity)
+            # - norm3 + ffn
+            parallel = False
+            norm_type = add_norm_type = "layer_norm"
+            # Both attentions go into attns list
+            pre_attn_norms = [module.norm1]
+            pre_attn_norm_rnames = ["norm1"]
+            attns = [module.attn1]
+            attn_rnames = ["attn1"]
+            pre_attn_add_norms = [None]  # attn1 is self-attn, no add_norm
+            pre_attn_add_norm_rnames = [""]
+
+            if module.attn2 is not None:
+                # attn2 has no pre_norm (uses residual from attn1)
+                pre_attn_norms.append(None)
+                pre_attn_norm_rnames.append("")
+                attns.append(module.attn2)
+                attn_rnames.append("attn2")
+                # norm2 is the add_norm for attn2 (may be Identity)
+                if not isinstance(module.norm2, nn.Identity):
+                    pre_attn_add_norms.append(module.norm2)
+                    pre_attn_add_norm_rnames.append("norm2")
+                else:
+                    pre_attn_add_norms.append(None)
+                    pre_attn_add_norm_rnames.append("")
+
+            # FFN
+            pre_ffn_norm, pre_ffn_norm_rname = module.norm3, "norm3"
+            ffn, ffn_rname = module.ffn, "ffn"
+            pre_add_ffn_norm, pre_add_ffn_norm_rname, add_ffn, add_ffn_rname = None, "", None, ""
+        elif Flux2TransformerBlock is not None and isinstance(module, Flux2TransformerBlock):
+            parallel = False
+            norm_type = add_norm_type = "layer_norm"
+            pre_attn_norms, pre_attn_norm_rnames = [module.norm1], ["norm1"]
+            attns, attn_rnames = [module.attn], ["attn"]
+            pre_attn_add_norms, pre_attn_add_norm_rnames = [module.norm1_context], ["norm1_context"]
+            pre_ffn_norm, pre_ffn_norm_rname = module.norm2, "norm2"
+            ffn, ffn_rname = module.ff, "ff"
+            pre_add_ffn_norm, pre_add_ffn_norm_rname = module.norm2_context, "norm2_context"
+            add_ffn, add_ffn_rname = module.ff_context, "ff_context"
+        elif Flux2SingleTransformerBlock is not None and isinstance(module, Flux2SingleTransformerBlock):
+            parallel = True
+            norm_type = add_norm_type = "layer_norm"
+            pre_attn_norms, pre_attn_norm_rnames = [module.norm], ["norm"]
+            attns, attn_rnames = [module.attn], ["attn"]
+            pre_attn_add_norms, pre_attn_add_norm_rnames = [], []
+            pre_ffn_norm, pre_ffn_norm_rname = module.norm, "norm"
+            ffn, ffn_rname = module, ""
+            pre_add_ffn_norm, pre_add_ffn_norm_rname, add_ffn, add_ffn_rname = None, "", None, ""
         else:
             raise NotImplementedError(f"Unsupported module type: {type(module)}")
         # mod is optional, only QwenImage has it
@@ -1814,6 +2220,8 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
             module = module.transformer
         if isinstance(module, FluxTransformer2DModel):
             return FluxStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        elif Flux2Transformer2DModel is not None and isinstance(module, Flux2Transformer2DModel):
+            return Flux2Struct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         else:
             if isinstance(module, PixArtTransformer2DModel):
                 input_embed, input_embed_rname = module.pos_embed, "pos_embed"
@@ -1846,6 +2254,13 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
                 norm_out, norm_out_rname = module.norm_out, "norm_out"
                 proj_out, proj_out_rname = module.proj_out, "proj_out"
                 transformer_blocks, transformer_blocks_rname = module.transformer_blocks, "transformer_blocks"
+            elif isinstance(module, WanTransformer3DModel):
+                input_embed, input_embed_rname = module.patch_embedding, "patch_embedding"
+                time_embed, time_embed_rname = module.condition_embedder, "condition_embedder"
+                text_embed, text_embed_rname = None, ""  # Wan uses combined time+text+image embedding
+                norm_out, norm_out_rname = module.norm_out, "norm_out"
+                proj_out, proj_out_rname = module.proj_out, "proj_out"
+                transformer_blocks, transformer_blocks_rname = module.blocks, "blocks"
             else:
                 raise NotImplementedError(f"Unsupported module type: {type(module)}")
             # text_norm is optional, only QwenImage has it
@@ -2078,11 +2493,117 @@ class FluxStruct(DiTStruct):
         return {k: v for k, v in key_map.items() if v}
 
 
-DiffusionAttentionStruct.register_factory((Attention, FluxAttention), DiffusionAttentionStruct._default_construct)
+@dataclass(kw_only=True)
+class Flux2Struct(FluxStruct):
+    """Struct for Flux2 Klein model (Flux2Transformer2DModel).
 
-DiffusionFeedForwardStruct.register_factory(
-    (FeedForward, FluxSingleTransformerBlock, GLUMBConv), DiffusionFeedForwardStruct._default_construct
-)
+    Inherits from FluxStruct since both use double + single stream blocks.
+    Key differences: shared modulation layers at top level, different attention
+    classes (Flux2Attention, Flux2ParallelSelfAttention), SwiGLU FFN.
+    """
+
+    module: "Flux2Transformer2DModel" = field(repr=False, kw_only=False)
+    input_embed: nn.Linear
+    time_embed: nn.Module
+    text_embed: nn.Linear
+    modulation_modules: list[nn.Module] = field(repr=False, default_factory=list)
+    modulation_rnames: list[str] = field(repr=False, default_factory=list)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.modulation_names = [join_name(self.name, rn) for rn in self.modulation_rnames]
+        for idx, (mod_module, mod_rname) in enumerate(
+            zip(self.modulation_modules, self.modulation_rnames, strict=True)
+        ):
+            mod_name = self.modulation_names[idx]
+            self.pre_module_structs.setdefault(
+                mod_name,
+                DiffusionModuleStruct(
+                    module=mod_module,
+                    parent=self,
+                    fname="modulation",
+                    rname=mod_rname,
+                    rkey=self.time_embed_rkey,
+                    idx=idx,
+                ),
+            )
+
+    @staticmethod
+    def _default_construct(
+        module: tp.Any,
+        /,
+        parent: tp.Optional[BaseModuleStruct] = None,
+        fname: str = "",
+        rname: str = "",
+        rkey: str = "",
+        idx: int = 0,
+        **kwargs,
+    ) -> "Flux2Struct":
+        if Flux2KleinPipeline is not None and isinstance(module, Flux2KleinPipeline):
+            module = module.transformer
+        if Flux2Transformer2DModel is not None and isinstance(module, Flux2Transformer2DModel):
+            input_embed = module.x_embedder
+            time_embed = module.time_guidance_embed
+            text_embed = module.context_embedder
+            input_embed_rname = "x_embedder"
+            time_embed_rname = "time_guidance_embed"
+            text_embed_rname = "context_embedder"
+            norm_out, norm_out_rname = module.norm_out, "norm_out"
+            proj_out, proj_out_rname = module.proj_out, "proj_out"
+            transformer_blocks = module.transformer_blocks
+            transformer_blocks_rname = "transformer_blocks"
+            single_transformer_blocks = module.single_transformer_blocks
+            single_transformer_blocks_rname = "single_transformer_blocks"
+            modulation_modules = [
+                module.double_stream_modulation_img,
+                module.double_stream_modulation_txt,
+                module.single_stream_modulation,
+            ]
+            modulation_rnames = [
+                "double_stream_modulation_img",
+                "double_stream_modulation_txt",
+                "single_stream_modulation",
+            ]
+            return Flux2Struct(
+                module=module,
+                parent=parent,
+                fname=fname,
+                idx=idx,
+                rname=rname,
+                rkey=rkey,
+                input_embed=input_embed,
+                time_embed=time_embed,
+                text_embed=text_embed,
+                transformer_blocks=transformer_blocks,
+                single_transformer_blocks=single_transformer_blocks,
+                norm_out=norm_out,
+                proj_out=proj_out,
+                input_embed_rname=input_embed_rname,
+                time_embed_rname=time_embed_rname,
+                text_embed_rname=text_embed_rname,
+                norm_out_rname=norm_out_rname,
+                proj_out_rname=proj_out_rname,
+                transformer_blocks_rname=transformer_blocks_rname,
+                single_transformer_blocks_rname=single_transformer_blocks_rname,
+                modulation_modules=modulation_modules,
+                modulation_rnames=modulation_rnames,
+            )
+        raise NotImplementedError(f"Unsupported module type: {type(module)}")
+
+
+_attn_factory_types = [Attention, FluxAttention, WanAttention]
+if Flux2Attention is not None:
+    _attn_factory_types.append(Flux2Attention)
+if Flux2ParallelSelfAttention is not None:
+    _attn_factory_types.append(Flux2ParallelSelfAttention)
+DiffusionAttentionStruct.register_factory(tuple(_attn_factory_types), DiffusionAttentionStruct._default_construct)
+
+_ffn_factory_types = [FeedForward, FluxSingleTransformerBlock, GLUMBConv]
+if Flux2FeedForward is not None:
+    _ffn_factory_types.append(Flux2FeedForward)
+if Flux2SingleTransformerBlock is not None:
+    _ffn_factory_types.append(Flux2SingleTransformerBlock)
+DiffusionFeedForwardStruct.register_factory(tuple(_ffn_factory_types), DiffusionFeedForwardStruct._default_construct)
 
 DiffusionTransformerBlockStruct.register_factory(DIT_BLOCK_CLS, DiffusionTransformerBlockStruct._default_construct)
 
@@ -2093,6 +2614,11 @@ UNetStruct.register_factory(tp.Union[UNET_PIPELINE_CLS, UNET_CLS], UNetStruct._d
 FluxStruct.register_factory(
     tp.Union[FluxPipeline, FluxControlPipeline, FluxTransformer2DModel], FluxStruct._default_construct
 )
+
+if Flux2KleinPipeline is not None and Flux2Transformer2DModel is not None:
+    Flux2Struct.register_factory(
+        tp.Union[Flux2KleinPipeline, Flux2Transformer2DModel], Flux2Struct._default_construct
+    )
 
 DiTStruct.register_factory(tp.Union[DIT_PIPELINE_CLS, DIT_CLS], DiTStruct._default_construct)
 

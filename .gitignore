@@ -179,3 +179,12 @@ wandb/
 /datasets/
 /outputs/
 /save_model/
+
+# OpenSpec / Claude
+openspec/
+AGENTS.md
+CLAUDE.md
+.claude/
+
+# Calibration images
+images/

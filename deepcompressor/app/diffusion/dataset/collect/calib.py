@@ -156,7 +156,7 @@ class CollectConfig:
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
     parser.add_config(CollectConfig, scope="collect", prefix="collect")
-    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(["examples/diffusion/configs/model/qwenimage.yaml", "examples/diffusion/configs/collect/qdiff.yaml"])
+    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(["examples/diffusion/configs/model/flux2-klein-distilled.yaml", "examples/diffusion/configs/collect/qdiff.yaml"])
     ptq_config, collect_config = configs[""], configs["collect"]
     assert isinstance(ptq_config, DiffusionPtqRunConfig)
     assert isinstance(collect_config, CollectConfig)

@@ -4,7 +4,7 @@
 import torch
 import torch.nn as nn
 
-__all__ = ["ConcatLinear", "ShiftedLinear"]
+__all__ = ["ConcatLinear", "SplitOutputLinear", "ShiftedLinear"]
 
 
 class ConcatLinear(nn.Module):
@@ -65,6 +65,63 @@ class ConcatLinear(nn.Module):
             assert sub_linear.bias is not None
             sub_linear.bias.data.copy_(linear.bias)
         return concat_linear
+
+
+class SplitOutputLinear(nn.Module):
+    """Replaces a fused Linear by splitting its output dimension into separate Linears.
+
+    Each sub-linear shares the same input but projects to a portion of the original output.
+    forward() concatenates the outputs to produce the same result as the original fused linear.
+    This allows independent quantization of each output partition.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features_list: list[int],
+        bias: bool = True,
+        device=None,
+        dtype=None,
+    ) -> None:
+        super().__init__()
+        assert len(out_features_list) > 1
+        self.out_features_list = out_features_list
+        self.in_features = in_features
+        self.out_features = sum(out_features_list)
+        self.linears = nn.ModuleList(
+            [nn.Linear(in_features, out_f, bias=False, device=device, dtype=dtype) for out_f in out_features_list]
+        )
+        self.bias = nn.Parameter(torch.zeros(self.out_features, device=device, dtype=dtype)) if bias else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        parts = [linear(x) for linear in self.linears]
+        out = torch.cat(parts, dim=-1)
+        if self.bias is not None:
+            out = out + self.bias
+        return out
+
+    @staticmethod
+    def from_linear(linear: nn.Linear, splits: list[int]) -> "SplitOutputLinear":
+        remaining = linear.out_features - sum(splits)
+        if remaining > 0:
+            splits = list(splits) + [remaining]
+        splits = [s for s in splits if s > 0]
+        assert len(splits) > 1, "SplitOutputLinear requires at least 2 output splits"
+        sol = SplitOutputLinear(
+            in_features=linear.in_features,
+            out_features_list=splits,
+            bias=linear.bias is not None,
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+        used = 0
+        for sub_linear in sol.linears:
+            out_f = sub_linear.out_features
+            sub_linear.weight.data.copy_(linear.weight[used : used + out_f, :])
+            used += out_f
+        if linear.bias is not None:
+            sol.bias.data.copy_(linear.bias)
+        return sol
 
 
 class ShiftedLinear(nn.Module):

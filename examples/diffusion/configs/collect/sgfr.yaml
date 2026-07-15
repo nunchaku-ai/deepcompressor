@@ -1,0 +1,13 @@
+collect:
+  root: datasets
+  dataset_name: sgfr
+  data_path: /root/group-aigc-data/zyj/data/src
+  model_root: /root/deepcompressor/strongglassreflectionremoval/models
+  klein_cache_dir: /root/models--black-forest-labs--FLUX.2-klein-9B
+  num_samples: 512
+  steps: 1
+  guidance_scale: 1.0
+  device: cuda:0
+  merge_lora: true
+  mask_fusion: false
+  classifier: false

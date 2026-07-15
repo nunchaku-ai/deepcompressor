@@ -4,7 +4,7 @@
 import random
 import typing as tp
 from collections import OrderedDict
-from dataclasses import MISSING, dataclass
+from dataclasses import _MISSING_TYPE, MISSING, dataclass
 
 import torch
 import torch.nn as nn
@@ -17,6 +17,24 @@ from diffusers.models.transformers.transformer_flux import (
     FluxTransformerBlock,
 )
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
+
+try:
+    from diffusers.models.transformers.transformer_flux2 import (
+        Flux2Attention,
+        Flux2SingleTransformerBlock,
+        Flux2TransformerBlock,
+    )
+except ImportError:
+    Flux2Attention = None
+    Flux2SingleTransformerBlock = None
+    Flux2TransformerBlock = None
+
+try:
+    from diffusers.models.transformers.transformer_wan import WanAttention, WanTransformerBlock
+except ImportError:
+    WanAttention = None
+    WanTransformerBlock = None
+
 from omniconfig import configclass
 
 from deepcompressor.data.cache import (
@@ -61,6 +79,7 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
 
     path: str
     num_workers: int = 8
+    smooth_num_samples: int = -1
 
     def build_dataset(self) -> "DiffusionCalibDataset":
         """Build the calibration dataset."""
@@ -72,8 +91,6 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
 
 
 class DiffusionCalibDataset(DiffusionDataset):
-    data: list[dict[str, tp.Any]]
-
     def __init__(self, path: str, num_samples: int = -1, seed: int = 0) -> None:
         super().__init__(path, num_samples=num_samples, seed=seed, ext=".pt")
         data = [torch.load(path) for path in self.filepaths]
@@ -88,6 +105,23 @@ class DiffusionCalibDataset(DiffusionDataset):
 
 
 class DiffusionConcatCacheAction(ConcatCacheAction):
+    def _filter_none_tensors(self, tensors: dict[int | str, torch.Tensor]) -> dict[int | str, torch.Tensor]:
+        """Remove None/MISSING entries from tensors dict (leaves cache.tensors untouched)."""
+        return {k: v for k, v in tensors.items() if v is not None and not isinstance(v, _MISSING_TYPE)}
+
+    def apply(
+        self,
+        name: str,
+        module: nn.Module,
+        tensors: dict[int | str, torch.Tensor],
+        cache: TensorsCache,
+    ) -> None:
+        filtered = self._filter_none_tensors(tensors)
+        filtered_cache = TensorsCache(OrderedDict(
+            (k, v) for k, v in cache.tensors.items() if k in filtered
+        ))
+        return super().apply(name, module, filtered, filtered_cache)
+
     def info(
         self,
         name: str,
@@ -95,24 +129,15 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         tensors: dict[int | str, torch.Tensor],
         cache: TensorsCache,
     ) -> None:
-        """Update cache information.
-
-        Args:
-            name (`str`):
-                Module name.
-            module (`nn.Module`):
-                Module.
-            tensors (`dict[int | str, torch.Tensor]`):
-                Tensors to cache.
-            cache (`TensorsCache`):
-                Cache.
-        """
-        if isinstance(module, Attention):
+        _attn_types = [Attention]
+        _attn_types.append(FluxAttention)
+        if WanAttention is not None:
+            _attn_types.append(WanAttention)
+        if Flux2Attention is not None:
+            _attn_types.append(Flux2Attention)
+        if isinstance(module, tuple(_attn_types)):
             encoder_hidden_states = tensors.get("encoder_hidden_states", None)
-            if encoder_hidden_states is None:
-                tensors.pop("encoder_hidden_states", None)
-                cache.tensors.pop("encoder_hidden_states", None)
-            else:
+            if encoder_hidden_states is not None:
                 encoder_hidden_states_cache = cache.tensors["encoder_hidden_states"]
                 encoder_channels_dim = 1 if encoder_hidden_states.dim() == 4 else -1
                 if encoder_hidden_states_cache.channels_dim is None:
@@ -123,17 +148,23 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
                         encoder_hidden_states_cache.reshape = AttentionInputReshapeFn(encoder_channels_dim)
                 else:
                     assert encoder_hidden_states_cache.channels_dim == encoder_channels_dim
-            hidden_states, hidden_states_cache = tensors["hidden_states"], cache.tensors["hidden_states"]
-            channels_dim = 1 if hidden_states.dim() == 4 else -1
-            if hidden_states_cache.channels_dim is None:
-                hidden_states_cache.channels_dim = channels_dim
-                if channels_dim == -1:
-                    hidden_states_cache.reshape = LinearReshapeFn()
+            hidden_states = tensors.get("hidden_states", None)
+            if hidden_states is not None:
+                hidden_states_cache = cache.tensors["hidden_states"]
+                channels_dim = 1 if hidden_states.dim() == 4 else -1
+                if hidden_states_cache.channels_dim is None:
+                    hidden_states_cache.channels_dim = channels_dim
+                    if channels_dim == -1:
+                        hidden_states_cache.reshape = LinearReshapeFn()
+                    else:
+                        hidden_states_cache.reshape = AttentionInputReshapeFn(channels_dim)
                 else:
-                    hidden_states_cache.reshape = AttentionInputReshapeFn(channels_dim)
-            else:
-                assert hidden_states_cache.channels_dim == channels_dim
-        return super().info(name, module, tensors, cache)
+                    assert hidden_states_cache.channels_dim == channels_dim
+        filtered = self._filter_none_tensors(tensors)
+        filtered_cache = TensorsCache(OrderedDict(
+            (k, v) for k, v in cache.tensors.items() if k in filtered
+        ))
+        return super().info(name, module, filtered, filtered_cache)
 
 
 class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
@@ -151,6 +182,32 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         self.batch_size = min(config.batch_size, len(self.dataset))
         self.config = config
 
+    @staticmethod
+    def _expand_singleton_batch_tensors(data: dict[str, tp.Any]) -> dict[str, tp.Any]:
+        """Expand shared batch-1 conditioning tensors to match the latent batch."""
+        input_args = data.get("input_args", [])
+        if not input_args or not torch.is_tensor(input_args[0]) or input_args[0].ndim == 0:
+            return data
+        batch_size = input_args[0].shape[0]
+        if batch_size <= 1:
+            return data
+
+        def expand(x: tp.Any) -> tp.Any:
+            if torch.is_tensor(x) and x.ndim > 0 and x.shape[0] == 1:
+                return x.expand(batch_size, *x.shape[1:])
+            return x
+
+        def visit(x: tp.Any) -> tp.Any:
+            if isinstance(x, dict):
+                return {k: visit(v) for k, v in x.items()}
+            if isinstance(x, list):
+                return [visit(v) for v in x]
+            if isinstance(x, tuple):
+                return tuple(visit(v) for v in x)
+            return expand(x)
+
+        return visit(data)
+
     def _init_cache(self, name: str, module: nn.Module) -> IOTensorsCache:
         """Initialize cache.
 
@@ -164,6 +221,23 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             `IOTensorsCache`:
                 Cache for inputs and outputs.
         """
+        _is_flux2_single = Flux2SingleTransformerBlock is not None and isinstance(module, Flux2SingleTransformerBlock)
+        if _is_flux2_single:
+            return IOTensorsCache(
+                inputs=TensorsCache(
+                    OrderedDict(
+                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
+                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
+                        temb_mod=TensorCache(channels_dim=1, reshape=LinearReshapeFn()),
+                    )
+                ),
+                outputs=TensorsCache(
+                    OrderedDict(
+                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
+                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
+                    )
+                ),
+            )
         if isinstance(module, FluxSingleTransformerBlock):
             return IOTensorsCache(
                 inputs=TensorsCache(
@@ -180,7 +254,8 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
                     )
                 ),
             )
-        elif isinstance(module, FluxAttention):
+        _is_flux2_attn = Flux2Attention is not None and isinstance(module, Flux2Attention)
+        if isinstance(module, FluxAttention) or _is_flux2_attn:
             return IOTensorsCache(
                 inputs=TensorsCache(
                     OrderedDict(
@@ -189,6 +264,19 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
                     ),
                 ),
                 outputs=TensorCache(),
+            )
+        elif WanAttention is not None and isinstance(module, WanAttention):
+            # WanAttention: cache both hidden_states and encoder_hidden_states
+            # For cross-attention, we need both inputs
+            # hidden_states shape: [batch, seq_len, hidden_dim], channels_dim=-1
+            return IOTensorsCache(
+                inputs=TensorsCache(
+                    OrderedDict(
+                        hidden_states=TensorCache(channels_dim=-1),
+                        encoder_hidden_states=TensorCache(channels_dim=-1),
+                    ),
+                ),
+                outputs=TensorCache(channels_dim=-1),
             )
         elif isinstance(module, Attention):
             return IOTensorsCache(
@@ -208,6 +296,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             batch_size=self.batch_size, shuffle=False, drop_last=True, num_workers=self.config.num_workers
         )
         for data in dataloader:
+            data = self._expand_singleton_batch_tensors(data)
             yield ModuleForwardInput(args=data["input_args"], kwargs=data["input_kwargs"])
 
     def _convert_layer_inputs(
@@ -237,18 +326,69 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             assert len(args) == 0, f"Invalid args: {args}"
         else:
             hidden_states = args[0]
-        if isinstance(m, (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)):
+        block_types = (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)
+        if Flux2TransformerBlock is not None:
+            block_types = block_types + (Flux2TransformerBlock,)
+        if Flux2SingleTransformerBlock is not None:
+            block_types = block_types + (Flux2SingleTransformerBlock,)
+        if WanTransformerBlock is not None:
+            block_types = block_types + (WanTransformerBlock,)
+        if isinstance(m, block_types):
             if "encoder_hidden_states" in kwargs:
                 encoder_hidden_states = kwargs.pop("encoder_hidden_states")
             else:
                 encoder_hidden_states = args[1]
-            return ModuleForwardInput(
-                args=[
-                    hidden_states.detach().cpu() if save_all else MISSING,
-                    encoder_hidden_states.detach().cpu() if save_all else MISSING,
-                ],
-                kwargs=kwargs,
-            )
+
+            # WanTransformerBlock needs temb and rotary_emb
+            if WanTransformerBlock is not None and isinstance(m, WanTransformerBlock):
+                # Extract temb and rotary_emb from args or kwargs
+                if "temb" in kwargs:
+                    temb = kwargs.pop("temb")
+                else:
+                    temb = args[2] if len(args) > 2 else None
+
+                if "rotary_emb" in kwargs:
+                    rotary_emb = kwargs.pop("rotary_emb")
+                else:
+                    rotary_emb = args[3] if len(args) > 3 else None
+
+                # Process rotary_emb: it's a tuple of (cos, sin) tensors
+                if rotary_emb is not None and save_all:
+                    rotary_emb_cpu = tuple(t.detach().cpu() for t in rotary_emb)
+                else:
+                    rotary_emb_cpu = rotary_emb if rotary_emb is not None else MISSING
+
+                # IMPORTANT: For WanTransformerBlock, encoder_hidden_states is shared across blocks
+                # We need to save it on the first call (save_all=True) and reuse it later
+                # Don't use MISSING for encoder_hidden_states as it's not updated by previous layer outputs
+                if isinstance(encoder_hidden_states, _MISSING_TYPE):
+                    # If it's MISSING, keep it as MISSING (will be filtered in unpack)
+                    encoder_hidden_states_save = MISSING
+                else:
+                    # Save the actual tensor (even when save_all=False)
+                    encoder_hidden_states_save = encoder_hidden_states.detach().cpu() if encoder_hidden_states is not None else None
+
+                return ModuleForwardInput(
+                    args=[
+                        hidden_states.detach().cpu() if save_all else MISSING,
+                        encoder_hidden_states_save,
+                        temb.detach().cpu() if (save_all and temb is not None) else (temb if temb is not None else MISSING),
+                        rotary_emb_cpu,
+                    ],
+                    kwargs=kwargs,
+                )
+            else:
+                if encoder_hidden_states is not None:
+                    enc_save = encoder_hidden_states.detach().cpu() if save_all else MISSING
+                else:
+                    enc_save = None
+                return ModuleForwardInput(
+                    args=[
+                        hidden_states.detach().cpu() if save_all else MISSING,
+                        enc_save,
+                    ],
+                    kwargs=kwargs,
+                )
         else:
             return ModuleForwardInput(
                 args=[hidden_states.detach().cpu() if save_all else MISSING, *args[1:]], kwargs=kwargs
@@ -267,10 +407,29 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             `dict[str | int, Any]`:
                 Dictionary for updating the next layer inputs.
         """
-        if isinstance(m, (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)):
+        # Blocks that only return hidden_states (single tensor, not a tuple)
+        _single_output_types = []
+        if WanTransformerBlock is not None:
+            _single_output_types.append(WanTransformerBlock)
+        if _single_output_types and isinstance(m, tuple(_single_output_types)):
+            assert isinstance(outputs, torch.Tensor)
+            return {0: outputs.detach().cpu()}
+
+        # Blocks that may return (encoder_hidden_states, hidden_states) tuple or just hidden_states
+        block_types = (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)
+        if Flux2TransformerBlock is not None:
+            block_types = block_types + (Flux2TransformerBlock,)
+        if Flux2SingleTransformerBlock is not None:
+            block_types = block_types + (Flux2SingleTransformerBlock,)
+        if isinstance(m, block_types):
+            if isinstance(outputs, torch.Tensor):
+                return {0: outputs.detach().cpu()}
             assert isinstance(outputs, tuple) and len(outputs) == 2
             encoder_hidden_states, hidden_states = outputs
-            return {0: hidden_states.detach().cpu(), 1: encoder_hidden_states.detach().cpu()}
+            result = {0: hidden_states.detach().cpu()}
+            if encoder_hidden_states is not None:
+                result[1] = encoder_hidden_states.detach().cpu()
+            return result
         else:
             return super()._convert_layer_outputs(m, outputs)
 
@@ -353,6 +512,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             layer_kwargs.pop("hidden_states", None)
             layer_kwargs.pop("encoder_hidden_states", None)
             layer_kwargs.pop("temb", None)
+            layer_kwargs.pop("temb_mod", None)
             layer_struct = layer_structs[layer_idx]
             if isinstance(layer_struct, DiffusionBlockStruct):
                 assert layer_struct.name == layer_name
@@ -361,9 +521,15 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
                     for attn_struct in transformer_block_struct.iter_attention_structs():
                         if attn_struct.q_proj_name in layer_cache:
                             if not attn_struct.is_cross_attn():
+                                # Self-attention: Q/K/V share hidden_states input
                                 cache = layer_cache[attn_struct.q_proj_name]
                                 layer_cache[attn_struct.k_proj_name] = cache
                                 layer_cache[attn_struct.v_proj_name] = cache
+                        # For WanAttention cross-attention, K/V use k_proj_name cache
+                        if attn_struct.k_proj_name in layer_cache and attn_struct.is_cross_attn():
+                            # Cross-attention (WanAttention): K/V share encoder_hidden_states input
+                            cache = layer_cache[attn_struct.k_proj_name]
+                            layer_cache[attn_struct.v_proj_name] = cache
                         if attn_struct.add_k_proj_name in layer_cache:
                             assert not attn_struct.is_self_attn()
                             cache = layer_cache[attn_struct.add_k_proj_name]

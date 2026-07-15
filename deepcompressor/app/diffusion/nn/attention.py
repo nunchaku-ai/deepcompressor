@@ -22,6 +22,11 @@ except ImportError:
     QwenDoubleStreamAttnProcessor2_0 = None
     apply_rotary_emb_qwen = None
 
+try:
+    from diffusers.models.transformers.transformer_wan import WanAttnProcessor
+except ImportError:
+    WanAttnProcessor = None
+
 from deepcompressor.nn.patch.sdpa import ScaleDotProductAttention
 
 __all__ = ["DiffusionAttentionProcessor"]
@@ -52,6 +57,9 @@ class DiffusionAttentionProcessor(nn.Module):
         elif QwenDoubleStreamAttnProcessor2_0 is not None and isinstance(orig, QwenDoubleStreamAttnProcessor2_0):
             # QwenDoubleStreamAttnProcessor2_0 uses its own RoPE implementation
             self.rope = "qwen"
+        elif WanAttnProcessor is not None and isinstance(orig, WanAttnProcessor):
+            # WanAttnProcessor uses Flux-style RoPE
+            self.rope = apply_flux_rope
         elif isinstance(orig, (AttnProcessor2_0, JointAttnProcessor2_0)):
             self.rope = None
         else:
@@ -69,15 +77,15 @@ class DiffusionAttentionProcessor(nn.Module):
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         assert len(args) == 0 and kwargs.get("scale", None) is None
-        assert attn.spatial_norm is None
-        assert attn.group_norm is None
-        assert attn.norm_cross is None
-        assert not attn.residual_connection
-        assert attn.rescale_output_factor == 1.0
+        assert getattr(attn, "spatial_norm", None) is None
+        assert getattr(attn, "group_norm", None) is None
+        assert getattr(attn, "norm_cross", None) is None
+        assert not getattr(attn, "residual_connection", False)
+        assert getattr(attn, "rescale_output_factor", 1.0) == 1.0
         heads = attn.heads
         head_dim = attn.inner_dim // heads
-        kv_heads = attn.inner_kv_dim // head_dim
-        assert attn.scale == head_dim**-0.5
+        inner_kv_dim = getattr(attn, "inner_kv_dim", attn.inner_dim)
+        kv_heads = inner_kv_dim // head_dim
 
         input_ndim, input_shape = hidden_states.dim(), hidden_states.size()
         if input_ndim > 3:

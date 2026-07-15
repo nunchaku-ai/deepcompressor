@@ -131,7 +131,15 @@ def ptq(  # noqa: C901
             smooth_diffusion(model, config, smooth_cache=smooth_cache)
         else:
             logger.info("- Generating smooth scales")
-            smooth_cache = smooth_diffusion(model, config)
+            smooth_num_samples = getattr(config.calib, "smooth_num_samples", -1)
+            orig_num_samples = config.calib.num_samples
+            if smooth_num_samples > 0 and (orig_num_samples < 0 or smooth_num_samples < orig_num_samples):
+                logger.info(f"- Using {smooth_num_samples} samples for smooth calibration")
+                config.calib.num_samples = smooth_num_samples
+            try:
+                smooth_cache = smooth_diffusion(model, config)
+            finally:
+                config.calib.num_samples = orig_num_samples
             if cache and cache.path.smooth:
                 logger.info(f"- Saving smooth scales to {cache.path.smooth}")
                 os.makedirs(cache.dirpath.smooth, exist_ok=True)
@@ -418,7 +426,6 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
                 num_inference_steps=50,
                 true_cfg_scale=4.0,
                 generator=generator,
-                target_seq_len=target_seq_len,  # Use the configurable parameter
             ).images[0]
             image.save("qwen-image-test.png")
     else:
