@@ -275,6 +275,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 max_size=calib_size,
                 standardize=self.objective == SearchBasedCalibObjective.ProductsError,
                 reshape=self.tensor_type == TensorType.Weights,
+                samplewise=self.objective == SearchBasedCalibObjective.OutputsError,
             )
             for key, ipt in non_empty_ipts.items()
         }

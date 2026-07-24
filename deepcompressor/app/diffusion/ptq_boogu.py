@@ -24,6 +24,7 @@ from deepcompressor.app.diffusion.nn.patch import replace_boogu_feed_forward_wit
 from deepcompressor.app.diffusion.nn.struct import BooguStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.ptq import ptq
 from deepcompressor.utils import tools
+from deepcompressor.utils.distributed import get_distributed_runtime
 
 
 __all__ = ["main"]
@@ -49,7 +50,11 @@ def _ensure_boogu_import(boogu_root: str) -> None:
         sys.path.insert(0, root.as_posix())
 
 
-def _load_transformer(config: DiffusionPtqRunConfig, boogu_config: BooguPtqConfig):
+def _load_transformer(
+    config: DiffusionPtqRunConfig,
+    boogu_config: BooguPtqConfig,
+    device: torch.device | str | None = None,
+):
     _ensure_boogu_import(boogu_config.boogu_root)
     from boogu.models.transformers.transformer_boogu import BooguImageTransformer2DModel
 
@@ -61,7 +66,7 @@ def _load_transformer(config: DiffusionPtqRunConfig, boogu_config: BooguPtqConfi
     )
     model.requires_grad_(False)
     model.eval()
-    return model.to(boogu_config.device)
+    return model.to(device or boogu_config.device)
 
 
 def _resolve_save_options(config: DiffusionPtqRunConfig) -> tuple[str, bool]:
@@ -79,9 +84,20 @@ def main(
     logging_level: int = tools.logging.DEBUG,
 ) -> SimpleNamespace:
     """Quantize the Boogu denoising transformer without loading MLLM or VAE."""
-    config.output.lock()
-    config.dump(path=config.output.get_running_job_path("config.yaml"))
-    tools.logging.setup(path=config.output.get_running_job_path("run.log"), level=logging_level)
+    dist = get_distributed_runtime(initialize=True)
+    if dist.is_distributed:
+        config.output.timestamp = dist.broadcast_object(config.output.timestamp if dist.is_main_process else None)
+    if dist.is_main_process:
+        config.output.lock()
+    config_path = config.output.get_running_job_path("config.yaml")
+    log_path = config.output.get_running_job_path("run.log")
+    if dist.is_distributed and not dist.is_main_process:
+        rank_dirpath = os.path.join(config.output.running_job_dirpath, f"rank-{dist.rank}")
+        os.makedirs(rank_dirpath, exist_ok=True)
+        config_path = os.path.join(rank_dirpath, "config.yaml")
+        log_path = os.path.join(rank_dirpath, "run.log")
+    config.dump(path=config_path)
+    tools.logging.setup(path=log_path, level=logging_level)
     logger = tools.logging.getLogger(__name__)
 
     logger.info("=== Configurations ===")
@@ -90,10 +106,18 @@ def main(
     tools.logging.info(pprint.pformat(boogu_config, indent=2, width=120), logger=logger)
     logger.info("=== Output Directory ===")
     logger.info(config.output.job_dirpath)
+    if dist.is_distributed:
+        logger.info(
+            "=== Distributed PTQ === rank=%d local_rank=%d world_size=%d device=%s",
+            dist.rank,
+            dist.local_rank,
+            dist.world_size,
+            dist.device,
+        )
 
     logger.info("=== Start Quantizing Boogu Transformer ===")
     tools.logging.Formatter.indent_inc()
-    model = _load_transformer(config, boogu_config)
+    model = _load_transformer(config, boogu_config, device=dist.device)
     replace_boogu_feed_forward_with_fused_linear(model)
     model_struct = DiffusionModelStruct.construct(model)
     if not isinstance(model_struct, BooguStruct):
@@ -109,14 +133,16 @@ def main(
     model_struct = ptq(
         model_struct,
         config.quant,
-        cache=config.cache,
+        cache=config.cache if dist.is_main_process else None,
         load_dirpath=config.load_from,
-        save_dirpath=save_dirpath,
+        save_dirpath=save_dirpath if dist.is_main_process else "",
         copy_on_save=config.copy_on_save,
-        save_model=save_model,
+        save_model=save_model and dist.is_main_process,
     )
+    dist.barrier()
     logger.info("=== Boogu Transformer PTQ Complete ===")
-    config.output.unlock()
+    if dist.is_main_process:
+        config.output.unlock()
     return SimpleNamespace(transformer=model_struct.module)
 
 
@@ -136,12 +162,14 @@ if __name__ == "__main__":
     try:
         main(config, boogu_config, logging_level=tools.logging.DEBUG)
     except Exception as error:
+        dist = get_distributed_runtime(initialize=False)
         tools.logging.Formatter.indent_reset()
         tools.logging.error("=== Error ===")
         tools.logging.error(traceback.format_exc())
         tools.logging.shutdown()
         traceback.print_exc()
-        config.output.unlock(error=True)
+        if dist.is_main_process:
+            config.output.unlock(error=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

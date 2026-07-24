@@ -47,6 +47,7 @@ from deepcompressor.data.utils.reshape import AttentionInputReshapeFn, LinearRes
 from deepcompressor.dataset.action import CacheAction, ConcatCacheAction
 from deepcompressor.dataset.cache import BaseCalibCacheLoader
 from deepcompressor.dataset.config import BaseDataLoaderConfig
+from deepcompressor.utils.common import tree_collate
 
 from deepcompressor.app.diffusion.nn.struct import DiffusionBlockStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.dataset.base import DiffusionDataset
@@ -291,9 +292,23 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         else:
             return super()._init_cache(name, module)
 
-    def iter_samples(self) -> tp.Generator[ModuleForwardInput, None, None]:
-        dataloader = self.dataset.build_loader(
-            batch_size=self.batch_size, shuffle=False, drop_last=True, num_workers=self.config.num_workers
+    def iter_samples(
+        self,
+        sample_rank: int = 0,
+        sample_world_size: int = 1,
+    ) -> tp.Generator[ModuleForwardInput, None, None]:
+        dataset = self.dataset
+        if sample_world_size > 1:
+            if sample_rank < 0 or sample_rank >= sample_world_size:
+                raise ValueError(f"sample_rank must be in [0, {sample_world_size}), got {sample_rank}")
+            dataset = torch.utils.data.Subset(dataset, range(sample_rank, len(dataset), sample_world_size))
+        dataloader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=False,
+            drop_last=True,
+            num_workers=self.config.num_workers,
+            collate_fn=tree_collate,
         )
         for data in dataloader:
             data = self._expand_singleton_batch_tensors(data)

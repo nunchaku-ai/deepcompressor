@@ -13,10 +13,12 @@ from ..data.common import TensorType
 from ..quantizer.processor import Quantizer
 from ..utils import math, tools
 from ..utils.common import split_sequence
+from ..utils.distributed import get_distributed_runtime
 from ..utils.hooks import BaseInputPackager, BaseOutputPackager, BaseTensorProcessor
 from .config import SearchBasedCalibObjective, SmoothCalibConfig, SmoothSpanMode
 from .metric import ChannelMetric
 from .search import SearchBasedCalibrator
+from .smooth_parallel import get_local_smooth_candidate_ids
 
 __all__ = [
     "smooth_linear_modules",
@@ -217,12 +219,30 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         self.w_group_shape, self.x_group_shape, self.y_group_shape = w_group_shape, x_group_shape, y_group_shape
         # endregion
         self.alpha_beta_pairs = self.config.get_alpha_beta_pairs()
+        self._dist = get_distributed_runtime(initialize=False)
+        self._task_parallel = (
+            self._dist.is_distributed
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        )
+        self._global_population_size = len(self.alpha_beta_pairs) * len(self.span_mode_pairs)
+        self._local_candidate_ids = (
+            get_local_smooth_candidate_ids(
+                self._global_population_size,
+                self._dist.rank,
+                self._dist.world_size,
+            )
+            if self._task_parallel and self._global_population_size > 0
+            else list(range(self._global_population_size))
+        )
+        self._last_global_candidate_id = 0
+        self._best_global_candidate_id: int | None = None
         self.num_iters = 1
 
     @property
     def population_size(self) -> int:
         """Get the population size."""
-        return len(self.alpha_beta_pairs) * len(self.span_mode_pairs)
+        return len(self._local_candidate_ids)
 
     @property
     def allows_x_quant_for_wgts(self) -> bool:
@@ -407,6 +427,30 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             `torch.Tensor`:
                 The best candidate.
         """
+        if self._task_parallel:
+            local = {
+                "candidate_id": self._best_global_candidate_id,
+                "error": [error.detach().cpu() for error in self.best_error] if self.best_error is not None else None,
+                "scale": self.best_scale.detach().cpu() if self.best_scale is not None else None,
+            }
+            gathered = self._dist.all_gather_object(local)
+            best_error, best_scale = None, None
+            for record in sorted(gathered, key=lambda item: item["candidate_id"]):
+                if record["error"] is None:
+                    continue
+                error = [value.to(device=self.best_scale.device) for value in record["error"]]
+                scale = record["scale"].to(device=self.best_scale.device)
+                best_error, best_scale = self._update_best(
+                    best_error=best_error,
+                    best_scale=best_scale,
+                    error=error,
+                    scale=scale,
+                    numel=error[0].numel(),
+                    num_channels=self.num_in_channels,
+                    num_heads=self.num_heads,
+                    num_head_repeats=self.num_head_repeats,
+                )
+            self.best_error, self.best_scale = best_error, best_scale
         return self.best_scale
 
     def _ask(self) -> torch.Tensor:
@@ -416,13 +460,15 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             `torch.Tensor`:
                 The next candidate.
         """
-        alpha_beta_id, span_pair_id = self._split_candidate_id(self.candidate_id)
+        global_candidate_id = self._local_candidate_ids[self.candidate_id]
+        alpha_beta_id, span_pair_id = self._split_candidate_id(global_candidate_id)
         alpha, beta = self.alpha_beta_pairs[alpha_beta_id]
         a_span, b_span = self.span_pairs[span_pair_id]
         if alpha == 0 and beta == 0:
             scale = torch.ones_like(a_span, dtype=self.develop_dtype)
         else:
             scale = get_smooth_scale(alpha_base=a_span, beta_base=b_span, alpha=alpha, beta=beta)
+        self._last_global_candidate_id = global_candidate_id
         return scale
 
     def _tell(self, error: list[torch.Tensor]) -> None:  # noqa: C901
@@ -435,6 +481,7 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         numel = error[0].numel()
         assert all(e.numel() == numel for e in error)
         scale = self.candidate
+        previous_best_scale = self.best_scale
         self.best_error, self.best_scale = self._update_best(
             best_error=self.best_error,
             best_scale=self.best_scale,
@@ -445,6 +492,8 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             num_heads=self.num_heads,
             num_head_repeats=self.num_head_repeats,
         )
+        if previous_best_scale is not self.best_scale:
+            self._best_global_candidate_id = self._last_global_candidate_id
         if self.logger.level <= tools.logging.DEBUG:
             self.error_history.append(
                 (
@@ -452,7 +501,7 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
                     sum(math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error),
                 )
             )
-            if self.is_last_candidate_in_iter():
+            if self.is_last_candidate_in_iter() and not self._task_parallel:
                 logs: list[list[list[tuple]]] = [[] for _ in range(len(self.span_mode_pairs))]
                 for i in range(self.population_size):
                     c, r = self._split_candidate_id(i)

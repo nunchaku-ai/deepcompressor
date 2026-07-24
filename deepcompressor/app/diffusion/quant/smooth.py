@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Diffusion smooth quantization module."""
 
+import gc
+import os
+import shutil
 import typing as tp
 
 import torch
@@ -11,6 +14,7 @@ from deepcompressor.calib.smooth import ActivationSmoother, smooth_linear_module
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.quantizer import Quantizer
 from deepcompressor.utils import tools
+from deepcompressor.utils.distributed import get_distributed_runtime
 from deepcompressor.utils.hooks import KeyedInputPackager
 
 from ..nn.struct import (
@@ -22,6 +26,7 @@ from ..nn.struct import (
     WanAttentionStruct,
 )
 from .config import DiffusionQuantConfig
+from .file_cache import clear_layer_cache, layer_cache_from_file_shards, layer_cache_to_file_shard, make_file_cache_dir
 from .utils import get_needs_inputs_fn, wrap_joint_attn
 
 __all__ = ["smooth_diffusion"]
@@ -700,26 +705,59 @@ def smooth_diffusion(
         if smooth_cache:
             assert smooth_cache.get("attn.fuse_when_possible", True) == config.smooth.attn.fuse_when_possible
     if not smooth_cache:
+        dist = get_distributed_runtime(initialize=False)
+        shard_samples = dist.is_distributed and torch.distributed.is_available() and torch.distributed.is_initialized()
+        local_device = dist.device if dist.is_distributed else ("cuda" if torch.cuda.is_available() else "cpu")
+        file_cache_dir = (
+            make_file_cache_dir(dist, env_var="DEEPCOMPRESSOR_SMOOTH_FILE_CACHE_DIR", prefix="smooth-")
+            if shard_samples
+            else None
+        )
         with tools.logging.redirect_tqdm():
-            for _, (layer, layer_cache, layer_kwargs) in tqdm(
-                config.calib.build_loader().iter_layer_activations(
-                    model,
-                    needs_inputs_fn=get_needs_inputs_fn(model, config),
-                    skip_pre_modules=True,
-                    skip_post_modules=True,
-                ),
-                desc="smoothing",
-                leave=False,
-                total=model.num_blocks,
-                dynamic_ncols=True,
-            ):
-                smooth_diffusion_layer(
-                    layer=layer,
-                    config=config,
-                    smooth_cache=smooth_cache,
-                    layer_cache=layer_cache,
-                    layer_kwargs=layer_kwargs,
-                )
+            try:
+                for layer_idx, (_, (layer, layer_cache, layer_kwargs)) in enumerate(
+                    tqdm(
+                        config.calib.build_loader().iter_layer_activations(
+                            model,
+                            needs_inputs_fn=get_needs_inputs_fn(model, config),
+                            skip_pre_modules=True,
+                            skip_post_modules=True,
+                            sample_rank=dist.rank if shard_samples else 0,
+                            sample_world_size=dist.world_size if shard_samples else 1,
+                        ),
+                        desc="smoothing",
+                        leave=False,
+                        total=model.num_blocks,
+                        dynamic_ncols=True,
+                    )
+                ):
+                    if shard_samples:
+                        layer_dir = os.path.join(file_cache_dir, f"layer-{layer_idx:05d}")
+                        shard_dir = os.path.join(layer_dir, f"rank-{dist.rank}")
+                        shard_meta = layer_cache_to_file_shard(layer_cache, dirpath=shard_dir, rank=dist.rank)
+                        clear_layer_cache(layer_cache)
+                        del layer_cache
+                        gc.collect()
+                        shards = dist.all_gather_object(shard_meta)
+                        layer_cache = layer_cache_from_file_shards(shards, device=local_device)
+                    smooth_diffusion_layer(
+                        layer=layer,
+                        config=config,
+                        smooth_cache=smooth_cache,
+                        layer_cache=layer_cache,
+                        layer_kwargs=layer_kwargs,
+                    )
+                    if shard_samples:
+                        clear_layer_cache(layer_cache)
+                        del layer_cache, shards, shard_meta
+                        gc.collect()
+                        dist.barrier()
+                        if dist.is_main_process:
+                            shutil.rmtree(layer_dir, ignore_errors=True)
+                        dist.barrier()
+            finally:
+                if shard_samples and dist.is_main_process and file_cache_dir:
+                    shutil.rmtree(file_cache_dir, ignore_errors=True)
     else:
         for layer in model.block_structs:
             smooth_diffusion_layer(layer=layer, config=config, smooth_cache=smooth_cache)

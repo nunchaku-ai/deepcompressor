@@ -29,6 +29,8 @@ quant:
       objective: OutputsError
       strategy: GridSearch
       granularity: Layer
+      sample_batch_size: 1
+      sample_size: -1
       spans:
       - - AbsMax
         - AbsMax
@@ -62,6 +64,8 @@ quant:
     enable_low_rank: true
     low_rank:
       rank: 64
+      sample_batch_size: 1
+      sample_size: -1
       early_stop: true
       degree: 2
       objective: OutputsError

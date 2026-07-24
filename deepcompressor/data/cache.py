@@ -119,7 +119,14 @@ class TensorCache:
         else:
             return [x.view(-1, *x.shape[self.channels_dim :]) for x in self.data]
 
-    def repartition(self, max_batch_size: int, max_size: int, standardize: bool, reshape: bool) -> "TensorCache":
+    def repartition(
+        self,
+        max_batch_size: int,
+        max_size: int,
+        standardize: bool,
+        reshape: bool,
+        samplewise: bool = False,
+    ) -> "TensorCache":
         """Relocate data based on the maximum batch size and size.
 
         Args:
@@ -152,17 +159,32 @@ class TensorCache:
         dim = dim % data[0].ndim
         orig_total = data[0].shape[0] * len(data)
         if max_batch_size > 0:
-            batch_size = data[0].shape[0]
-            if batch_size > max_batch_size:
+            total_rows = sum(x.shape[0] for x in data)
+            if samplewise and self.num_samples > 0 and total_rows > self.num_samples:
+                assert total_rows % self.num_samples == 0, "Cannot infer rows per calibration sample."
+                rows_per_sample = total_rows // self.num_samples
+                assert all(x.shape[0] % rows_per_sample == 0 for x in data)
+                max_rows = max_batch_size * rows_per_sample
+                data = [
+                    x[i * max_rows : min((i + 1) * max_rows, x.shape[0])]
+                    for x in data
+                    for i in range(math.ceil(x.shape[0] / max_rows))
+                ]
+                if max_size > 0 and sum(x.shape[0] for x in data) > max_size * rows_per_sample:
+                    max_chunks = max_size // max_batch_size
+                    assert max_chunks > 0
+                    data = data[:: max(1, int(len(data) // max_chunks))]
+            elif data[0].shape[0] > max_batch_size:
                 data = [
                     x[i * max_batch_size : (i + 1) * max_batch_size]
                     for x in data
-                    for i in range(int(batch_size // max_batch_size))
+                    for i in range(int(x.shape[0] // max_batch_size))
                 ]
-            batch_size = data[0].shape[0]
-            if max_size > 0 and batch_size * len(data) > max_size:
-                assert max_size >= batch_size, "max_size must be greater than or equal to batch_size."
-                data = data[:: int(len(data) // (max_size // batch_size))]
+            if not samplewise:
+                batch_size = data[0].shape[0]
+                if max_size > 0 and batch_size * len(data) > max_size:
+                    assert max_size >= batch_size, "max_size must be greater than or equal to batch_size."
+                    data = data[:: int(len(data) // (max_size // batch_size))]
         else:
             assert max_size < 0, "max_size must be negative if max_batch_size is negative."
         used_total = data[0].shape[0] * len(data)
