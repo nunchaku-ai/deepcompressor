@@ -463,7 +463,8 @@ class DiffusionAttentionStruct(AttentionStruct):
             add_q_proj_rname = "processor.instruct_to_q"
             add_k_proj_rname = "processor.instruct_to_k"
             add_v_proj_rname = "processor.instruct_to_v"
-            add_o_proj_rname = "processor.img_out"
+            o_proj, o_proj_rname = processor.img_out, "processor.img_out"
+            add_o_proj, add_o_proj_rname = processor.instruct_out, "processor.instruct_out"
         elif isinstance(module, WanAttention):
             if module.is_cross_attention:
                 # Cross-attention: q from hidden_states, k/v from encoder_hidden_states
@@ -533,7 +534,9 @@ class DiffusionAttentionStruct(AttentionStruct):
             add_k_proj_rname = "add_k_proj" if add_k_proj is not None else ""
             add_v_proj_rname = "add_v_proj" if add_v_proj is not None else ""
             add_o_proj_rname = "to_add_out" if add_o_proj is not None else ""
-        if getattr(module, "to_out", None) is not None:
+        if is_boogu_double_stream:
+            pass
+        elif getattr(module, "to_out", None) is not None:
             if isinstance(module.to_out, nn.ModuleList):
                 o_proj = module.to_out[0]
                 o_proj_rname = "to_out.0"
@@ -605,8 +608,6 @@ class DiffusionAttentionStruct(AttentionStruct):
                 o_proj_rname=o_proj_rname, add_q_proj_rname=add_q_proj_rname,
                 add_k_proj_rname=add_k_proj_rname, add_v_proj_rname=add_v_proj_rname,
                 add_o_proj_rname=add_o_proj_rname, q_rname="", k_rname="", v_rname="",
-                instruct_o_proj=module.processor.instruct_out,
-                instruct_o_proj_rname="processor.instruct_out",
             )
         if WanAttention is not None and isinstance(module, WanAttention):
             return WanAttentionStruct(
@@ -682,18 +683,7 @@ class DiffusionAttentionStruct(AttentionStruct):
 class BooguDoubleStreamAttentionStruct(DiffusionAttentionStruct):
     """Attention struct for Boogu's processor-owned dual-stream projections."""
 
-    instruct_o_proj: nn.Linear = field(repr=False)
-    instruct_o_proj_rname: str
-
-    def named_key_modules(self) -> tp.Generator[tp.Tuple[str, str, nn.Module, BaseModuleStruct, str], None, None]:
-        yield from super().named_key_modules()
-        yield (
-            self.add_out_proj_key,
-            join_name(self.name, self.instruct_o_proj_rname),
-            self.instruct_o_proj,
-            self,
-            "instruct_o_proj",
-        )
+    pass
 
 
 @dataclass(kw_only=True)

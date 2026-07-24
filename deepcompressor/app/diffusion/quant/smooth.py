@@ -18,6 +18,7 @@ from deepcompressor.utils.distributed import get_distributed_runtime
 from deepcompressor.utils.hooks import KeyedInputPackager
 
 from ..nn.struct import (
+    BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
     DiffusionBlockStruct,
     DiffusionFeedForwardStruct,
@@ -141,6 +142,7 @@ def smooth_diffusion_qkv_proj(
             config_wgts = config.wgts
             if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
                 config_wgts = config.extra_wgts
+            is_boogu_double_stream = isinstance(attn, BooguDoubleStreamAttentionStruct)
             smooth_cache[cache_key] = smooth_linear_modules(
                 prevs,
                 attn.qkv_proj,
@@ -149,16 +151,20 @@ def smooth_diffusion_qkv_proj(
                 weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
                 input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
                 inputs=block_cache[attn.q_proj_name].inputs if block_cache else None,
-                eval_inputs=block_cache[attn.name].inputs if block_cache else None,
-                eval_module=attn,
-                eval_kwargs=attn.filter_kwargs(block_kwargs),
+                eval_inputs=block_cache[cache_key].inputs if block_cache and is_boogu_double_stream else (
+                    block_cache[attn.name].inputs if block_cache else None
+                ),
+                eval_module=attn.q_proj if is_boogu_double_stream else attn,
+                eval_kwargs=None if is_boogu_double_stream else attn.filter_kwargs(block_kwargs),
                 develop_dtype=config.develop_dtype,
             )
             if prevs is None:
                 # we need to register forward pre hook to smooth inputs
                 group_norm = getattr(attn.module, "group_norm", None)
                 spatial_norm = getattr(attn.module, "spatial_norm", None)
-                if group_norm is None and spatial_norm is None:
+                if is_boogu_double_stream:
+                    ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(attn.qkv_proj)
+                elif group_norm is None and spatial_norm is None:
                     ActivationSmoother(
                         smooth_cache[cache_key],
                         channels_dim=-1,
@@ -186,6 +192,7 @@ def smooth_diffusion_qkv_proj(
         config_wgts = config.wgts
         if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
             config_wgts = config.extra_wgts
+        is_boogu_double_stream = isinstance(attn, BooguDoubleStreamAttentionStruct)
         smooth_cache[cache_key] = smooth_linear_modules(
             prevs,
             attn.add_qkv_proj,
@@ -194,9 +201,13 @@ def smooth_diffusion_qkv_proj(
             weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
             input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
             inputs=block_cache[attn.add_k_proj_name].inputs if block_cache else None,
-            eval_inputs=block_cache[attn.name].inputs if block_cache else None,
-            eval_module=wrap_joint_attn(attn, indexes=1) if attn.is_joint_attn() else attn,
-            eval_kwargs=attn.filter_kwargs(block_kwargs),
+            eval_inputs=block_cache[cache_key].inputs if block_cache and is_boogu_double_stream else (
+                block_cache[attn.name].inputs if block_cache else None
+            ),
+            eval_module=attn.add_k_proj if is_boogu_double_stream else (
+                wrap_joint_attn(attn, indexes=1) if attn.is_joint_attn() else attn
+            ),
+            eval_kwargs=None if is_boogu_double_stream else attn.filter_kwargs(block_kwargs),
             develop_dtype=config.develop_dtype,
         )
         if prevs is None:
@@ -224,6 +235,32 @@ def smooth_diffusion_out_proj(  # noqa: C901
         if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
             module_keys.append(module_key)
     if not module_keys:
+        return smooth_cache
+    if isinstance(attn, BooguDoubleStreamAttentionStruct):
+        for module_key, cache_key, module in (
+            (attn.out_proj_key, attn.o_proj_name, attn.o_proj),
+            (attn.add_out_proj_key, attn.add_o_proj_name, attn.add_o_proj),
+        ):
+            if module_key not in module_keys:
+                continue
+            logger.debug("- %s", cache_key)
+            config_wgts = config.wgts
+            if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
+                config_wgts = config.extra_wgts
+            smooth_cache[cache_key] = smooth_linear_modules(
+                None,
+                module,
+                scale=smooth_cache.get(cache_key),
+                config=config.smooth.proj,
+                weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
+                input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
+                inputs=block_cache[cache_key].inputs if block_cache else None,
+                eval_inputs=block_cache[cache_key].inputs if block_cache else None,
+                eval_module=module,
+                develop_dtype=config.develop_dtype,
+            )
+            ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(module)
+            module.in_smooth_cache_key = cache_key
         return smooth_cache
     exclusive = False
     if config.enabled_wgts and config.wgts.enabled_low_rank:
