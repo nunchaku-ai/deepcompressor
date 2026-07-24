@@ -20,7 +20,10 @@ if DEFAULT_BOOGU_ROOT.is_dir() and DEFAULT_BOOGU_ROOT.as_posix() not in sys.path
     sys.path.insert(0, DEFAULT_BOOGU_ROOT.as_posix())
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
-from deepcompressor.app.diffusion.nn.patch import replace_boogu_feed_forward_with_fused_linear
+from deepcompressor.app.diffusion.nn.patch import (
+    replace_boogu_feed_forward_with_fused_linear,
+    shift_boogu_silu_linear_inputs,
+)
 from deepcompressor.app.diffusion.nn.struct import BooguStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.ptq import ptq
 from deepcompressor.utils import tools
@@ -119,6 +122,7 @@ def main(
     tools.logging.Formatter.indent_inc()
     model = _load_transformer(config, boogu_config, device=dist.device)
     replace_boogu_feed_forward_with_fused_linear(model)
+    shift_boogu_silu_linear_inputs(model)
     model_struct = DiffusionModelStruct.construct(model)
     if not isinstance(model_struct, BooguStruct):
         raise TypeError(f"Expected BooguStruct, got {type(model_struct).__name__}")

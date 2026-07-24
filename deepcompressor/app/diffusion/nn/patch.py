@@ -39,13 +39,39 @@ __all__ = [
     "replace_fused_linear_with_concat_linear",
     "replace_boogu_feed_forward_with_fused_linear",
     "replace_attn_processor",
+    "shift_boogu_silu_linear_inputs",
     "shift_input_activations",
 ]
 
 try:
-    from boogu.models.transformers.block_lumina2 import LuminaFeedForward
+    from boogu.models.transformers.block_lumina2 import (
+        LuminaFeedForward,
+        LuminaLayerNormContinuous,
+        LuminaRMSNormZero,
+    )
 except ImportError:
     LuminaFeedForward = None
+    LuminaLayerNormContinuous = None
+    LuminaRMSNormZero = None
+
+
+def shift_boogu_silu_linear_inputs(model: nn.Module) -> None:
+    """Shift inputs of Boogu modulation Linears that directly follow SiLU."""
+    if LuminaRMSNormZero is None or LuminaLayerNormContinuous is None:
+        return
+    logger = tools.logging.getLogger(__name__)
+    replacements: list[tuple[str, nn.Module, str, nn.Linear]] = []
+    for name, module in model.named_modules():
+        if isinstance(module, LuminaRMSNormZero) and isinstance(module.linear, nn.Linear):
+            replacements.append((name, module, "linear", module.linear))
+        elif isinstance(module, LuminaLayerNormContinuous) and isinstance(module.linear_1, nn.Linear):
+            replacements.append((name, module, "linear_1", module.linear_1))
+    logger.info("Shifting SiLU inputs for %d Boogu modulation Linears.", len(replacements))
+    for name, parent, field_name, linear in replacements:
+        shifted = ShiftedLinear.from_linear(linear, shift=0.2734375)
+        shifted.linear.unsigned = True
+        setattr(parent, field_name, shifted)
+        logger.debug("- Shifted %s.%s by 0.2734375", name, field_name)
 
 
 def replace_boogu_feed_forward_with_fused_linear(model: nn.Module) -> None:
