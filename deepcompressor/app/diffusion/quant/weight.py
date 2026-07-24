@@ -13,12 +13,23 @@ from deepcompressor.data.zero import ZeroPointDomain
 from deepcompressor.nn.patch.lowrank import LowRankBranch
 from deepcompressor.utils import tools
 
-from ..nn.struct import DiffusionAttentionStruct, DiffusionBlockStruct, DiffusionModelStruct, DiffusionModuleStruct
+from ..nn.struct import (
+    BooguDoubleStreamAttentionStruct,
+    DiffusionAttentionStruct,
+    DiffusionBlockStruct,
+    DiffusionModelStruct,
+    DiffusionModuleStruct,
+)
 from .config import DiffusionQuantConfig
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .utils import get_needs_inputs_fn, wrap_joint_attn
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
+
+
+def _get_input_cache_name(module_name: str, parent: DiffusionModuleStruct, field_name: str) -> str:
+    """Return the cached module name for projections that share an input."""
+    return module_name
 
 
 @torch.inference_mode()
@@ -49,6 +60,7 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
     layer_cache = layer_cache or {}
     layer_kwargs = layer_kwargs or {}
     for module_key, module_name, module, parent, field_name in layer.named_key_modules():
+        input_cache_name = _get_input_cache_name(module_name, parent, field_name)
         modules, module_names = [module], [module_name]
         if not config.wgts.low_rank.exclusive:
             if field_name.endswith(("q_proj", "k_proj", "v_proj")):
@@ -112,7 +124,9 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                         continue
         if field_name.endswith(("q_proj", "k_proj")):
             assert isinstance(parent, DiffusionAttentionStruct)
-            if parent.parent.parallel and parent.idx == 0:
+            if isinstance(parent, BooguDoubleStreamAttentionStruct):
+                eval_module, eval_name, eval_kwargs = module, input_cache_name, None
+            elif parent.parent.parallel and parent.idx == 0:
                 eval_module = parent.parent.module
                 eval_name = parent.parent.name
                 eval_kwargs = layer_kwargs
@@ -120,7 +134,11 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                 eval_module = parent.module
                 eval_name = parent.name
                 eval_kwargs = parent.filter_kwargs(layer_kwargs)
-            if parent.is_joint_attn() and "add_" in field_name:
+            if (
+                not isinstance(parent, BooguDoubleStreamAttentionStruct)
+                and parent.is_joint_attn()
+                and "add_" in field_name
+            ):
                 eval_module = wrap_joint_attn(eval_module, indexes=1)
         else:
             eval_module, eval_name, eval_kwargs = module, module_name, None
@@ -147,8 +165,10 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                         config.ipts, key=module_key, channels_dim=channels_dim
                     ),
                     modules=modules,
-                    inputs=layer_cache[module_name].inputs if layer_cache else None,
-                    eval_inputs=layer_cache[eval_name].inputs if layer_cache else None,
+                    inputs=layer_cache[input_cache_name].inputs if layer_cache else None,
+                    eval_inputs=layer_cache[
+                        _get_input_cache_name(eval_name, parent, field_name)
+                    ].inputs if layer_cache else None,
                     eval_module=eval_module,
                     eval_kwargs=eval_kwargs,
                 ).state_dict()
@@ -211,9 +231,12 @@ def update_diffusion_block_weight_quantizer_state_dict(
     logger.debug("- Calibrating weights: block %s", layer.name)
     tools.logging.Formatter.indent_inc()
     for module_key, module_name, module, parent, field_name in layer.named_key_modules():
+        input_cache_name = _get_input_cache_name(module_name, parent, field_name)
         if field_name.endswith(("q_proj", "k_proj")):
             assert isinstance(parent, DiffusionAttentionStruct)
-            if parent.parent.parallel and parent.idx == 0:
+            if isinstance(parent, BooguDoubleStreamAttentionStruct):
+                eval_module, eval_name, eval_kwargs = module, input_cache_name, None
+            elif parent.parent.parallel and parent.idx == 0:
                 eval_module = parent.parent.module
                 eval_name = parent.parent.name
                 eval_kwargs = layer_kwargs
@@ -221,7 +244,11 @@ def update_diffusion_block_weight_quantizer_state_dict(
                 eval_module = parent.module
                 eval_name = parent.name
                 eval_kwargs = parent.filter_kwargs(layer_kwargs)
-            if parent.is_joint_attn() and "add_" in field_name:
+            if (
+                not isinstance(parent, BooguDoubleStreamAttentionStruct)
+                and parent.is_joint_attn()
+                and "add_" in field_name
+            ):
                 eval_module = wrap_joint_attn(eval_module, indexes=1)
         else:
             eval_module, eval_name, eval_kwargs = module, module_name, None
@@ -234,8 +261,10 @@ def update_diffusion_block_weight_quantizer_state_dict(
                 logger.debug("- Calibrating %s.weight quantizer", module_name)
                 quantizer.calibrate_dynamic_range(
                     module=module,
-                    inputs=layer_cache[module_name].inputs if layer_cache else None,
-                    eval_inputs=layer_cache[eval_name].inputs if layer_cache else None,
+                    inputs=layer_cache[input_cache_name].inputs if layer_cache else None,
+                    eval_inputs=layer_cache[
+                        _get_input_cache_name(eval_name, parent, field_name)
+                    ].inputs if layer_cache else None,
                     eval_module=eval_module,
                     eval_kwargs=eval_kwargs,
                 )
@@ -284,7 +313,7 @@ def quantize_diffusion_block_weights(
     scale_state_dict: dict[str, torch.Tensor | float | None] = {}
 
     tools.logging.Formatter.indent_inc()
-    for module_key, module_name, module, _, _ in layer.named_key_modules():
+    for module_key, module_name, module, parent, field_name in layer.named_key_modules():
         if module_name in quantizer_state_dict:
             param_name = f"{module_name}.weight"
             logger.debug("- Quantizing %s", param_name)
@@ -298,7 +327,9 @@ def quantize_diffusion_block_weights(
             quantizer.load_state_dict(quantizer_state_dict[module_name], device=module.weight.device)
             result = quantizer.quantize(
                 module.weight.data,
-                inputs=layer_cache[module_name].inputs.front() if layer_cache else None,
+                inputs=layer_cache[
+                    _get_input_cache_name(module_name, parent, field_name)
+                ].inputs.front() if layer_cache else None,
                 return_with_dequant=True,
                 return_with_quant=return_with_scale_state_dict,
             )

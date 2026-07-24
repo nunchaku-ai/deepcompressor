@@ -23,7 +23,12 @@ except ImportError:
     WanAttention = None
 
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear, SplitOutputLinear
+from deepcompressor.nn.patch.linear import (
+    ConcatLinear,
+    FusedSwiGLUFeedForward,
+    ShiftedLinear,
+    SplitOutputLinear,
+)
 from deepcompressor.utils import patch, tools
 
 from .attention import DiffusionAttentionProcessor
@@ -32,9 +37,39 @@ from .struct import DiffusionFeedForwardStruct, DiffusionModelStruct, DiffusionR
 __all__ = [
     "replace_up_block_conv_with_concat_conv",
     "replace_fused_linear_with_concat_linear",
+    "replace_boogu_feed_forward_with_fused_linear",
     "replace_attn_processor",
     "shift_input_activations",
 ]
+
+try:
+    from boogu.models.transformers.block_lumina2 import LuminaFeedForward
+except ImportError:
+    LuminaFeedForward = None
+
+
+def replace_boogu_feed_forward_with_fused_linear(model: nn.Module) -> None:
+    """Fuse Boogu LuminaFeedForward's two SwiGLU input projections."""
+    if LuminaFeedForward is None:
+        return
+    logger = tools.logging.getLogger(__name__)
+    parents_map = patch.get_module_parents_map(model)
+    replacements = [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, LuminaFeedForward) and not isinstance(module, FusedSwiGLUFeedForward)
+    ]
+    logger.info("Fusing Boogu feed-forward input projections in %d modules.", len(replacements))
+    for name, module in replacements:
+        fused = FusedSwiGLUFeedForward(
+            module.linear_1,
+            module.linear_2,
+            module.linear_3,
+            module.swiglu,
+        )
+        for _, parent_module, child_name in parents_map[module]:
+            setattr(parent_module, child_name, fused)
+        logger.debug("- Fused %s.linear_1 and %s.linear_3", name, name)
 
 
 def replace_up_block_conv_with_concat_conv(model: nn.Module) -> None:

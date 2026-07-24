@@ -3,7 +3,12 @@ import typing as tp
 import torch
 import torch.nn as nn
 
-from ..nn.struct import DiffusionAttentionStruct, DiffusionFeedForwardStruct, DiffusionModelStruct
+from ..nn.struct import (
+    BooguDoubleStreamAttentionStruct,
+    DiffusionAttentionStruct,
+    DiffusionFeedForwardStruct,
+    DiffusionModelStruct,
+)
 from .config import DiffusionQuantConfig
 
 __all__ = ["get_needs_inputs_fn", "get_needs_outputs_fn", "wrap_joint_attn"]
@@ -50,6 +55,9 @@ def get_needs_inputs_fn(
                 if field_name.endswith("o_proj"):
                     needs_inputs_names.add(module_name)
                 elif field_name in ("q_proj", "k_proj", "v_proj"):
+                    if isinstance(parent, BooguDoubleStreamAttentionStruct):
+                        needs_inputs_names.add(parent.q_proj_name)
+                        continue
                     # For WanAttention cross-attention, Q/K/V have different input sources
                     from ..nn.struct import WanAttentionStruct
                     if isinstance(parent, WanAttentionStruct) and parent.is_cross_attn():

@@ -1,0 +1,51 @@
+pipeline:
+  name: boogu-image-0.1-edit-turbo
+  dtype: torch.bfloat16
+  device: cuda:0
+  task: image-to-image
+
+eval:
+  num_steps: 4
+  guidance_scale: 1.0
+  protocol: dmd{num_steps}-g{guidance_scale}
+
+boogu:
+  model_path: Boogu/Boogu-Image-0.1-Edit-Turbo
+  boogu_root: Boogu-Image
+  device: cuda:0
+  local_files_only: true
+
+quant:
+  calib:
+    data: qdiff-edit
+    path: datasets/torch.bfloat16/boogu-image-0.1-edit-turbo/dmd4-g1.0/qdiff-edit/s128
+    num_samples: 128
+    batch_size: 1
+    num_workers: 1
+  wgts:
+    dtype: sint4
+    group_shapes:
+    - - 1
+      - 32
+    scale_dtypes:
+    - null
+    enable_calib_range: true
+    calib_range:
+      objective: OutputsError
+      strategy: GridSearch
+      granularity: Layer
+      sample_batch_size: 1
+      sample_size: -1
+      element_batch_size: 64
+      element_size: 512
+      max_shrink: 0.05
+      max_expand: 1.0
+      num_grids: 2
+  ipts:
+    dtype: null
+  opts:
+    dtype: null
+
+skip_gen: true
+skip_eval: true
+save_model: false

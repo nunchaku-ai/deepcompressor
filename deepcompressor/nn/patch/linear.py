@@ -4,7 +4,41 @@
 import torch
 import torch.nn as nn
 
-__all__ = ["ConcatLinear", "SplitOutputLinear", "ShiftedLinear"]
+__all__ = ["ConcatLinear", "FusedSwiGLUFeedForward", "SplitOutputLinear", "ShiftedLinear"]
+
+
+class FusedSwiGLUFeedForward(nn.Module):
+    """SwiGLU feed-forward with its two input projections fused along output channels."""
+
+    def __init__(
+        self,
+        linear_1: nn.Linear,
+        linear_2: nn.Linear,
+        linear_3: nn.Linear,
+        activation,
+    ) -> None:
+        super().__init__()
+        assert linear_1.in_features == linear_3.in_features
+        assert linear_1.out_features == linear_3.out_features
+        assert (linear_1.bias is None) == (linear_3.bias is None)
+        self.intermediate_size = linear_1.out_features
+        self.linear_1 = nn.Linear(
+            linear_1.in_features,
+            linear_1.out_features + linear_3.out_features,
+            bias=linear_1.bias is not None,
+            device=linear_1.weight.device,
+            dtype=linear_1.weight.dtype,
+        )
+        with torch.no_grad():
+            self.linear_1.weight.copy_(torch.cat((linear_1.weight, linear_3.weight), dim=0))
+            if self.linear_1.bias is not None:
+                self.linear_1.bias.copy_(torch.cat((linear_1.bias, linear_3.bias), dim=0))
+        self.linear_2 = linear_2
+        self.activation = activation
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h1, h2 = self.linear_1(x).split(self.intermediate_size, dim=-1)
+        return self.linear_2(self.activation(h1, h2))
 
 
 class ConcatLinear(nn.Module):

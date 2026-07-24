@@ -96,7 +96,12 @@ except ImportError:
     Flux2KleinPipeline = None
 
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear, SplitOutputLinear
+from deepcompressor.nn.patch.linear import (
+    ConcatLinear,
+    FusedSwiGLUFeedForward,
+    ShiftedLinear,
+    SplitOutputLinear,
+)
 from deepcompressor.nn.struct.attn import (
     AttentionConfigStruct,
     AttentionStruct,
@@ -111,6 +116,27 @@ from deepcompressor.utils.common import join_name
 from .attention import DiffusionAttentionProcessor
 from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
 #from ..wan_i2v import WanImageToVideoPipelineForQuant
+
+try:
+    from boogu.models.transformers.block_lumina2 import LuminaFeedForward
+    from boogu.models.transformers.transformer_boogu import (
+        BooguImageDoubleStreamTransformerBlock,
+        BooguImageContextRefinerTransformerBlock,
+        BooguImageNoiseRefinerTransformerBlock,
+        BooguImageRefImgRefinerTransformerBlock,
+        BooguImageSingleStreamTransformerBlock,
+        BooguImageTransformer2DModel,
+        BooguImageTransformerBlock,
+    )
+except ImportError:
+    LuminaFeedForward = None
+    BooguImageDoubleStreamTransformerBlock = None
+    BooguImageContextRefinerTransformerBlock = None
+    BooguImageNoiseRefinerTransformerBlock = None
+    BooguImageRefImgRefinerTransformerBlock = None
+    BooguImageSingleStreamTransformerBlock = None
+    BooguImageTransformer2DModel = None
+    BooguImageTransformerBlock = None
 
 # endregion
 
@@ -129,6 +155,17 @@ _DIT_BLOCK_CLS_LIST = [
 ]
 if Flux2TransformerBlock is not None:
     _DIT_BLOCK_CLS_LIST.extend([Flux2TransformerBlock, Flux2SingleTransformerBlock])
+if BooguImageTransformerBlock is not None:
+    _DIT_BLOCK_CLS_LIST.extend(
+        [
+            BooguImageTransformerBlock,
+            BooguImageNoiseRefinerTransformerBlock,
+            BooguImageRefImgRefinerTransformerBlock,
+            BooguImageContextRefinerTransformerBlock,
+            BooguImageSingleStreamTransformerBlock,
+            BooguImageDoubleStreamTransformerBlock,
+        ]
+    )
 DIT_BLOCK_CLS = tp.Union[tuple(_DIT_BLOCK_CLS_LIST)]
 UNET_BLOCK_CLS = tp.Union[
     DownBlock2D,
@@ -149,6 +186,8 @@ _DIT_CLS_LIST = [
 ]
 if Flux2Transformer2DModel is not None:
     _DIT_CLS_LIST.append(Flux2Transformer2DModel)
+if BooguImageTransformer2DModel is not None:
+    _DIT_CLS_LIST.append(BooguImageTransformer2DModel)
 DIT_CLS = tp.Union[tuple(_DIT_CLS_LIST)]
 UNET_CLS = tp.Union[UNet2DModel, UNet2DConditionModel]
 MODEL_CLS = tp.Union[DIT_CLS, UNET_CLS]
@@ -407,7 +446,25 @@ class DiffusionAttentionStruct(AttentionStruct):
         internal_add_v_proj_rname = ""
 
         # WanAttention: check is_cross_attention to determine structure
-        if isinstance(module, WanAttention):
+        is_boogu_double_stream = all(
+            hasattr(module.processor, name)
+            for name in ("img_to_q", "img_to_k", "img_to_v", "instruct_to_q", "instruct_to_k", "instruct_to_v")
+        )
+        if is_boogu_double_stream:
+            processor = module.processor
+            q_proj, k_proj, v_proj = processor.img_to_q, processor.img_to_k, processor.img_to_v
+            add_q_proj = processor.instruct_to_q
+            add_k_proj = processor.instruct_to_k
+            add_v_proj = processor.instruct_to_v
+            add_o_proj = processor.img_out
+            q_proj_rname, k_proj_rname, v_proj_rname = (
+                "processor.img_to_q", "processor.img_to_k", "processor.img_to_v"
+            )
+            add_q_proj_rname = "processor.instruct_to_q"
+            add_k_proj_rname = "processor.instruct_to_k"
+            add_v_proj_rname = "processor.instruct_to_v"
+            add_o_proj_rname = "processor.img_out"
+        elif isinstance(module, WanAttention):
             if module.is_cross_attention:
                 # Cross-attention: q from hidden_states, k/v from encoder_hidden_states
                 # WanAttention cross-attention may also have add_k_proj/add_v_proj for image conditioning
@@ -507,9 +564,13 @@ class DiffusionAttentionStruct(AttentionStruct):
                 o_proj_rname = ".attn.to_out.linears.0"
         else:
             raise RuntimeError("Cannot find the output projection.")
-        if isinstance(module.processor, DiffusionAttentionProcessor):
+        if is_boogu_double_stream:
+            with_rope = True
+        elif isinstance(module.processor, DiffusionAttentionProcessor):
             with_rope = module.processor.rope is not None
         elif module.processor.__class__.__name__.startswith("Flux"):
+            with_rope = True
+        elif module.processor.__class__.__name__.startswith("BooguImage"):
             with_rope = True
         else:
             with_rope = False  # TODO: fix for other processors
@@ -534,6 +595,19 @@ class DiffusionAttentionStruct(AttentionStruct):
             linear_attn=isinstance(module.processor, SanaLinearAttnProcessor2_0),
         )
         # For WanAttention, always use WanAttentionStruct (to handle cross-attention correctly)
+        if is_boogu_double_stream:
+            return BooguDoubleStreamAttentionStruct(
+                module=module, parent=parent, fname=fname, idx=idx, rname=rname, rkey=rkey, config=config,
+                q_proj=q_proj, k_proj=k_proj, v_proj=v_proj, o_proj=o_proj,
+                add_q_proj=add_q_proj, add_k_proj=add_k_proj, add_v_proj=add_v_proj, add_o_proj=add_o_proj,
+                q=None, k=None, v=None,
+                q_proj_rname=q_proj_rname, k_proj_rname=k_proj_rname, v_proj_rname=v_proj_rname,
+                o_proj_rname=o_proj_rname, add_q_proj_rname=add_q_proj_rname,
+                add_k_proj_rname=add_k_proj_rname, add_v_proj_rname=add_v_proj_rname,
+                add_o_proj_rname=add_o_proj_rname, q_rname="", k_rname="", v_rname="",
+                instruct_o_proj=module.processor.instruct_out,
+                instruct_o_proj_rname="processor.instruct_out",
+            )
         if WanAttention is not None and isinstance(module, WanAttention):
             return WanAttentionStruct(
                 module=module,
@@ -602,6 +676,24 @@ class DiffusionAttentionStruct(AttentionStruct):
                 k_rname="",
                 v_rname="",
             )
+
+
+@dataclass(kw_only=True)
+class BooguDoubleStreamAttentionStruct(DiffusionAttentionStruct):
+    """Attention struct for Boogu's processor-owned dual-stream projections."""
+
+    instruct_o_proj: nn.Linear = field(repr=False)
+    instruct_o_proj_rname: str
+
+    def named_key_modules(self) -> tp.Generator[tp.Tuple[str, str, nn.Module, BaseModuleStruct, str], None, None]:
+        yield from super().named_key_modules()
+        yield (
+            self.add_out_proj_key,
+            join_name(self.name, self.instruct_o_proj_rname),
+            self.instruct_o_proj,
+            self,
+            "instruct_o_proj",
+        )
 
 
 @dataclass(kw_only=True)
@@ -898,6 +990,13 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
                 down_proj, down_proj_rname = layer_2, "attn.to_out.linears.1"
             ffn = nn.Sequential(up_proj, psa.mlp_act_fn, layer_2)
             assert not rname, f"Unsupported rname: {rname}"
+        elif isinstance(module, FusedSwiGLUFeedForward):
+            up_proj, up_proj_rname = module.linear_1, "linear_1"
+            down_proj, down_proj_rname = module.linear_2, "linear_2"
+            act_type = "swish_glu"
+            ffn = module
+        elif LuminaFeedForward is not None and isinstance(module, LuminaFeedForward):
+            raise RuntimeError("LuminaFeedForward input projections must be fused before constructing the model struct")
         elif isinstance(module, GLUMBConv):
             ffn = module
             up_proj, up_proj_rname = module.conv_inverted, "conv_inverted"
@@ -1058,7 +1157,34 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionTransformerBlockStruct":
-        if isinstance(module, (BasicTransformerBlock, SanaTransformerBlock)):
+        if BooguImageDoubleStreamTransformerBlock is not None and isinstance(
+            module, BooguImageDoubleStreamTransformerBlock
+        ):
+            parallel = False
+            norm_type = add_norm_type = "ada_norm_zero" if module.modulation else "rms_norm"
+            pre_attn_norms = [module.img_norm1, module.img_norm3]
+            pre_attn_norm_rnames = ["img_norm1", "img_norm3"]
+            attns = [module.img_instruct_attn, module.img_self_attn]
+            attn_rnames = ["img_instruct_attn", "img_self_attn"]
+            pre_attn_add_norms = [module.instruct_norm1, None]
+            pre_attn_add_norm_rnames = ["instruct_norm1", ""]
+            pre_ffn_norm, pre_ffn_norm_rname = module.img_ffn_norm1, "img_ffn_norm1"
+            ffn, ffn_rname = module.img_feed_forward, "img_feed_forward"
+            pre_add_ffn_norm = module.instruct_ffn_norm1
+            pre_add_ffn_norm_rname = "instruct_ffn_norm1"
+            add_ffn, add_ffn_rname = module.instruct_feed_forward, "instruct_feed_forward"
+            mod, mod_rname = module.img_norm2, "img_norm2"
+            add_mod, add_mod_rname = module.instruct_norm2, "instruct_norm2"
+        elif BooguImageTransformerBlock is not None and isinstance(module, BooguImageTransformerBlock):
+            parallel = False
+            norm_type = add_norm_type = "ada_norm_zero" if module.modulation else "rms_norm"
+            pre_attn_norms, pre_attn_norm_rnames = [module.norm1], ["norm1"]
+            attns, attn_rnames = [module.attn], ["attn"]
+            pre_attn_add_norms, pre_attn_add_norm_rnames = [None], [""]
+            pre_ffn_norm, pre_ffn_norm_rname = module.ffn_norm1, "ffn_norm1"
+            ffn, ffn_rname = module.feed_forward, "feed_forward"
+            pre_add_ffn_norm, pre_add_ffn_norm_rname, add_ffn, add_ffn_rname = None, "", None, ""
+        elif isinstance(module, (BasicTransformerBlock, SanaTransformerBlock)):
             parallel = False
             if isinstance(module, SanaTransformerBlock):
                 norm_type = add_norm_type = "ada_norm_single"
@@ -2222,6 +2348,8 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
             return FluxStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         elif Flux2Transformer2DModel is not None and isinstance(module, Flux2Transformer2DModel):
             return Flux2Struct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        elif BooguImageTransformer2DModel is not None and isinstance(module, BooguImageTransformer2DModel):
+            return BooguStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         else:
             if isinstance(module, PixArtTransformer2DModel):
                 input_embed, input_embed_rname = module.pos_embed, "pos_embed"
@@ -2591,6 +2719,118 @@ class Flux2Struct(FluxStruct):
         raise NotImplementedError(f"Unsupported module type: {type(module)}")
 
 
+@dataclass(kw_only=True)
+class BooguStruct(FluxStruct):
+    """Struct for Boogu-Image's refiner, double-stream, and single-stream transformer."""
+
+    module: tp.Any = field(repr=False, kw_only=False)
+    context_refiner: nn.ModuleList = field(repr=False)
+    noise_refiner: nn.ModuleList = field(repr=False)
+    ref_image_refiner: nn.ModuleList = field(repr=False)
+    ref_image_embed: nn.Linear = field(repr=False)
+    refiner_block_structs: list[DiffusionTransformerBlockStruct] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        groups = (
+            ("context_refiner", self.context_refiner),
+            ("noise_refiner", self.noise_refiner),
+            ("ref_image_refiner", self.ref_image_refiner),
+        )
+        self.refiner_block_structs = []
+        for group_name, modules in groups:
+            names = [join_name(self.name, f"{group_name}.{idx}") for idx in range(len(modules))]
+            setattr(self, f"{group_name}_names", names)
+            for idx, block in enumerate(modules):
+                self.refiner_block_structs.append(
+                    self.transformer_block_struct_cls.construct(
+                        block,
+                        parent=self,
+                        fname=group_name,
+                        rname=f"{group_name}.{idx}",
+                        rkey=self.transformer_block_rkey,
+                        idx=idx,
+                    )
+                )
+        ref_embed_name = join_name(self.name, "ref_image_patch_embedder")
+        self.ref_image_embed_name = ref_embed_name
+        self.pre_module_structs[ref_embed_name] = DiffusionModuleStruct(
+            self.ref_image_embed,
+            parent=self,
+            fname="ref_image_embed",
+            rname="ref_image_patch_embedder",
+            rkey=self.input_embed_rkey,
+        )
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.block_structs)
+
+    @property
+    def block_structs(self) -> list[DiffusionTransformerBlockStruct]:
+        return [*self.refiner_block_structs, *self.transformer_block_structs, *self.single_transformer_block_structs]
+
+    @property
+    def block_names(self) -> list[str]:
+        return [block.name for block in self.block_structs]
+
+    def _get_iter_block_activations_args(
+        self, **input_kwargs
+    ) -> tuple[list[nn.Module], list[DiffusionModuleStruct | DiffusionBlockStruct], list[bool], list[bool]]:
+        layers: list[nn.Module] = []
+        structs: list[DiffusionBlockStruct] = []
+        uses: list[bool] = []
+        offset = 0
+        for modules in (
+            self.context_refiner,
+            self.noise_refiner,
+            self.ref_image_refiner,
+            self.transformer_blocks,
+            self.single_transformer_blocks,
+        ):
+            count = len(modules)
+            layers.extend(modules)
+            structs.extend(self.block_structs[offset : offset + count])
+            uses.extend([False] + [True] * (count - 1) if count else [])
+            offset += count
+        return layers, structs, [False] * len(layers), uses
+
+    @staticmethod
+    def _default_construct(
+        module: tp.Any,
+        /,
+        parent: tp.Optional[BaseModuleStruct] = None,
+        fname: str = "",
+        rname: str = "",
+        rkey: str = "",
+        idx: int = 0,
+        **kwargs,
+    ) -> "BooguStruct":
+        if BooguImageTransformer2DModel is not None and isinstance(module, BooguImageTransformer2DModel):
+            return BooguStruct(
+                module=module, parent=parent, fname=fname, idx=idx, rname=rname, rkey=rkey,
+                input_embed=module.x_embedder,
+                time_embed=module.time_caption_embed,
+                text_embed=None,
+                transformer_blocks=module.double_stream_layers,
+                single_transformer_blocks=module.single_stream_layers,
+                norm_out=module.norm_out,
+                proj_out=None,
+                input_embed_rname="x_embedder",
+                time_embed_rname="time_caption_embed",
+                text_embed_rname="",
+                norm_out_rname="norm_out",
+                proj_out_rname="",
+                transformer_blocks_rname="double_stream_layers",
+                single_transformer_blocks_rname="single_stream_layers",
+                context_refiner=module.context_refiner,
+                noise_refiner=module.noise_refiner,
+                ref_image_refiner=module.ref_image_refiner,
+                ref_image_embed=module.ref_image_patch_embedder,
+            )
+        raise NotImplementedError(f"Unsupported module type: {type(module)}")
+
+
 _attn_factory_types = [Attention, FluxAttention, WanAttention]
 if Flux2Attention is not None:
     _attn_factory_types.append(Flux2Attention)
@@ -2603,6 +2843,9 @@ if Flux2FeedForward is not None:
     _ffn_factory_types.append(Flux2FeedForward)
 if Flux2SingleTransformerBlock is not None:
     _ffn_factory_types.append(Flux2SingleTransformerBlock)
+if LuminaFeedForward is not None:
+    _ffn_factory_types.append(LuminaFeedForward)
+_ffn_factory_types.append(FusedSwiGLUFeedForward)
 DiffusionFeedForwardStruct.register_factory(tuple(_ffn_factory_types), DiffusionFeedForwardStruct._default_construct)
 
 DiffusionTransformerBlockStruct.register_factory(DIT_BLOCK_CLS, DiffusionTransformerBlockStruct._default_construct)
@@ -2619,6 +2862,9 @@ if Flux2KleinPipeline is not None and Flux2Transformer2DModel is not None:
     Flux2Struct.register_factory(
         tp.Union[Flux2KleinPipeline, Flux2Transformer2DModel], Flux2Struct._default_construct
     )
+
+if BooguImageTransformer2DModel is not None:
+    BooguStruct.register_factory(BooguImageTransformer2DModel, BooguStruct._default_construct)
 
 DiTStruct.register_factory(tp.Union[DIT_PIPELINE_CLS, DIT_CLS], DiTStruct._default_construct)
 
