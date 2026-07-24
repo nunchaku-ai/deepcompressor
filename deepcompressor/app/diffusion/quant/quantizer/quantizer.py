@@ -246,6 +246,7 @@ class DiffusionWeightQuantizer(DiffusionQuantizer):
         """Calibrate the quantization low-rank branch."""
         if weights is None:
             weights = [module.weight for module in modules]
+        stream_ref = any(getattr(module, "is_fused_swiglu_fc1", False) for module in modules)
         return QuantLowRankCalibrator(
             config=self.low_rank,
             w_quantizer=self,
@@ -260,6 +261,7 @@ class DiffusionWeightQuantizer(DiffusionQuantizer):
             eval_kwargs=eval_kwargs,
             orig_x_acts=orig_inputs,
             orig_eval_inputs=orig_eval_inputs,
+            stream_ref=stream_ref,
         )
 
 

@@ -93,6 +93,7 @@ def replace_boogu_feed_forward_with_fused_linear(model: nn.Module) -> None:
             module.linear_3,
             module.swiglu,
         )
+        fused.linear_1.is_fused_swiglu_fc1 = True
         for _, parent_module, child_name in parents_map[module]:
             setattr(parent_module, child_name, fused)
         logger.debug("- Fused %s.linear_1 and %s.linear_3", name, name)

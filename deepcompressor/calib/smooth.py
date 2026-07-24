@@ -1024,6 +1024,7 @@ def smooth_linear_modules(
     if not isinstance(modules, (list, tuple)):
         modules = [modules]
     extra_modules = [] if extra_modules is None else extra_modules
+    stream_ref = any(getattr(module, "is_fused_swiglu_fc1", False) for module in modules)
     if scale is None:
         assert inputs is not None or eval_inputs is not None, "inputs or eval_inputs must be provided"
         scale = SmoothLinearCalibrator(
@@ -1041,6 +1042,7 @@ def smooth_linear_modules(
             eval_module=eval_module,
             eval_kwargs=eval_kwargs,
             splits=splits,
+            stream_ref=stream_ref,
         )
         gc.collect()
         torch.cuda.empty_cache()

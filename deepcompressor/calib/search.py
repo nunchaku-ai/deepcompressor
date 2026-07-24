@@ -487,6 +487,49 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             hook.remove()
         self._hooks.clear()
 
+    def _set_hooks_activated(self, activated: bool) -> list[tuple[Hook, bool]]:
+        states: list[tuple[Hook, bool]] = []
+        for hook in self._hooks:
+            if isinstance(hook, Hook):
+                states.append((hook, hook.activated))
+                if activated:
+                    hook.activate()
+                else:
+                    hook.deactivate()
+        return states
+
+    @staticmethod
+    def _restore_hooks_activated(states: list[tuple[Hook, bool]]) -> None:
+        for hook, activated in states:
+            if activated:
+                hook.activate()
+            else:
+                hook.deactivate()
+
+    @staticmethod
+    def _eval_module_output(eval_module: nn.Module, ipt: tp.Any) -> torch.Tensor:
+        output = eval_module(*ipt.args, **ipt.kwargs)
+        output = output[0] if not isinstance(output, torch.Tensor) else output
+        assert isinstance(output, torch.Tensor), "eval_mod should return a tensor"
+        return output
+
+    def _eval_stream_ref_output(
+        self,
+        eval_module: nn.Module,
+        ipt: tp.Any,
+        orig_wgts: list[tuple[nn.Parameter, torch.Tensor]],
+    ) -> torch.Tensor:
+        hook_states = self._set_hooks_activated(False)
+        param_states = [(p, p.data) for p, _ in orig_wgts]
+        try:
+            for p, w in orig_wgts:
+                p.data = w
+            return self._eval_module_output(eval_module, ipt)
+        finally:
+            for p, w in param_states:
+                p.data = w
+            self._restore_hooks_activated(hook_states)
+
     def _process_wgts_centric_mod(
         self, wgts: list[nn.Parameter], mods: list[nn.Module], update_state_dict: bool = True, **kwargs
     ) -> None:
@@ -690,6 +733,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         **kwargs,
     ) -> tp.Any:
         # region Step 1: Calculate the baseline
+        stream_ref = bool(kwargs.get("stream_ref", False))
         if self.objective == SearchBasedCalibObjective.TensorError:
             if orig_wgts is None:
                 orig_wgts = [(None, w.detach().data) for w in wgts]
@@ -748,24 +792,33 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             del orig_wgts, orig_ipts, same_ipts
         elif self.objective == SearchBasedCalibObjective.OutputsError:
             w_view_shapes, _state_dict = [], []
-            if orig_wgts is not None:
-                _state_dict = [(p, p.data) for p, _ in orig_wgts]
-                for p, w in orig_wgts:
-                    p.data = w.to(device=p.data.device)
+            assert eval_module is not None, "eval_module should not be None for OutputsError"
             if orig_ipts is None:
                 orig_ipts = ipts
             assert isinstance(orig_ipts, TensorsCache), "orig_ipts should not be None for OutputsError"
-            orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_ipts.front().data)):
-                ipt = orig_ipts.extract(i, eval_kwargs)
-                y = eval_module(*ipt.args, **ipt.kwargs)
-                y = y[0] if not isinstance(y, torch.Tensor) else y
-                assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
-                del ipt, y
-            for p, s in _state_dict:
-                p.data = s
-            del orig_wgts, orig_ipts, _state_dict
+            num_eval_samples = len(orig_ipts.front().data)
+            stream_ref = stream_ref and orig_ipts is not None
+            if stream_ref:
+                orig_opts = None
+                if orig_wgts is None:
+                    orig_wgts = [(p, p.data) for p in wgts]
+                else:
+                    orig_wgts = [(p, w.to(device=p.data.device, non_blocking=True)) for p, w in orig_wgts]
+                self.logger.debug("+ enabled streaming reference outputs for weight OutputsError")
+            elif orig_wgts is not None:
+                _state_dict = [(p, p.data) for p, _ in orig_wgts]
+                for p, w in orig_wgts:
+                    p.data = w.to(device=p.data.device)
+            if not stream_ref:
+                orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
+                for i in range(num_eval_samples):
+                    ipt = orig_ipts.extract(i, eval_kwargs)
+                    y = self._eval_module_output(eval_module, ipt)
+                    orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
+                    del ipt, y
+                for p, s in _state_dict:
+                    p.data = s
+                del orig_wgts, orig_ipts, _state_dict
         else:
             raise ValueError(f"Unknown objective {self.objective}")
         gc.collect()
@@ -822,16 +875,21 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 e = [None]
                 for i in range(len(ipts.front().data)):
                     ipt = ipts.extract(i, eval_kwargs)
-                    y = eval_module(*ipt.args, **ipt.kwargs)
-                    y = y[0] if not isinstance(y, torch.Tensor) else y
-                    assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                    y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
+                    y = self._eval_module_output(eval_module, ipt)
+                    if stream_ref:
+                        ref_ipt = orig_ipts.extract(i, eval_kwargs)
+                        ref = self._eval_stream_ref_output(eval_module, ref_ipt, orig_wgts)
+                    else:
+                        ref = orig_opts[(i,)].to(device=y.device, non_blocking=True)
+                    y = (y - ref).to(self.develop_dtype)
                     y = y.pow_(self.config.degree).sum().view(-1)
                     if e[0] is None:
                         e[0] = y
                     else:
                         e[0].add_(y)
-                    del ipt, y
+                    del ipt, ref, y
+                    if stream_ref:
+                        del ref_ipt
                 self._recover_mod()
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
