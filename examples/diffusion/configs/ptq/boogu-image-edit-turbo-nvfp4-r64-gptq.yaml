@@ -46,6 +46,7 @@ quant:
       - transformer_proj_out
       - transformer_norm
       - transformer_add_norm
+      - transformer_mod
       - down_sample
       - up_sample
   wgts:
@@ -77,6 +78,7 @@ quant:
       - transformer_proj_out
       - transformer_norm
       - transformer_add_norm
+      - transformer_mod
       - down_sample
       - up_sample
     enable_kernel_gptq: true
@@ -112,6 +114,7 @@ quant:
     includes:
     - transformer_norm
     - transformer_add_norm
+    - transformer_mod
 
 skip_gen: true
 skip_eval: true

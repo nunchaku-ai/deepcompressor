@@ -1456,6 +1456,101 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
 
 
 @dataclass(kw_only=True)
+class BooguTransformerBlockStruct(DiffusionTransformerBlockStruct):
+    """Boogu block structure with explicit, uniformly keyed modulation modules."""
+
+    modulation_modules: list[nn.Module] = field(repr=False, default_factory=list)
+    modulation_rnames: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.mod_key = join_name(self.key, self.mod_rkey, sep="_")
+
+    def named_key_modules(self):
+        for idx, (module, rname) in enumerate(
+            zip(self.modulation_modules, self.modulation_rnames, strict=True)
+        ):
+            for child_name, child in module.named_modules():
+                if child_name and isinstance(child, (nn.Linear, nn.Conv2d)):
+                    module_name = join_name(self.name, join_name(rname, child_name))
+                    yield self.mod_key, module_name, child, self, f"modulation.{idx}.{child_name}"
+        for attn_struct in self.attn_structs:
+            yield from attn_struct.named_key_modules()
+        if self.ffn_struct is not None:
+            yield from self.ffn_struct.named_key_modules()
+        if self.add_ffn_struct is not None:
+            yield from self.add_ffn_struct.named_key_modules()
+
+    @classmethod
+    def construct(cls, module, /, parent=None, fname="", rname="", rkey="", idx=0, **kwargs):
+        if BooguImageDoubleStreamTransformerBlock is not None and isinstance(
+            module, BooguImageDoubleStreamTransformerBlock
+        ):
+            modulation_modules = [
+                module.img_norm1,
+                module.img_norm2,
+                module.img_norm3,
+                module.instruct_norm1,
+                module.instruct_norm2,
+            ] if module.modulation else []
+            modulation_rnames = [
+                "img_norm1",
+                "img_norm2",
+                "img_norm3",
+                "instruct_norm1",
+                "instruct_norm2",
+            ] if module.modulation else []
+            return cls(
+                module=module, parent=parent, fname=fname, idx=idx, rname=rname, rkey=rkey,
+                parallel=False,
+                pre_attn_norms=[module.img_norm1, module.img_norm3],
+                pre_attn_add_norms=[module.instruct_norm1, None],
+                attns=[module.img_instruct_attn, module.img_self_attn],
+                pre_ffn_norm=module.img_ffn_norm1,
+                ffn=module.img_feed_forward,
+                pre_add_ffn_norm=module.instruct_ffn_norm1,
+                add_ffn=module.instruct_feed_forward,
+                pre_attn_norm_rnames=["img_norm1", "img_norm3"],
+                pre_attn_add_norm_rnames=["instruct_norm1", ""],
+                attn_rnames=["img_instruct_attn", "img_self_attn"],
+                pre_ffn_norm_rname="img_ffn_norm1",
+                ffn_rname="img_feed_forward",
+                pre_add_ffn_norm_rname="instruct_ffn_norm1",
+                add_ffn_rname="instruct_feed_forward",
+                norm_type="ada_norm_zero" if module.modulation else "rms_norm",
+                add_norm_type="ada_norm_zero" if module.modulation else "rms_norm",
+                modulation_modules=modulation_modules,
+                modulation_rnames=modulation_rnames,
+            )
+        if BooguImageTransformerBlock is not None and isinstance(module, BooguImageTransformerBlock):
+            modulation_modules = [module.norm1] if module.modulation else []
+            modulation_rnames = ["norm1"] if module.modulation else []
+            return cls(
+                module=module, parent=parent, fname=fname, idx=idx, rname=rname, rkey=rkey,
+                parallel=False,
+                pre_attn_norms=[module.norm1],
+                pre_attn_add_norms=[None],
+                attns=[module.attn],
+                pre_ffn_norm=module.ffn_norm1,
+                ffn=module.feed_forward,
+                pre_add_ffn_norm=None,
+                add_ffn=None,
+                pre_attn_norm_rnames=["norm1"],
+                pre_attn_add_norm_rnames=[""],
+                attn_rnames=["attn"],
+                pre_ffn_norm_rname="ffn_norm1",
+                ffn_rname="feed_forward",
+                pre_add_ffn_norm_rname="",
+                add_ffn_rname="",
+                norm_type="ada_norm_zero" if module.modulation else "rms_norm",
+                add_norm_type="ada_norm_zero" if module.modulation else "rms_norm",
+                modulation_modules=modulation_modules,
+                modulation_rnames=modulation_rnames,
+            )
+        return super().construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+
+
+@dataclass(kw_only=True)
 class DiffusionTransformerStruct(BaseTransformerStruct, DiffusionBlockStruct):
     # region relative keys
     proj_in_rkey: tp.ClassVar[str] = "transformer_proj_in"
@@ -2780,6 +2875,8 @@ class BooguStruct(FluxStruct):
     """Struct for Boogu-Image's refiner, double-stream, and single-stream transformer."""
 
     module: tp.Any = field(repr=False, kw_only=False)
+    transformer_block_struct_cls: tp.ClassVar[type[DiffusionTransformerBlockStruct]] = BooguTransformerBlockStruct
+    single_transformer_block_struct_cls: tp.ClassVar[type[DiffusionTransformerBlockStruct]] = BooguTransformerBlockStruct
     context_refiner: nn.ModuleList = field(repr=False)
     noise_refiner: nn.ModuleList = field(repr=False)
     ref_image_refiner: nn.ModuleList = field(repr=False)

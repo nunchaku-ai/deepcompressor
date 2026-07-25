@@ -1,8 +1,18 @@
-import torch
-import torch.nn as nn
+import sys
+from pathlib import Path
 
-from deepcompressor.app.diffusion.nn.patch import remove_boogu_unfused_qkv, replace_boogu_attention_with_fused_qkv
-from deepcompressor.nn.patch.linear import FusedQKVLinear
+BOOGU_ROOT = Path(__file__).resolve().parents[1] / "Boogu-Image"
+if BOOGU_ROOT.is_dir():
+    sys.path.insert(0, BOOGU_ROOT.as_posix())
+
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+
+from deepcompressor.app.diffusion.nn.patch import (  # noqa: E402
+    remove_boogu_unfused_qkv,
+    replace_boogu_attention_with_fused_qkv,
+)
+from deepcompressor.nn.patch.linear import FusedQKVLinear  # noqa: E402
 
 
 def _linears(in_features: int = 12, out_features=(12, 4, 4), bias: bool = True):
@@ -88,3 +98,34 @@ def test_replace_boogu_attention_fuses_each_shared_input_group_once():
         "processor.instruct_to_qkv.weight",
         "processor.instruct_to_qkv.bias",
     }
+
+
+def test_boogu_double_block_uses_one_modulation_quantization_key():
+    from boogu.models.transformers.transformer_boogu import BooguImageDoubleStreamTransformerBlock
+    from deepcompressor.app.diffusion.nn.patch import (
+        replace_boogu_feed_forward_with_fused_linear,
+        shift_boogu_silu_linear_inputs,
+    )
+    from deepcompressor.app.diffusion.nn.struct import BooguTransformerBlockStruct
+
+    block = BooguImageDoubleStreamTransformerBlock(
+        dim=32,
+        num_attention_heads=4,
+        num_kv_heads=2,
+        multiple_of=8,
+        ffn_dim_multiplier=1.0,
+        norm_eps=1e-5,
+    )
+    replace_boogu_attention_with_fused_qkv(block)
+    replace_boogu_feed_forward_with_fused_linear(block)
+    shift_boogu_silu_linear_inputs(block)
+    struct = BooguTransformerBlockStruct.construct(block)
+
+    modulation = [
+        (key, name)
+        for key, name, _, _, field_name in struct.named_key_modules()
+        if field_name.startswith("modulation")
+    ]
+    assert len(modulation) == 5
+    assert {key for key, _ in modulation} == {"transformer_mod"}
+    assert len({name for _, name in modulation}) == 5
