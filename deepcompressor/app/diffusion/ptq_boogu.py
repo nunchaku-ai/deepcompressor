@@ -21,7 +21,9 @@ if DEFAULT_BOOGU_ROOT.is_dir() and DEFAULT_BOOGU_ROOT.as_posix() not in sys.path
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.nn.patch import (
+    replace_boogu_attention_with_fused_qkv,
     replace_boogu_feed_forward_with_fused_linear,
+    remove_boogu_unfused_qkv,
     shift_boogu_silu_linear_inputs,
 )
 from deepcompressor.app.diffusion.nn.struct import BooguStruct, DiffusionModelStruct
@@ -121,11 +123,13 @@ def main(
     logger.info("=== Start Quantizing Boogu Transformer ===")
     tools.logging.Formatter.indent_inc()
     model = _load_transformer(config, boogu_config, device=dist.device)
+    replace_boogu_attention_with_fused_qkv(model)
     replace_boogu_feed_forward_with_fused_linear(model)
     shift_boogu_silu_linear_inputs(model)
     model_struct = DiffusionModelStruct.construct(model)
     if not isinstance(model_struct, BooguStruct):
         raise TypeError(f"Expected BooguStruct, got {type(model_struct).__name__}")
+    remove_boogu_unfused_qkv(model)
     logger.info(
         "* Loaded %d blocks, %d attentions",
         model_struct.num_blocks,

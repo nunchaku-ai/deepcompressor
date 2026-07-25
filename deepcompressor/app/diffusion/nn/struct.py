@@ -599,7 +599,16 @@ class DiffusionAttentionStruct(AttentionStruct):
         )
         # For WanAttention, always use WanAttentionStruct (to handle cross-attention correctly)
         if is_boogu_double_stream:
-            return BooguDoubleStreamAttentionStruct(
+            struct_cls = FusedBooguAttentionStruct if hasattr(module.processor, "img_to_qkv") else BooguDoubleStreamAttentionStruct
+            extra_kwargs = {}
+            if struct_cls is FusedBooguAttentionStruct:
+                extra_kwargs = {
+                    "fused_qkv_proj": module.processor.img_to_qkv,
+                    "fused_qkv_proj_rname": "processor.img_to_qkv",
+                    "fused_add_qkv_proj": module.processor.instruct_to_qkv,
+                    "fused_add_qkv_proj_rname": "processor.instruct_to_qkv",
+                }
+            return struct_cls(
                 module=module, parent=parent, fname=fname, idx=idx, rname=rname, rkey=rkey, config=config,
                 q_proj=q_proj, k_proj=k_proj, v_proj=v_proj, o_proj=o_proj,
                 add_q_proj=add_q_proj, add_k_proj=add_k_proj, add_v_proj=add_v_proj, add_o_proj=add_o_proj,
@@ -607,7 +616,7 @@ class DiffusionAttentionStruct(AttentionStruct):
                 q_proj_rname=q_proj_rname, k_proj_rname=k_proj_rname, v_proj_rname=v_proj_rname,
                 o_proj_rname=o_proj_rname, add_q_proj_rname=add_q_proj_rname,
                 add_k_proj_rname=add_k_proj_rname, add_v_proj_rname=add_v_proj_rname,
-                add_o_proj_rname=add_o_proj_rname, q_rname="", k_rname="", v_rname="",
+                add_o_proj_rname=add_o_proj_rname, q_rname="", k_rname="", v_rname="", **extra_kwargs,
             )
         if WanAttention is not None and isinstance(module, WanAttention):
             return WanAttentionStruct(
@@ -646,7 +655,14 @@ class DiffusionAttentionStruct(AttentionStruct):
                 internal_add_v_proj_rname=internal_add_v_proj_rname,
             )
         else:
-            return DiffusionAttentionStruct(
+            struct_cls = FusedBooguAttentionStruct if hasattr(module, "to_qkv") else DiffusionAttentionStruct
+            extra_kwargs = {}
+            if struct_cls is FusedBooguAttentionStruct:
+                extra_kwargs = {
+                    "fused_qkv_proj": module.to_qkv,
+                    "fused_qkv_proj_rname": "to_qkv",
+                }
+            return struct_cls(
                 module=module,
                 parent=parent,
                 fname=fname,
@@ -676,6 +692,7 @@ class DiffusionAttentionStruct(AttentionStruct):
                 q_rname="",
                 k_rname="",
                 v_rname="",
+                **extra_kwargs,
             )
 
 
@@ -684,6 +701,55 @@ class BooguDoubleStreamAttentionStruct(DiffusionAttentionStruct):
     """Attention struct for Boogu's processor-owned dual-stream projections."""
 
     pass
+
+
+@dataclass(kw_only=True)
+class FusedBooguAttentionStruct(BooguDoubleStreamAttentionStruct):
+    """Boogu attention whose shared-input GQA projections are physically fused."""
+
+    fused_qkv_proj: nn.Linear
+    fused_qkv_proj_rname: str
+    fused_add_qkv_proj: nn.Linear | None = None
+    fused_add_qkv_proj_rname: str = ""
+
+    def __post_init__(self) -> None:
+        # Validate the original split projections once, then release their references.
+        super().__post_init__()
+        self.q_proj = self.k_proj = self.v_proj = self.fused_qkv_proj
+        if self.fused_add_qkv_proj is not None:
+            self.add_q_proj = self.add_k_proj = self.add_v_proj = self.fused_add_qkv_proj
+
+    @property
+    def qkv_proj(self) -> list[nn.Linear]:
+        return [self.fused_qkv_proj]
+
+    @property
+    def qkv_proj_rnames(self) -> list[str]:
+        return [self.fused_qkv_proj_rname]
+
+    @property
+    def qkv_proj_names(self) -> list[str]:
+        return [join_name(self.name, self.fused_qkv_proj_rname)]
+
+    @property
+    def add_qkv_proj(self) -> list[nn.Linear]:
+        return [self.fused_add_qkv_proj] if self.fused_add_qkv_proj is not None else []
+
+    @property
+    def add_qkv_proj_rnames(self) -> list[str]:
+        return [self.fused_add_qkv_proj_rname] if self.fused_add_qkv_proj is not None else []
+
+    @property
+    def add_qkv_proj_names(self) -> list[str]:
+        return [join_name(self.name, self.fused_add_qkv_proj_rname)] if self.fused_add_qkv_proj is not None else []
+
+    def named_key_modules(self):
+        yield self.qkv_proj_key, self.qkv_proj_names[0], self.fused_qkv_proj, self, "q_proj"
+        if self.fused_add_qkv_proj is not None:
+            yield self.add_qkv_proj_key, self.add_qkv_proj_names[0], self.fused_add_qkv_proj, self, "add_q_proj"
+        yield self.out_proj_key, self.o_proj_name, self.o_proj, self, "o_proj"
+        if self.add_o_proj is not None:
+            yield self.add_out_proj_key, self.add_o_proj_name, self.add_o_proj, self, "add_o_proj"
 
 
 @dataclass(kw_only=True)

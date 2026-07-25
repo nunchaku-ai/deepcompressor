@@ -4,7 +4,38 @@
 import torch
 import torch.nn as nn
 
-__all__ = ["ConcatLinear", "FusedSwiGLUFeedForward", "SplitOutputLinear", "ShiftedLinear"]
+__all__ = ["ConcatLinear", "FusedQKVLinear", "FusedSwiGLUFeedForward", "SplitOutputLinear", "ShiftedLinear"]
+
+
+class FusedQKVLinear(nn.Linear):
+    """A single projection formed by concatenating unequal-width Q/K/V projections."""
+
+    def __init__(self, in_features: int, out_features_list: list[int], bias: bool = True, device=None, dtype=None):
+        assert len(out_features_list) in (2, 3)
+        self.out_features_list = tuple(out_features_list)
+        super().__init__(in_features, sum(out_features_list), bias=bias, device=device, dtype=dtype)
+
+    def split_outputs(self, output: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return output.split(self.out_features_list, dim=-1)
+
+    @classmethod
+    def from_linears(cls, linears: list[nn.Linear]) -> "FusedQKVLinear":
+        assert len(linears) in (2, 3)
+        in_features = linears[0].in_features
+        assert all(linear.in_features == in_features for linear in linears)
+        assert all((linear.bias is None) == (linears[0].bias is None) for linear in linears)
+        fused = cls(
+            in_features,
+            [linear.out_features for linear in linears],
+            bias=linears[0].bias is not None,
+            device=linears[0].weight.device,
+            dtype=linears[0].weight.dtype,
+        )
+        with torch.no_grad():
+            fused.weight.copy_(torch.cat([linear.weight for linear in linears], dim=0))
+            if fused.bias is not None:
+                fused.bias.copy_(torch.cat([linear.bias for linear in linears], dim=0))
+        return fused
 
 
 class FusedSwiGLUFeedForward(nn.Module):

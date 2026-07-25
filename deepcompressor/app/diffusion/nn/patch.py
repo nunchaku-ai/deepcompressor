@@ -25,6 +25,7 @@ except ImportError:
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
 from deepcompressor.nn.patch.linear import (
     ConcatLinear,
+    FusedQKVLinear,
     FusedSwiGLUFeedForward,
     ShiftedLinear,
     SplitOutputLinear,
@@ -38,6 +39,8 @@ __all__ = [
     "replace_up_block_conv_with_concat_conv",
     "replace_fused_linear_with_concat_linear",
     "replace_boogu_feed_forward_with_fused_linear",
+    "replace_boogu_attention_with_fused_qkv",
+    "remove_boogu_unfused_qkv",
     "replace_attn_processor",
     "shift_boogu_silu_linear_inputs",
     "shift_input_activations",
@@ -97,6 +100,45 @@ def replace_boogu_feed_forward_with_fused_linear(model: nn.Module) -> None:
         for _, parent_module, child_name in parents_map[module]:
             setattr(parent_module, child_name, fused)
         logger.debug("- Fused %s.linear_1 and %s.linear_3", name, name)
+
+
+def replace_boogu_attention_with_fused_qkv(model: nn.Module) -> None:
+    """Fuse Boogu GQA projections which consume the same hidden states."""
+    logger = tools.logging.getLogger(__name__)
+    num_self, num_double = 0, 0
+    for module in model.modules():
+        processor = getattr(module, "processor", None)
+        if processor is None or not processor.__class__.__name__.startswith("BooguImage"):
+            continue
+        if all(hasattr(module, name) for name in ("to_q", "to_k", "to_v")) and not hasattr(module, "to_qkv"):
+            module.to_qkv = FusedQKVLinear.from_linears([module.to_q, module.to_k, module.to_v])
+            num_self += 1
+        if all(hasattr(processor, name) for name in ("img_to_q", "img_to_k", "img_to_v")):
+            if not hasattr(processor, "img_to_qkv"):
+                processor.img_to_qkv = FusedQKVLinear.from_linears(
+                    [processor.img_to_q, processor.img_to_k, processor.img_to_v]
+                )
+                processor.instruct_to_qkv = FusedQKVLinear.from_linears(
+                    [processor.instruct_to_q, processor.instruct_to_k, processor.instruct_to_v]
+                )
+                num_double += 1
+    logger.info("Fused Boogu GQA projections in %d self-attentions and %d double-stream attentions.", num_self, num_double)
+
+
+def remove_boogu_unfused_qkv(model: nn.Module) -> None:
+    """Drop source Q/K/V parameters after the fused model struct has been constructed."""
+    for module in model.modules():
+        processor = getattr(module, "processor", None)
+        if hasattr(module, "to_qkv"):
+            for name in ("to_q", "to_k", "to_v"):
+                if hasattr(module, name):
+                    delattr(module, name)
+        if processor is not None and hasattr(processor, "img_to_qkv"):
+            for prefix in ("img", "instruct"):
+                for suffix in ("q", "k", "v"):
+                    name = f"{prefix}_to_{suffix}"
+                    if hasattr(processor, name):
+                        delattr(processor, name)
 
 
 def replace_up_block_conv_with_concat_conv(model: nn.Module) -> None:
