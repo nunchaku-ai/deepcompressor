@@ -121,6 +121,11 @@ def test_boogu_double_block_uses_one_modulation_quantization_key():
     shift_boogu_silu_linear_inputs(block)
     struct = BooguTransformerBlockStruct.construct(block)
 
+    joint_attn, self_attn = struct.attn_structs
+    assert joint_attn.q_proj_name == joint_attn.qkv_proj_names[0]
+    assert joint_attn.add_q_proj_name == joint_attn.add_qkv_proj_names[0]
+    assert self_attn.q_proj_name == self_attn.qkv_proj_names[0]
+
     modulation = [
         (key, name)
         for key, name, _, _, field_name in struct.named_key_modules()

@@ -716,8 +716,14 @@ class FusedBooguAttentionStruct(BooguDoubleStreamAttentionStruct):
         # Validate the original split projections once, then release their references.
         super().__post_init__()
         self.q_proj = self.k_proj = self.v_proj = self.fused_qkv_proj
+        fused_name = join_name(self.name, self.fused_qkv_proj_rname)
+        self.q_proj_name = self.k_proj_name = self.v_proj_name = fused_name
+        self.q_proj_rname = self.k_proj_rname = self.v_proj_rname = self.fused_qkv_proj_rname
         if self.fused_add_qkv_proj is not None:
             self.add_q_proj = self.add_k_proj = self.add_v_proj = self.fused_add_qkv_proj
+            fused_add_name = join_name(self.name, self.fused_add_qkv_proj_rname)
+            self.add_q_proj_name = self.add_k_proj_name = self.add_v_proj_name = fused_add_name
+            self.add_q_proj_rname = self.add_k_proj_rname = self.add_v_proj_rname = self.fused_add_qkv_proj_rname
 
     @property
     def qkv_proj(self) -> list[nn.Linear]:
