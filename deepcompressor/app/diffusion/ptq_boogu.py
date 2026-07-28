@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 from omniconfig import configclass
+from PIL import Image
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -33,7 +34,12 @@ from deepcompressor.utils.distributed import get_distributed_runtime
 
 
 __all__ = ["main"]
-DEFAULT_ARGV = ["examples/diffusion/configs/ptq/boogu-image-edit-turbo-w4a16.yaml"]
+DEFAULT_ARGV = [
+    "examples/diffusion/configs/svdquant/__default__.yaml",
+    "examples/diffusion/configs/svdquant/nvfp4.yaml",
+    "examples/diffusion/configs/svdquant/gptq.yaml",
+    "examples/diffusion/configs/model/boogu-image-edit-turbo.yaml",
+]
 
 
 @configclass
@@ -141,13 +147,56 @@ def main(
     model_struct = ptq(
         model_struct,
         config.quant,
-        cache=config.cache if dist.is_main_process else None,
+        cache=config.cache,
         load_dirpath=config.load_from,
         save_dirpath=save_dirpath if dist.is_main_process else "",
         copy_on_save=config.copy_on_save,
         save_model=save_model and dist.is_main_process,
+        cache_read_only=not dist.is_main_process,
     )
     dist.barrier()
+    if dist.is_main_process and config.skip_eval and not config.skip_gen:
+        logger.info("=== Running Quantized Boogu Inference Test ===")
+        from boogu.pipelines.boogu.pipeline_boogu_turbo import BooguImageTurboPipeline
+
+        pipeline = BooguImageTurboPipeline.from_pretrained(
+            boogu_config.model_path,
+            transformer=None,
+            torch_dtype=config.pipeline.dtype,
+            trust_remote_code=True,
+            local_files_only=boogu_config.local_files_only,
+        )
+        pipeline.set_transformer(model_struct.module)
+        pipeline.to(boogu_config.device)
+        source_path = REPO_ROOT / (
+            "datasets/torch.bfloat16/flux2-klein-9b/fmeuler50-g4.0/"
+            "qdiff/s128/samples/0284.png"
+        )
+        instruction = (
+            "Keep the young boy who is holding a kite in his hands. "
+            "Change the kite's colour from blue and yellow to red and orange."
+        )
+        image = pipeline(
+            instruction=[instruction],
+            input_image_paths=[[source_path.as_posix()]],
+            input_images=[[Image.open(source_path).convert("RGB")]],
+            negative_instruction="",
+            height=None,
+            width=None,
+            align_res=True,
+            max_input_image_pixels=2048 * 2048,
+            max_input_image_side_length=2048 * 2,
+            num_inference_steps=4,
+            text_guidance_scale=1.0,
+            image_guidance_scale=1.0,
+            empty_instruction_guidance_scale=0.0,
+            use_dmd_student_inference=True,
+            dmd_conditioning_sigma=0.0,
+            generator=torch.Generator(boogu_config.device).manual_seed(42),
+        ).images[0]
+        output_path = config.output.get_running_job_path("boogu-quantized-test-0284.png")
+        image.save(output_path)
+        logger.info("* Saved quantized inference result to %s", output_path)
     logger.info("=== Boogu Transformer PTQ Complete ===")
     if dist.is_main_process:
         config.output.unlock()

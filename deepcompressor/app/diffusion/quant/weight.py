@@ -311,6 +311,8 @@ def quantize_diffusion_block_weights(
             The cache of the layer.
         return_with_scale_state_dict (`bool`, *optional*, defaults to `False`):
             Whether to return the scale state dict.
+        branch_only (`bool`, *optional*, defaults to `False`):
+            Whether to stop after restoring or calibrating low-rank branches.
 
     Returns:
         `dict[str, torch.Tensor | float | None]`:

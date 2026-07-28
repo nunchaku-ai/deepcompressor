@@ -562,6 +562,54 @@ def convert_to_nunchaku_flux_state_dicts(
     return converted, other
 
 
+def convert_to_nunchaku_boogu_state_dicts(
+    state_dict: dict[str, torch.Tensor],
+    scale_dict: dict[str, torch.Tensor],
+    smooth_dict: dict[str, torch.Tensor],
+    branch_dict: dict[str, torch.Tensor],
+    float_point: bool = False,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Convert fused Boogu linears while preserving their native module paths."""
+    module_names = sorted(
+        key.removesuffix(".weight.scale.0")
+        for key in scale_dict
+        if key.endswith(".weight.scale.0")
+    )
+    print(f"Converting {len(module_names)} Boogu linear modules...")
+    converted: dict[str, torch.Tensor] = {}
+    converted_parameter_names: set[str] = set()
+    for module_name in tqdm.tqdm(module_names, desc="Converting Boogu linears", dynamic_ncols=True):
+        weight_key = f"{module_name}.weight"
+        bias_key = f"{module_name}.bias"
+        scale_key = f"{weight_key}.scale.0"
+        subscale_key = f"{weight_key}.scale.1"
+        assert weight_key in state_dict, f"Missing Boogu weight {weight_key}"
+        assert subscale_key in scale_dict, f"Missing Boogu subscale {subscale_key}"
+
+        branch = branch_dict.get(module_name)
+        lora = None if branch is None else (branch["a.weight"], branch["b.weight"])
+        update_state_dict(
+            converted,
+            convert_to_nunchaku_w4x4y16_linear_state_dict(
+                weight=state_dict[weight_key],
+                scale=scale_dict[scale_key],
+                bias=state_dict.get(bias_key),
+                smooth=smooth_dict.get(module_name),
+                lora=lora,
+                smooth_fused=False,
+                float_point=float_point,
+                subscale=scale_dict[subscale_key],
+            ),
+            prefix=module_name,
+        )
+        converted_parameter_names.add(weight_key)
+        if bias_key in state_dict:
+            converted_parameter_names.add(bias_key)
+
+    other = {key: value for key, value in state_dict.items() if key not in converted_parameter_names}
+    return converted, other
+
+
 def convert_to_nunchaku_qwenimage_transformer_block_state_dict(
     state_dict: dict[str, torch.Tensor],
     scale_dict: dict[str, torch.Tensor],
@@ -885,7 +933,9 @@ def _detect_model_type(model_name: str) -> str:
     """
     model_name_lower = model_name.lower().replace("-", "").replace("_", "")
     print(model_name_lower)
-    if "qwenimage" in model_name_lower or "qwen2vl" in model_name_lower:
+    if "boogu" in model_name_lower:
+        return "boogu"
+    elif "qwenimage" in model_name_lower or "qwen2vl" in model_name_lower:
         return "qwenimage"
     # Output dirs are often named like svdquant_klein_nvfp4 (no "flux" substring).
     elif "klein" in model_name_lower:
@@ -942,7 +992,10 @@ if __name__ == "__main__":
     branch_dict = torch.load(branch_dict_path, map_location=map_location) if os.path.exists(branch_dict_path) else {}
 
     # Select conversion function based on model type
-    if model_type == "qwenimage":
+    if model_type == "boogu":
+        convert_fn = convert_to_nunchaku_boogu_state_dicts
+        convert_extra = {}
+    elif model_type == "qwenimage":
         convert_fn = convert_to_nunchaku_qwenimage_state_dicts
         convert_extra: dict = {}
     elif model_type == "wan2":

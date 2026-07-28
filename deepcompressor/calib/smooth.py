@@ -495,12 +495,29 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         if previous_best_scale is not self.best_scale:
             self._best_global_candidate_id = self._last_global_candidate_id
         if self.logger.level <= tools.logging.DEBUG:
-            self.error_history.append(
-                (
-                    sum(math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error),
-                    sum(math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error),
-                )
+            error_value = sum(
+                math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error
             )
+            best_error_value = sum(
+                math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error
+            )
+            self.error_history.append((error_value, best_error_value))
+            if self._task_parallel:
+                alpha_beta_id, span_pair_id = self._split_candidate_id(self._last_global_candidate_id)
+                alpha, beta = self.alpha_beta_pairs[alpha_beta_id]
+                a_span_mode, b_span_mode = self.span_mode_pairs[span_pair_id]
+                self.logger.debug(
+                    "  - rank=%d candidate=%d alpha=%.4f beta=%.4f "
+                    "x/w=%s/%s error=%.6e local_best=%.6e",
+                    self._dist.rank,
+                    self._last_global_candidate_id,
+                    alpha,
+                    beta,
+                    a_span_mode.name,
+                    b_span_mode.name,
+                    error_value,
+                    best_error_value,
+                )
             if self.is_last_candidate_in_iter() and not self._task_parallel:
                 logs: list[list[list[tuple]]] = [[] for _ in range(len(self.span_mode_pairs))]
                 for i in range(self.population_size):

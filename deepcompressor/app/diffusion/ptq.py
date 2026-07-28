@@ -37,6 +37,7 @@ def ptq(  # noqa: C901
     save_dirpath: str = "",
     copy_on_save: bool = False,
     save_model: bool = False,
+    cache_read_only: bool = False,
 ) -> DiffusionModelStruct:
     """Post-training quantization of a diffusion model.
 
@@ -55,6 +56,8 @@ def ptq(  # noqa: C901
             Whether to copy the cache to the save directory.
         save_model (`bool`, *optional*, defaults to `False`):
             Whether to save the quantized model checkpoint.
+        cache_read_only (`bool`, *optional*, defaults to `False`):
+            Whether to use the shared cache only for loading.
 
     Returns:
         `DiffusionModelStruct`:
@@ -64,6 +67,7 @@ def ptq(  # noqa: C901
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
+    load_device = next(model.module.parameters()).device
 
     quant_wgts = config.enabled_wgts
     quant_ipts = config.enabled_ipts
@@ -127,7 +131,7 @@ def ptq(  # noqa: C901
             load_from = cache.path.smooth
         if load_from:
             logger.info(f"- Loading smooth scales from {load_from}")
-            smooth_cache = torch.load(load_from)
+            smooth_cache = torch.load(load_from, map_location=load_device)
             smooth_diffusion(model, config, smooth_cache=smooth_cache)
         else:
             logger.info("- Generating smooth scales")
@@ -140,7 +144,7 @@ def ptq(  # noqa: C901
                 smooth_cache = smooth_diffusion(model, config)
             finally:
                 config.calib.num_samples = orig_num_samples
-            if cache and cache.path.smooth:
+            if cache and not cache_read_only and cache.path.smooth:
                 logger.info(f"- Saving smooth scales to {cache.path.smooth}")
                 os.makedirs(cache.dirpath.smooth, exist_ok=True)
                 torch.save(smooth_cache, cache.path.smooth)
@@ -175,8 +179,10 @@ def ptq(  # noqa: C901
         load_diffusion_weights_state_dict(
             model,
             config,
-            state_dict=torch.load(load_model_path),
-            branch_state_dict=torch.load(load_path.branch) if os.path.exists(load_path.branch) else None,
+            state_dict=torch.load(load_model_path, map_location=load_device),
+            branch_state_dict=(
+                torch.load(load_path.branch, map_location=load_device) if os.path.exists(load_path.branch) else None
+            ),
         )
         gc.collect()
         torch.cuda.empty_cache()
@@ -190,7 +196,7 @@ def ptq(  # noqa: C901
             quantizer_load_from = cache.path.wgts
         if quantizer_load_from:
             logger.info(f"- Loading weight settings from {quantizer_load_from}")
-            quantizer_state_dict = torch.load(quantizer_load_from)
+            quantizer_state_dict = torch.load(quantizer_load_from, map_location=load_device)
         branch_state_dict, branch_load_from = None, ""
         if load_path and os.path.exists(load_path.branch):
             branch_load_from = load_path.branch
@@ -198,24 +204,26 @@ def ptq(  # noqa: C901
             branch_load_from = cache.path.branch
         if branch_load_from:
             logger.info(f"- Loading branch settings from {branch_load_from}")
-            branch_state_dict = torch.load(branch_load_from)
+            branch_state_dict = torch.load(branch_load_from, map_location=load_device)
         if not quantizer_load_from:
             logger.info("- Generating weight settings")
         if not branch_load_from:
             logger.info("- Generating branch settings")
+        branch_only = os.environ.get("DEEPCOMPRESSOR_PTQ_STAGE", "").lower() == "branch"
         quantizer_state_dict, branch_state_dict, scale_state_dict = quantize_diffusion_weights(
             model,
             config,
             quantizer_state_dict=quantizer_state_dict,
             branch_state_dict=branch_state_dict,
             return_with_scale_state_dict=bool(save_dirpath),
+            branch_only=branch_only,
         )
-        if not quantizer_load_from and cache and cache.dirpath.wgts:
+        if not branch_only and not quantizer_load_from and cache and not cache_read_only and cache.dirpath.wgts:
             logger.info(f"- Saving weight settings to {cache.path.wgts}")
             os.makedirs(cache.dirpath.wgts, exist_ok=True)
             torch.save(quantizer_state_dict, cache.path.wgts)
             quantizer_load_from = cache.path.wgts
-        if not branch_load_from and cache and cache.dirpath.branch:
+        if not branch_load_from and cache and not cache_read_only and cache.dirpath.branch:
             logger.info(f"- Saving branch settings to {cache.path.branch}")
             os.makedirs(cache.dirpath.branch, exist_ok=True)
             torch.save(branch_state_dict, cache.path.branch)
@@ -252,14 +260,14 @@ def ptq(  # noqa: C901
                 load_from = cache.path.acts
             if load_from:
                 logger.info(f"- Loading activation settings from {load_from}")
-                quantizer_state_dict = torch.load(load_from)
+                quantizer_state_dict = torch.load(load_from, map_location=load_device)
                 quantize_diffusion_activations(
                     model, config, quantizer_state_dict=quantizer_state_dict, orig_state_dict=orig_state_dict
                 )
             else:
                 logger.info("- Generating activation settings")
                 quantizer_state_dict = quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
-                if cache and cache.dirpath.acts and quantizer_state_dict is not None:
+                if cache and not cache_read_only and cache.dirpath.acts and quantizer_state_dict is not None:
                     logger.info(f"- Saving activation settings to {cache.path.acts}")
                     os.makedirs(cache.dirpath.acts, exist_ok=True)
                     torch.save(quantizer_state_dict, cache.path.acts)

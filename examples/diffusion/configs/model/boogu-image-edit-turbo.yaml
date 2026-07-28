@@ -1,0 +1,66 @@
+pipeline:
+  name: boogu-image-0.1-edit-turbo
+  dtype: torch.bfloat16
+  device: cuda:0
+  task: image-to-image
+
+eval:
+  num_steps: 4
+  guidance_scale: 1.0
+  protocol: dmd{num_steps}-g{guidance_scale}
+
+boogu:
+  model_path: Boogu/Boogu-Image-0.1-Edit-Turbo
+  boogu_root: Boogu-Image
+  device: cuda:0
+  local_files_only: true
+
+quant:
+  enable_extra_wgts: false
+  calib:
+    data: qdiff-edit
+    path: datasets/{dtype}/{model}/{protocol}/{data}/s128
+    num_samples: 128
+    batch_size: 1
+    num_workers: 1
+  smooth:
+    proj:
+      sample_batch_size: 1
+      sample_size: -1
+      skips:
+      - embed
+      - resblock
+      - transformer_proj_in
+      - transformer_proj_out
+      - transformer_norm
+      - transformer_add_norm
+      - transformer_mod
+      - down_sample
+      - up_sample
+  wgts:
+    skips:
+    - embed
+    - transformer_norm
+    - transformer_add_norm
+    - transformer_mod
+    low_rank:
+      rank: 64
+      task_parallel: true
+      sample_batch_size: 1
+      sample_size: -1
+      skips:
+      - embed
+      - resblock
+      - transformer_proj_in
+      - transformer_proj_out
+      - transformer_norm
+      - transformer_add_norm
+      - transformer_mod
+      - down_sample
+      - up_sample
+  ipts:
+    skips:
+    - embed
+    - transformer_norm
+    - transformer_add_norm
+    - transformer_mod

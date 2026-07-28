@@ -366,6 +366,7 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         dit_key_map = DiTStruct._get_default_key_map()
         flux_key_map = FluxStruct._get_default_key_map()
         flux2_key_map = Flux2Struct._get_default_key_map()
+        boogu_key_map = BooguStruct._get_default_key_map()
         key_map: dict[str, set[str]] = defaultdict(set)
         for rkey, keys in unet_key_map.items():
             key_map[rkey].update(keys)
@@ -374,6 +375,8 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         for rkey, keys in flux_key_map.items():
             key_map[rkey].update(keys)
         for rkey, keys in flux2_key_map.items():
+            key_map[rkey].update(keys)
+        for rkey, keys in boogu_key_map.items():
             key_map[rkey].update(keys)
         return {k: v for k, v in key_map.items() if v}
 
@@ -699,6 +702,9 @@ class DiffusionAttentionStruct(AttentionStruct):
 @dataclass(kw_only=True)
 class BooguDoubleStreamAttentionStruct(DiffusionAttentionStruct):
     """Attention struct for Boogu's processor-owned dual-stream projections."""
+
+    out_proj_rkey: tp.ClassVar[str] = "img_out"
+    add_out_proj_rkey: tp.ClassVar[str] = "txt_out"
 
     pass
 
@@ -1471,6 +1477,19 @@ class BooguTransformerBlockStruct(DiffusionTransformerBlockStruct):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.mod_key = join_name(self.key, self.mod_rkey, sep="_")
+
+    @classmethod
+    def _get_default_key_map(cls) -> dict[str, set[str]]:
+        key_map = {key: set(values) for key, values in super()._get_default_key_map().items()}
+        for out_rkey in (
+            BooguDoubleStreamAttentionStruct.out_proj_rkey,
+            BooguDoubleStreamAttentionStruct.add_out_proj_rkey,
+        ):
+            out_key = join_name(cls.attn_rkey, out_rkey, sep="_")
+            key_map.setdefault(cls.attn_rkey, set()).add(out_key)
+            key_map.setdefault(out_rkey, set()).add(out_key)
+            key_map.setdefault(out_key, set()).add(out_key)
+        return key_map
 
     def named_key_modules(self):
         for idx, (module, rname) in enumerate(
