@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 BOOGU_ROOT = Path(__file__).resolve().parents[1] / "Boogu-Image"
 if BOOGU_ROOT.is_dir():
@@ -107,6 +108,10 @@ def test_boogu_double_block_uses_one_modulation_quantization_key():
         shift_boogu_silu_linear_inputs,
     )
     from deepcompressor.app.diffusion.nn.struct import BooguTransformerBlockStruct
+    from deepcompressor.app.diffusion.quant.lowrank import build_low_rank_branch_tasks
+    from deepcompressor.app.diffusion.quant.quantizer.config import DiffusionWeightQuantizerConfig
+    from deepcompressor.calib.config import SkipBasedQuantLowRankCalibConfig
+    from deepcompressor.data.dtype import QuantDataType
 
     block = BooguImageDoubleStreamTransformerBlock(
         dim=32,
@@ -125,6 +130,36 @@ def test_boogu_double_block_uses_one_modulation_quantization_key():
     assert joint_attn.q_proj_name == joint_attn.qkv_proj_names[0]
     assert joint_attn.add_q_proj_name == joint_attn.add_qkv_proj_names[0]
     assert self_attn.q_proj_name == self_attn.qkv_proj_names[0]
+
+    projection_fields = {
+        name: field_name
+        for _, name, _, _, field_name in struct.named_key_modules()
+        if name
+        in {
+            joint_attn.qkv_proj_names[0],
+            joint_attn.add_qkv_proj_names[0],
+        }
+    }
+    assert projection_fields[joint_attn.qkv_proj_names[0]] == "q_proj"
+    # The fused instruction QKV must use the shared add-QKV anchor.  The
+    # low-rank task builder uses add_k_proj to calibrate all three projections.
+    assert projection_fields[joint_attn.add_qkv_proj_names[0]] == "add_k_proj"
+
+    task_config = SimpleNamespace(
+        wgts=DiffusionWeightQuantizerConfig(
+            dtype=QuantDataType.from_str("sint4"),
+            group_shapes=((-1, -1),),
+            scale_dtypes=(None,),
+            low_rank=SkipBasedQuantLowRankCalibConfig(rank=4),
+        ),
+        enabled_extra_wgts=False,
+        extra_wgts=None,
+        develop_dtype=torch.float32,
+    )
+    task_names = {
+        task.module_name for task in build_low_rank_branch_tasks(struct, task_config)
+    }
+    assert joint_attn.add_qkv_proj_names[0] in task_names
 
     modulation = [
         (key, name)

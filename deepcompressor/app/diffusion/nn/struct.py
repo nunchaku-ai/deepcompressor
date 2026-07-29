@@ -758,7 +758,9 @@ class FusedBooguAttentionStruct(BooguDoubleStreamAttentionStruct):
     def named_key_modules(self):
         yield self.qkv_proj_key, self.qkv_proj_names[0], self.fused_qkv_proj, self, "q_proj"
         if self.fused_add_qkv_proj is not None:
-            yield self.add_qkv_proj_key, self.add_qkv_proj_names[0], self.fused_add_qkv_proj, self, "add_q_proj"
+            # Use the canonical joint-attention QKV anchor.  Low-rank and
+            # activation calibration group add-Q/K/V from add_k_proj.
+            yield self.add_qkv_proj_key, self.add_qkv_proj_names[0], self.fused_add_qkv_proj, self, "add_k_proj"
         yield self.out_proj_key, self.o_proj_name, self.o_proj, self, "o_proj"
         if self.add_o_proj is not None:
             yield self.add_out_proj_key, self.add_o_proj_name, self.add_o_proj, self, "add_o_proj"
