@@ -21,7 +21,7 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
-from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
+from .lowrank_parallel import copy_branch_shard_to_cpu, get_local_task_indexes, merge_branch_shards
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .utils import wrap_joint_attn
 
@@ -125,7 +125,11 @@ def build_low_rank_branch_tasks(
                 eval_module = parent.module
                 eval_name = parent.name
                 eval_kwargs = parent.filter_kwargs(layer_kwargs)
-            if parent.is_joint_attn() and "add_" in field_name:
+            if (
+                parent.is_joint_attn()
+                and "add_" in field_name
+                and not isinstance(parent, BooguDoubleStreamAttentionStruct)
+            ):
                 eval_module = wrap_joint_attn(eval_module, indexes=1)
         else:
             eval_module, eval_name, eval_kwargs = module, module_name, None
@@ -256,7 +260,10 @@ def execute_low_rank_branch_tasks(
             gc.collect()
             torch.cuda.empty_cache()
 
-    branch_state_dict.update(merge_branch_shards(dist.all_gather_object(local_branch_state_dict)))
+    # all_gather_object is only reliable for CPU tensor payloads with Gloo.
+    # Calibration emits CUDA state tensors, so detach and copy them first.
+    gathered_branch_shards = dist.all_gather_object(copy_branch_shard_to_cpu(local_branch_state_dict))
+    branch_state_dict.update(merge_branch_shards(gathered_branch_shards))
     dist.barrier()
 
     for task in tasks:

@@ -3,7 +3,17 @@
 
 import torch
 
-__all__ = ["get_local_task_indexes", "merge_branch_shards"]
+__all__ = ["copy_branch_shard_to_cpu", "get_local_task_indexes", "merge_branch_shards"]
+
+
+def copy_branch_shard_to_cpu(
+    shard: dict[str, dict[str, torch.Tensor]],
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Return a detached CPU copy suitable for object-based collectives."""
+    return {
+        task_name: {name: value.detach().cpu().clone() for name, value in state.items()}
+        for task_name, state in shard.items()
+    }
 
 
 def get_local_task_indexes(num_tasks: int, rank: int, world_size: int) -> list[int]:

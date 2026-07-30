@@ -156,10 +156,14 @@ def test_boogu_double_block_uses_one_modulation_quantization_key():
         extra_wgts=None,
         develop_dtype=torch.float32,
     )
-    task_names = {
-        task.module_name for task in build_low_rank_branch_tasks(struct, task_config)
-    }
-    assert joint_attn.add_qkv_proj_names[0] in task_names
+    tasks = build_low_rank_branch_tasks(struct, task_config)
+    task_by_name = {task.module_name: task for task in tasks}
+    fused_add_qkv_task = task_by_name[joint_attn.add_qkv_proj_names[0]]
+    # Boogu's processor returns one merged Tensor, unlike the tuple returned
+    # by regular joint-attention modules.  Calibrate its fused instruction QKV
+    # directly instead of applying the generic second-output wrapper.
+    assert fused_add_qkv_task.eval_module is joint_attn.add_qkv_proj[0]
+    assert fused_add_qkv_task.eval_module(torch.randn(1, 3, 32)).shape[-1] == 64
 
     modulation = [
         (key, name)

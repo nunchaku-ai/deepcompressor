@@ -14,6 +14,7 @@ module_spec.loader.exec_module(lowrank_module)
 
 get_local_task_indexes = lowrank_module.get_local_task_indexes
 merge_branch_shards = lowrank_module.merge_branch_shards
+copy_branch_shard_to_cpu = lowrank_module.copy_branch_shard_to_cpu
 
 
 class LowRankTaskParallelTest(unittest.TestCase):
@@ -46,6 +47,18 @@ class LowRankTaskParallelTest(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             merge_branch_shards([shard0, shard1])
+
+    def test_copy_branch_shard_to_cpu_detaches_and_clones(self):
+        source = {"block.0.q": {"a.weight": torch.tensor([1.0], requires_grad=True)}}
+
+        copied = copy_branch_shard_to_cpu(source)
+        copied_weight = copied["block.0.q"]["a.weight"]
+
+        self.assertEqual(copied_weight.device.type, "cpu")
+        self.assertFalse(copied_weight.requires_grad)
+        self.assertNotEqual(copied_weight.data_ptr(), source["block.0.q"]["a.weight"].data_ptr())
+        source["block.0.q"]["a.weight"].data.add_(1.0)
+        self.assertTrue(torch.equal(copied_weight, torch.tensor([1.0])))
 
 
 if __name__ == "__main__":
