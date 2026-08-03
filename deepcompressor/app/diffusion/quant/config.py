@@ -20,6 +20,7 @@ from deepcompressor.utils.common import num2str
 
 from ..cache.config import DiffusionQuantCacheConfig
 from ..dataset.calib import DiffusionCalibCacheLoaderConfig
+from .layers import LayerQuantOverride, expand_layer_overrides
 from .quantizer.config import DiffusionModuleQuantizerConfig
 
 __all__ = ["DiffusionQuantConfig"]
@@ -48,10 +49,12 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
     calib: DiffusionCalibCacheLoaderConfig
     rotation: QuantRotationConfig | None = None
     smooth: SmoothTransfomerConfig | None = None
+    layers: list[LayerQuantOverride] = field(default_factory=list)
     develop_dtype: torch.dtype = field(default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False))
 
     def __post_init__(self) -> None:  # noqa: C901
         super().__post_init__()
+        self.propagate_calib_settings()
         if self.rotation is not None and not self.rotation.transforms:
             self.rotation = None
         if self.smooth is not None:
@@ -76,6 +79,26 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 assert self.opts.smallest_group_shape[0] == -1, "static quantization requires batch group size to be -1"
         self.organize()
         self.unsigned_ipts = self.ipts.for_unsigned()
+
+    def propagate_calib_settings(self) -> None:
+        """Fill unset search limits from the single calibration dataset declaration."""
+        targets = [
+            self.wgts.calib_range,
+            self.wgts.low_rank,
+            self.ipts.calib_range,
+            self.opts.calib_range,
+        ]
+        if self.smooth is not None:
+            targets.extend((self.smooth.proj, self.smooth.attn))
+        for target in targets:
+            if target is None:
+                continue
+            if target.sample_batch_size < 0:
+                target.sample_batch_size = self.calib.batch_size
+            for field_name in ("element_batch_size", "element_size", "sample_size"):
+                inherited = getattr(self.calib, field_name)
+                if inherited >= 0 and getattr(target, field_name) < 0:
+                    setattr(target, field_name, inherited)
 
     @property
     def enabled_rotation(self) -> bool:
@@ -427,6 +450,30 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
             dict[str, bool]: The organized flags.
         """
         key_map = type(self)._key_map
+        if self.layers:
+            decisions = expand_layer_overrides(key_map, self.layers)
+
+            def disabled(field: str) -> list[str]:
+                return sorted(key for key, decision in decisions.items() if not getattr(decision, field))
+
+            self.wgts.skips = sorted(set(self.wgts.skips) | set(disabled("wgts")))
+            self.ipts.skips = sorted(set(self.ipts.skips) | set(disabled("ipts")))
+            self.opts.skips = sorted(set(self.opts.skips) | set(disabled("opts")))
+            if self.wgts.low_rank is not None:
+                self.wgts.low_rank.skips = sorted(
+                    set(self.wgts.low_rank.skips) | set(disabled("svd"))
+                )
+            if self.wgts.kernel_gptq is not None:
+                self.wgts.kernel_gptq.skips = sorted(
+                    set(self.wgts.kernel_gptq.skips) | set(disabled("gptq"))
+                )
+            if self.smooth is not None and self.smooth.proj is not None:
+                self.smooth.proj.skips = sorted(
+                    set(self.smooth.proj.skips) | set(disabled("smooth"))
+                )
+            if self.extra_wgts is not None:
+                w4a16 = {key for key, decision in decisions.items() if decision.tier == "w4a16"}
+                self.extra_wgts.includes = sorted(set(self.extra_wgts.includes) | w4a16)
         wgts_skip_set, ipts_skip_set, opts_skip_set = set(), set(), set()
         if self.wgts is not None:
             wgts_skips = []

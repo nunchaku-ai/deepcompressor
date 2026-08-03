@@ -2,6 +2,7 @@
 
 from .activation import quantize_diffusion_activations
 from .config import DiffusionQuantCacheConfig, DiffusionQuantConfig
+from .layers import LayerQuantOverride, expand_layer_overrides
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .rotate import rotate_diffusion
 from .smooth import smooth_diffusion

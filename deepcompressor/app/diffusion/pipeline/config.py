@@ -2,6 +2,7 @@
 """Diffusion pipeline configuration module."""
 
 import gc
+import hashlib
 import os
 import typing as tp
 from dataclasses import dataclass, field
@@ -50,6 +51,11 @@ class LoRAConfig:
     path: str
     weight_name: str
     alpha: float = 1.0
+
+    @property
+    def cache_identity(self) -> str:
+        payload = f"{os.path.abspath(os.path.expanduser(self.path))}\0{self.weight_name}\0{self.alpha}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 @configclass

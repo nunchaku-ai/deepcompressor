@@ -82,6 +82,9 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
     num_workers: int = 8
     smooth_num_samples: int = -1
     sample_sharding: bool = False
+    element_batch_size: int = -1
+    element_size: int = -1
+    sample_size: int = -1
 
     def build_dataset(self) -> "DiffusionCalibDataset":
         """Build the calibration dataset."""

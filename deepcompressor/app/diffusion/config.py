@@ -127,6 +127,8 @@ class DiffusionPtqRunConfig:
                 self.cache.dirpath = self.quant.generate_cache_dirpath(
                     root=self.cache.root, shift=self.pipeline.shift_activations, default_dtype=self.pipeline.dtype
                 )
+                if self.pipeline.lora is not None:
+                    self.cache.dirpath.add_children("lora", self.pipeline.lora.cache_identity)
                 self.cache.path = self.cache.dirpath.clone().add_children(f"{self.pipeline.name}.pt")
             else:
                 self.cache.dirpath = self.cache.path = None
