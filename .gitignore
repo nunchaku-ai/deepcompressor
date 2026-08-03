@@ -173,3 +173,9 @@ runs/
 exps/
 wandb
 wandb/
+
+# Local model assets and generated diffusion artifacts
+/Boogu-Image/
+/datasets/
+/outputs/
+/save_model/
