@@ -1,0 +1,46 @@
+{
+  "revision_under_test": "working-tree-after-edd5834",
+  "config_compaction": {
+    "baseline_revision": "edd5834",
+    "models": [
+      "qwenimage",
+      "flux2-klein",
+      "boogu-image-edit-turbo"
+    ],
+    "formats": [
+      "int4",
+      "nvfp4"
+    ],
+    "expanded_skip_sets_equal": true,
+    "default_dirnames_equal": true,
+    "cache_paths_equal": true
+  },
+  "boogu_real_model_gate": {
+    "model": "Boogu/Boogu-Image-0.1-Edit-Turbo",
+    "sample": "datasets/torch.bfloat16/boogu-image-0.1-edit-turbo/dmd4-g1.0/qdiff-edit/s128/caches/0006-00000-0.pt",
+    "graph_spec": "configs/graph/boogu-image-0.1-edit-turbo.graph.yaml",
+    "graph_transforms": 193,
+    "transform_equivalence": true,
+    "struct_blocks": 46,
+    "source_prune": true,
+    "allocated_gib_after_prune": 19.18,
+    "reserved_gib_after_prune": 21.355
+  },
+  "cleanup": {
+    "deleted": [
+      "deepcompressor/app/diffusion/ptq_boogu.py",
+      "deepcompressor/app/diffusion/dataset/collect/calib_boogu.py",
+      "deepcompressor/app/diffusion/dataset/collect/calib_klein.py",
+      "replace_boogu_*",
+      "shift_boogu_silu_linear_inputs"
+    ],
+    "compatibility_shims": [
+      "deepcompressor/app/diffusion/ptq_klein.py"
+    ]
+  },
+  "remaining_external_gates": [
+    "Flux.1 and QwenImage model weights/calibration samples are not present locally",
+    "SGFR still uses its dedicated PTQ and calibration entrypoints",
+    "full Boogu/Klein single-GPU versus four-GPU scale and branch A/B was not run"
+  ]
+}

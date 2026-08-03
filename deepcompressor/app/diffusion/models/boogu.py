@@ -4,6 +4,8 @@
 import sys
 from pathlib import Path
 
+from deepcompressor.backend.nunchaku.specs import BOOGU_EXPORT_SPEC
+
 from .base import DiffusionModelPlugin, model_plugin_registry
 
 
@@ -12,6 +14,7 @@ class BooguPlugin(DiffusionModelPlugin):
     family = "boogu"
     struct_kind = "boogu"
     automatic_graph_transforms = True
+    export_spec = BOOGU_EXPORT_SPEC
 
     @staticmethod
     def _ensure_importable() -> None:
@@ -36,6 +39,17 @@ class BooguPlugin(DiffusionModelPlugin):
         return self.finalize_pipeline(
             model, cfg, device=device, apply_patches=apply_patches
         )
+
+    def build_calib_dataset(self, cfg):
+        from .boogu_calib import get_dataset
+
+        return get_dataset(cfg.data_path, cfg.images_path, max_dataset_size=cfg.num_samples)
+
+    def collect_calib_samples(self, config, collect_config, dataset):
+        from .boogu_calib import collect
+
+        collect(config, collect_config, dataset)
+        return True
 
     def model_types(self):
         self._ensure_importable()

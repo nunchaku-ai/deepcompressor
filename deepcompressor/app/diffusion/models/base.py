@@ -108,8 +108,16 @@ class DiffusionModelPlugin(abc.ABC):
     def post_build(self, model: nn.Module, cfg: tp.Any) -> None:
         """Apply model-level changes shared by PTQ and calibration collection."""
 
-    def collect_calib_samples(self, model: nn.Module, dataset: tp.Any, cfg: tp.Any) -> tp.Any:
-        raise NotImplementedError(f"{type(self).__name__} uses the generic calibration collector")
+    def build_calib_dataset(self, cfg: tp.Any) -> tp.Any | None:
+        return None
+
+    def collect_calib_samples(
+        self,
+        config: tp.Any,
+        collect_config: tp.Any,
+        dataset: tp.Any,
+    ) -> bool:
+        return False
 
     def prepare_calib_inputs(self, model: nn.Module, batch: tp.Any) -> tp.Any:
         return batch

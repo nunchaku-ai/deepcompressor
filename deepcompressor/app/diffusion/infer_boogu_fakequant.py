@@ -10,18 +10,19 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from deepcompressor.app.diffusion.ptq_boogu import DEFAULT_ARGV, BooguPtqConfig, _load_transformer
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
-from deepcompressor.app.diffusion.nn.patch import (
-    replace_boogu_attention_with_fused_qkv,
-    replace_boogu_feed_forward_with_fused_linear,
-    remove_boogu_unfused_qkv,
-    shift_boogu_silu_linear_inputs,
-)
+from deepcompressor.app.diffusion.models import model_plugin_registry
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
-from deepcompressor.app.diffusion.ptq import ptq
+from deepcompressor.app.diffusion.ptq import apply_configured_graph_transforms, ptq
+from deepcompressor.graph.transform import prune_graph_transform_sources
 
 
+DEFAULT_ARGV = [
+    "examples/diffusion/configs/svdquant/__default__.yaml",
+    "examples/diffusion/configs/svdquant/nvfp4.yaml",
+    "examples/diffusion/configs/svdquant/gptq.yaml",
+    "examples/diffusion/configs/model/boogu-image-edit-turbo.yaml",
+]
 DEFAULT_CONFIG = DEFAULT_ARGV[-1]
 DEFAULT_QUANT_DIR = "save_model/boogu-nvfp4-r64-gptq-s128-v11"
 DEFAULT_SOURCE = "datasets/torch.bfloat16/flux2-klein-9b/fmeuler50-g4.0/qdiff/s128/samples/0284.png"
@@ -41,14 +42,11 @@ def _is_bypassed_qkv(name: str, prefixes: tuple[str, ...]) -> bool:
 @torch.inference_mode()
 def _load_bf16_qkv_weights(
     config: DiffusionPtqRunConfig,
-    boogu_config: BooguPtqConfig,
     prefixes: tuple[str, ...],
     all_single_linears: bool = False,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor | None]]:
-    model = _load_transformer(config, boogu_config, device="cpu")
-    replace_boogu_attention_with_fused_qkv(model)
-    replace_boogu_feed_forward_with_fused_linear(model)
-    shift_boogu_silu_linear_inputs(model)
+    model = _load_transformer(config, device="cpu")
+    apply_configured_graph_transforms(model, config, automatic=True)
     weights = {
         name: (
             module.weight.detach().clone(),
@@ -106,22 +104,31 @@ def _install_bf16_qkv_bypass(
     return handles
 
 
-def _parse_config(path: str) -> tuple[DiffusionPtqRunConfig, BooguPtqConfig]:
+def _parse_config(path: str) -> DiffusionPtqRunConfig:
     parser = DiffusionPtqRunConfig.get_parser()
-    parser.add_config(BooguPtqConfig, scope="boogu", prefix="boogu")
     config_paths = [*DEFAULT_ARGV[:-1], path]
-    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(config_paths)
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(config_paths)
     if unused_cfgs or unused_args is not None or unknown_args:
         raise ValueError(
             f"Invalid quant config: unused_cfgs={unused_cfgs}, unused_args={unused_args}, unknown_args={unknown_args}"
         )
-    return configs[""], configs["boogu"]
+    return config
+
+
+def _load_transformer(config: DiffusionPtqRunConfig, device: str):
+    plugin = model_plugin_registry.get(config.pipeline.name)
+    model = plugin.build_pipeline(
+        config.pipeline,
+        dtype=config.pipeline.dtype,
+        device=device,
+        apply_patches=False,
+    )
+    return plugin.extract_model(model)
 
 
 @torch.inference_mode()
 def _load_fakequant_transformer(
     config: DiffusionPtqRunConfig,
-    boogu_config: BooguPtqConfig,
     quant_dir: Path,
     device: str,
 ):
@@ -130,13 +137,14 @@ def _load_fakequant_transformer(
     if missing:
         raise FileNotFoundError("Missing fake-quant checkpoint files: " + ", ".join(map(str, missing)))
 
-    boogu_config.device = device
-    model = _load_transformer(config, boogu_config, device=device)
-    replace_boogu_attention_with_fused_qkv(model)
-    replace_boogu_feed_forward_with_fused_linear(model)
-    shift_boogu_silu_linear_inputs(model)
+    model = _load_transformer(config, device=device)
+    graph_spec = apply_configured_graph_transforms(model, config, automatic=True)
     model_struct = DiffusionModelStruct.construct(model)
-    remove_boogu_unfused_qkv(model)
+    if graph_spec is not None:
+        prune_graph_transform_sources(model, graph_spec)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     model_struct = ptq(
         model_struct,
@@ -181,20 +189,19 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    config, boogu_config = _parse_config(args.config)
+    config = _parse_config(args.config)
     quant_dir = Path(args.quant_dir).expanduser().resolve()
     bypass_prefixes = tuple(args.bf16_qkv_bypass_prefix)
     bypass_weights = (
         _load_bf16_qkv_weights(
             config,
-            boogu_config,
             bypass_prefixes,
             all_single_linears=args.bf16_all_single_linears,
         )
         if bypass_prefixes or args.bf16_all_single_linears
         else {}
     )
-    transformer = _load_fakequant_transformer(config, boogu_config, quant_dir, args.device)
+    transformer = _load_fakequant_transformer(config, quant_dir, args.device)
     if args.save_model and not (quant_dir / "model.pt").exists():
         model_path = quant_dir / "model.pt"
         temporary_path = quant_dir / "model.pt.tmp"
@@ -209,11 +216,11 @@ def main() -> None:
     from boogu.pipelines.boogu.pipeline_boogu_turbo import BooguImageTurboPipeline
 
     pipe = BooguImageTurboPipeline.from_pretrained(
-        boogu_config.model_path,
+        config.pipeline.path,
         transformer=None,
         torch_dtype=config.pipeline.dtype,
         trust_remote_code=True,
-        local_files_only=boogu_config.local_files_only,
+        local_files_only=True,
     )
     pipe.set_transformer(transformer)
     pipe.to(args.device)

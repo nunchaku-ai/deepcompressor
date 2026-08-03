@@ -25,6 +25,10 @@ def process(x: torch.Tensor) -> torch.Tensor:
 
 
 def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_config=None):
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    if plugin is not None and plugin.collect_calib_samples(config, collect_config, dataset):
+        return
+
     samples_dirpath = os.path.join(config.output.root, "samples")
     caches_dirpath = os.path.join(config.output.root, "caches")
     os.makedirs(samples_dirpath, exist_ok=True)
@@ -32,7 +36,6 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
     caches = []
 
     pipeline = config.pipeline.build()
-    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
     model = plugin.extract_model(pipeline) if plugin is not None else (
         pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
     )
@@ -119,6 +122,16 @@ class CollectConfig:
     dataset_name: str = "qdiff"
     data_path: str = "prompts/qdiff.yaml"
     num_samples: int = 128
+    images_path: str = ""
+    model_path: str = ""
+    boogu_root: str = "Boogu-Image"
+    steps: int = -1
+    device: str = "cuda:0"
+    seed: int = 42
+    instruction_sequence_length: int = 256
+    max_input_image_pixels: int = 2048 * 2048
+    max_input_image_side_length: int = 2048 * 2
+    local_files_only: bool = True
 
 
 if __name__ == "__main__":
@@ -134,6 +147,8 @@ if __name__ == "__main__":
         print(f"Warning: unused arguments {unused_args}")
     assert len(unknown_args) == 0, f"Unknown arguments: {unknown_args}"
 
+    if collect_config.steps > 0:
+        ptq_config.eval.num_steps = collect_config.steps
     collect_dirpath = os.path.join(
         collect_config.root,
         str(ptq_config.pipeline.dtype),
@@ -144,12 +159,15 @@ if __name__ == "__main__":
     )
     print(f"Saving caches to {collect_dirpath}")
 
-    dataset = get_dataset(
-        collect_config.data_path,
-        max_dataset_size=collect_config.num_samples,
-        return_gt=ptq_config.pipeline.task in ["canny-to-image"],
-        repeat=1,
-    )
+    plugin = model_plugin_registry.maybe_get(ptq_config.pipeline.name)
+    dataset = plugin.build_calib_dataset(collect_config) if plugin is not None else None
+    if dataset is None:
+        dataset = get_dataset(
+            collect_config.data_path,
+            max_dataset_size=collect_config.num_samples,
+            return_gt=ptq_config.pipeline.task in ["canny-to-image"],
+            repeat=1,
+        )
 
     ptq_config.output.root = collect_dirpath
     os.makedirs(ptq_config.output.root, exist_ok=True)

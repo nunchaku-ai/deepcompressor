@@ -17,12 +17,8 @@ from deepcompressor.app.diffusion.infer_boogu_fakequant import (
     _load_fakequant_transformer,
     _parse_config,
 )
-from deepcompressor.app.diffusion.nn.patch import (
-    replace_boogu_attention_with_fused_qkv,
-    replace_boogu_feed_forward_with_fused_linear,
-    shift_boogu_silu_linear_inputs,
-)
-from deepcompressor.app.diffusion.ptq_boogu import _load_transformer
+from deepcompressor.app.diffusion.infer_boogu_fakequant import _load_transformer
+from deepcompressor.app.diffusion.ptq import apply_configured_graph_transforms
 from deepcompressor.utils.hooks import AccumBranchHook
 
 
@@ -270,17 +266,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    config, boogu_config = _parse_config(args.config)
+    config = _parse_config(args.config)
     cache = torch.load(args.cache, map_location="cpu", weights_only=False)
     input_args = _to_device(cache["input_args"], args.device)
     input_kwargs = _to_device(cache["input_kwargs"], args.device)
 
     print("[1/2] loading and running BF16 transformer", flush=True)
-    boogu_config.device = args.device
-    bf16 = _load_transformer(config, boogu_config, device=args.device)
-    replace_boogu_attention_with_fused_qkv(bf16)
-    replace_boogu_feed_forward_with_fused_linear(bf16)
-    shift_boogu_silu_linear_inputs(bf16)
+    bf16 = _load_transformer(config, device=args.device)
+    apply_configured_graph_transforms(bf16, config, automatic=True, sample=cache)
     bypass_prefixes = tuple(args.bf16_qkv_bypass_prefix)
     bypass_suffixes = tuple(args.bf16_linear_bypass_suffix)
     bypass_globs = tuple(args.bf16_linear_bypass_glob)
@@ -307,7 +300,7 @@ def main() -> None:
 
     print("[2/2] loading and running fake-quant transformer", flush=True)
     quant = _load_fakequant_transformer(
-        config, boogu_config, Path(args.quant_dir).expanduser().resolve(), args.device
+        config, Path(args.quant_dir).expanduser().resolve(), args.device
     )
     if args.branch_after_activation:
         print(

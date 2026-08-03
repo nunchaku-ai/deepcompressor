@@ -4,16 +4,14 @@ pipeline:
   dtype: torch.bfloat16
   device: cuda:0
   task: image-to-image
-
+skip_eval: true
 eval:
   num_steps: 4
   guidance_scale: 1.0
   protocol: dmd{num_steps}-g{guidance_scale}
-
 quant:
   layers:
-  - {match: "role:transformer_norm", tier: bf16}
-  - {match: "role:transformer_add_norm", tier: bf16}
+  - {match: "re:transformer_(add_)?norm", tier: bf16}
   - {match: "role:transformer_mod", tier: bf16}
   - {match: "role:transformer_proj_in", tier: w4a4, smooth: false, svd: false}
   - {match: "role:transformer_proj_out", tier: w4a4, smooth: false, svd: false}
@@ -27,43 +25,7 @@ quant:
     sample_sharding: true
   smooth:
     task_parallel: true
-    proj:
-      sample_batch_size: 1
-      sample_size: -1
-      skips:
-      - embed
-      - resblock
-      - transformer_proj_in
-      - transformer_proj_out
-      - transformer_norm
-      - transformer_add_norm
-      - transformer_mod
-      - down_sample
-      - up_sample
   wgts:
-    skips:
-    - embed
-    - transformer_norm
-    - transformer_add_norm
-    - transformer_mod
     low_rank:
       rank: 64
       task_parallel: true
-      sample_batch_size: 1
-      sample_size: -1
-      skips:
-      - embed
-      - resblock
-      - transformer_proj_in
-      - transformer_proj_out
-      - transformer_norm
-      - transformer_add_norm
-      - transformer_mod
-      - down_sample
-      - up_sample
-  ipts:
-    skips:
-    - embed
-    - transformer_norm
-    - transformer_add_norm
-    - transformer_mod

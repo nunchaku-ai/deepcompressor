@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """QwenImage diffusion model plugin."""
 
+from deepcompressor.backend.nunchaku.specs import QWENIMAGE_EXPORT_SPEC
+
 from .base import DiffusionModelPlugin, model_plugin_registry
 
 
 class QwenImagePlugin(DiffusionModelPlugin):
     names = ("qwenimage*",)
     family = "qwenimage"
+    export_spec = QWENIMAGE_EXPORT_SPEC
 
     def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
         from ..qwenimage import QwenImagePipelineWithSeqLen

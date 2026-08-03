@@ -34,18 +34,20 @@ from deepcompressor.graph.transform import prune_graph_transform_sources
 from deepcompressor.graph.workflow import prepare_graph_transforms
 from deepcompressor.utils.common import tree_map
 
-__all__ = ["ptq"]
+__all__ = ["apply_configured_graph_transforms", "ptq"]
 
 
-def _apply_configured_graph_transforms(
+def apply_configured_graph_transforms(
     model: torch.nn.Module,
     config: DiffusionPtqRunConfig,
     *,
     automatic: bool = False,
+    sample: dict | None = None,
 ) -> GraphTransformSpec | None:
     if not (automatic or config.graph_spec or config.refresh_graph_spec):
         return None
-    sample = config.quant.calib.load_sample(map_location="cpu")
+    if sample is None:
+        sample = config.quant.calib.load_sample(map_location="cpu")
     device = next(model.parameters()).device
 
     def move_to_model_device(value):
@@ -382,7 +384,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         else:
             raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
         raw_model.to(target_device)
-        graph_spec = _apply_configured_graph_transforms(
+        graph_spec = apply_configured_graph_transforms(
             raw_model,
             config,
             automatic=bool(plugin is not None and plugin.automatic_graph_transforms),
@@ -390,6 +392,9 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         if graph_spec is not None:
             prune_graph_transform_sources(raw_model, graph_spec)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         print(model.config)
         tools.logging.Formatter.indent_dec()
         save_dirpath = os.path.join(config.output.running_job_dirpath, "cache")

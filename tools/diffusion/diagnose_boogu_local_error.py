@@ -21,12 +21,8 @@ from deepcompressor.app.diffusion.infer_boogu_fakequant import (
     _install_bf16_qkv_bypass,
     _parse_config,
 )
-from deepcompressor.app.diffusion.nn.patch import (
-    replace_boogu_attention_with_fused_qkv,
-    replace_boogu_feed_forward_with_fused_linear,
-    shift_boogu_silu_linear_inputs,
-)
-from deepcompressor.app.diffusion.ptq_boogu import _load_transformer
+from deepcompressor.app.diffusion.infer_boogu_fakequant import _load_transformer
+from deepcompressor.app.diffusion.ptq import apply_configured_graph_transforms
 
 
 def _cpu(value: Any) -> Any:
@@ -65,7 +61,7 @@ def main() -> None:
     parser.add_argument("--bf16-qkv-bypass-block", action="append", default=[])
     args = parser.parse_args()
 
-    config, boogu_config = _parse_config(args.config)
+    config = _parse_config(args.config)
     cache = torch.load(args.cache, map_location="cpu", weights_only=False)
     model_args = _to_device(cache["input_args"], args.device)
     model_kwargs = _to_device(cache["input_kwargs"], args.device)
@@ -73,10 +69,8 @@ def main() -> None:
     detail_targets = {"double_stream_layers.0", "single_stream_layers.31"}
     detail_reference: dict[str, Any] = {}
 
-    bf16 = _load_transformer(config, boogu_config, device=args.device)
-    replace_boogu_attention_with_fused_qkv(bf16)
-    replace_boogu_feed_forward_with_fused_linear(bf16)
-    shift_boogu_silu_linear_inputs(bf16)
+    bf16 = _load_transformer(config, device=args.device)
+    apply_configured_graph_transforms(bf16, config, automatic=True, sample=cache)
     bypass_blocks = tuple(args.bf16_qkv_bypass_block)
     bypass_weights = {
         name: (
@@ -118,7 +112,7 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    quant = _load_fakequant_transformer(config, boogu_config, Path(args.quant_dir).resolve(), args.device)
+    quant = _load_fakequant_transformer(config, Path(args.quant_dir).resolve(), args.device)
     bypass_handles = _install_bf16_qkv_bypass(quant, bypass_weights)
     metrics: dict[str, Any] = {}
     detail_metrics: dict[str, Any] = {}

@@ -54,3 +54,4 @@ class ModelExportSpec:
     name: str
     block_variants: tuple[BlockVariantSpec, ...]
     output_policy: OutputPolicy = field(default_factory=OutputPolicy)
+    flat_modules: bool = False

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 
 import unittest
+import subprocess
+import sys
 
 import torch
 import torch.nn as nn
@@ -11,6 +13,7 @@ from deepcompressor.app.diffusion.models import (
     model_plugin_registry,
 )
 from deepcompressor.app.diffusion.pipeline.config import DiffusionPipelineConfig
+from deepcompressor.app.diffusion.models.boogu_calib import BooguPadInstructionHook
 
 
 class _DummyPlugin(DiffusionModelPlugin):
@@ -49,10 +52,28 @@ class DiffusionPluginTest(unittest.TestCase):
             type(model_plugin_registry.get("flux2-klein-9b-distilled")).__name__,
             "Flux2KleinPlugin",
         )
-        self.assertTrue(model_plugin_registry.get("boogu-image-0.1-edit-turbo").automatic_graph_transforms)
+        boogu = model_plugin_registry.get("boogu-image-0.1-edit-turbo")
+        self.assertTrue(boogu.automatic_graph_transforms)
+        self.assertTrue(boogu.export_spec.flat_modules)
         zimage = model_plugin_registry.get("z-image-dry-run")
         self.assertEqual(type(zimage).__name__, "ZImagePlugin")
         self.assertEqual(zimage.model_types()[0]._repeated_blocks, ["ZImageTransformerBlock"])
+
+    def test_selecting_boogu_plugin_does_not_import_optional_repository(self) -> None:
+        code = """
+import sys
+from deepcompressor.app.diffusion.models import model_plugin_registry
+plugin = model_plugin_registry.get('boogu-image-0.1-edit-turbo')
+assert type(plugin).__name__ == 'BooguPlugin'
+assert not any(name == 'boogu' or name.startswith('boogu.') for name in sys.modules)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_pipeline_config_delegates_build_to_plugin(self) -> None:
         plugin = _DummyPlugin()
@@ -69,6 +90,32 @@ class DiffusionPluginTest(unittest.TestCase):
                 ("build_pipeline", torch.float32, "cpu", False),
             ],
         )
+
+    def test_boogu_instruction_features_are_padded_to_256(self) -> None:
+        class InstructionModule(nn.Module):
+            def forward(
+                self,
+                hidden_states,
+                instruction_hidden_states,
+                instruction_attention_mask,
+            ):
+                return instruction_hidden_states, instruction_attention_mask
+
+        module = InstructionModule()
+        handle = module.register_forward_pre_hook(BooguPadInstructionHook(), with_kwargs=True)
+        try:
+            features, mask = module(
+                torch.ones(1, 3, 2),
+                torch.ones(1, 5, 4),
+                torch.ones(1, 5),
+            )
+        finally:
+            handle.remove()
+
+        self.assertEqual(features.shape, (1, 256, 4))
+        self.assertEqual(mask.shape, (1, 256))
+        self.assertEqual(torch.count_nonzero(features[:, 5:]).item(), 0)
+        self.assertEqual(torch.count_nonzero(mask[:, 5:]).item(), 0)
 
 
 if __name__ == "__main__":

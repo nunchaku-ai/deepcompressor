@@ -12,51 +12,10 @@ quant:
     batch_size: 8
     sample_sharding: true
   wgts:
-    calib_range:
-      element_batch_size: 64
-      sample_batch_size: 8
-      element_size: 512
-      sample_size: -1
-    low_rank:
-      sample_batch_size: 8
-      sample_size: -1
-    skips:
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - down_sample
-    - up_sample
+    calib_range: &range_calib {element_batch_size: 64, element_size: 512}
   ipts:
-    calib_range:
-      element_batch_size: 64
-      sample_batch_size: 8
-      element_size: 512
-      sample_size: -1
-    skips:
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - transformer_norm
-    - transformer_add_norm
-    - down_sample
-    - up_sample
+    calib_range: *range_calib
   opts:
-    calib_range:
-      element_batch_size: 64
-      sample_batch_size: 8
-      element_size: 512
-      sample_size: -1
+    calib_range: *range_calib
   smooth:
     task_parallel: true
-    proj:
-      element_batch_size: -1
-      sample_batch_size: 8
-      element_size: -1
-      sample_size: -1
-    attn:
-      sample_batch_size: 8
-      sample_size: -1

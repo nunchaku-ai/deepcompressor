@@ -6,7 +6,12 @@ from unittest import mock
 import torch
 
 from deepcompressor.backend.nunchaku.convert import convert_to_nunchaku_w4x4y16_linear_state_dict
-from deepcompressor.backend.nunchaku.specs import FLUX1_EXPORT_SPEC, FLUX2_EXPORT_SPEC
+from deepcompressor.backend.nunchaku.specs import (
+    BOOGU_EXPORT_SPEC,
+    FLUX1_EXPORT_SPEC,
+    FLUX2_EXPORT_SPEC,
+    QWENIMAGE_EXPORT_SPEC,
+)
 
 
 class NunchakuExportSpecTest(unittest.TestCase):
@@ -52,6 +57,19 @@ class NunchakuExportSpecTest(unittest.TestCase):
         self.assertEqual(set(variants), {"double", "single"})
         self.assertIn("qkv_proj", {layer.output_name for layer in variants["double"].layers})
         self.assertIn("mlp_fc2", {layer.output_name for layer in variants["single"].layers})
+
+    def test_qwen_and_boogu_layouts_are_declarative(self) -> None:
+        qwen_layers = {
+            layer.output_name: layer
+            for layer in QWENIMAGE_EXPORT_SPEC.block_variants[0].layers
+        }
+        self.assertEqual(
+            qwen_layers["attn.to_qkv"].source_names,
+            ("attn.to_q", "attn.to_k", "attn.to_v"),
+        )
+        self.assertEqual(qwen_layers["img_mod.1"].converter, "adanorm_mod")
+        self.assertTrue(BOOGU_EXPORT_SPEC.flat_modules)
+        self.assertEqual(BOOGU_EXPORT_SPEC.block_variants, ())
 
 
 if __name__ == "__main__":
