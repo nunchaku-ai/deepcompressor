@@ -2,9 +2,14 @@
 
 import unittest
 from itertools import product
+import tempfile
+from pathlib import Path
+
+import torch
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.pipeline.config import LoRAConfig
+from deepcompressor.app.diffusion.dataset.calib import DiffusionCalibCacheLoaderConfig
 from deepcompressor.app.diffusion.selectors import expand_selector_args
 
 
@@ -45,6 +50,20 @@ class DiffusionConfigTest(unittest.TestCase):
         ]
 
         self.assertTrue(all(target.sample_batch_size == 256 for target in targets if target is not None))
+
+    def test_single_calibration_sample_load_does_not_build_full_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as dirpath:
+            cache_dir = Path(dirpath) / "caches"
+            cache_dir.mkdir()
+            torch.save({"value": torch.tensor([1])}, cache_dir / "0001.pt")
+            torch.save({"value": torch.tensor([2])}, cache_dir / "0002.pt")
+            config = DiffusionCalibCacheLoaderConfig(
+                data="unit", num_samples=2, batch_size=1, path=dirpath
+            )
+
+            sample = config.load_sample()
+
+        self.assertEqual(sample["value"].item(), 1)
 
     def test_legacy_flux_directory_identity_is_unchanged(self) -> None:
         config = _parse_model("flux.1-dev")

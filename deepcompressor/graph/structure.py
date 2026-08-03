@@ -46,6 +46,12 @@ class StructureValidationReport:
     block_paths_match: bool
     missing_block_paths: tuple[str, ...]
     extra_block_paths: tuple[str, ...]
+    prev_paths_match: bool
+    missing_prev_paths: tuple[str, ...]
+    extra_prev_paths: tuple[str, ...]
+    post_paths_match: bool
+    missing_post_paths: tuple[str, ...]
+    extra_post_paths: tuple[str, ...]
     inferred_prev_roles: tuple[str, ...]
     declared_prev_roles: tuple[str, ...]
     inferred_post_roles: tuple[str, ...]
@@ -55,6 +61,8 @@ class StructureValidationReport:
     def matches(self) -> bool:
         return (
             self.block_paths_match
+            and self.prev_paths_match
+            and self.post_paths_match
             and set(self.inferred_prev_roles) == set(self.declared_prev_roles)
             and set(self.inferred_post_roles) == set(self.declared_post_roles)
         )
@@ -76,7 +84,18 @@ def _is_leaf_call(call: GraphModuleCall) -> bool:
 
 
 def _infer_role(path: str) -> str:
+    lowered = path.lower()
     name = path.rsplit(".", 1)[-1].lower()
+    if any(token in lowered for token in ("time_embed", "time_guidance_embed", "time_text_embed")):
+        return "time_embed"
+    if any(token in lowered for token in ("double_stream_modulation", "single_stream_modulation")):
+        return "time_embed"
+    if name in ("context_embedder", "caption_projection", "txt_in"):
+        return "text_embed"
+    if any(token in name for token in ("x_embedder", "patch_embed", "patch_embedding", "img_in", "conv_in")):
+        return "input_embed"
+    if path == "norm_out" or path.startswith("norm_out.") or name == "proj_out":
+        return "output_embed"
     if any(token in name for token in ("to_q", "q_proj", "to_k", "k_proj", "to_v", "v_proj", "qkv")):
         return "attn_qkv_proj"
     if any(token in name for token in ("to_out", "out_proj", "o_proj")):
@@ -89,7 +108,7 @@ def _infer_role(path: str) -> str:
         return "transformer_norm"
     if any(token in name for token in ("mod", "adaln")):
         return "transformer_mod"
-    if any(token in name for token in ("embed", "patch", "img_in", "txt_in", "x_embedder")):
+    if "embed" in name:
         return "embed"
     if name in ("proj_in", "context_embedder"):
         return "transformer_proj_in"
@@ -161,6 +180,20 @@ def compare_structure_to_struct(
     declared_blocks = tuple(
         module_paths.get(id(block.module), "<unregistered>") for block in struct.block_structs
     )
+    declared_prev = {
+        name: key
+        for module_struct in struct.pre_module_structs.values()
+        for key, name, *_ in module_struct.named_key_modules()
+    }
+    declared_post = {
+        name: key
+        for module_struct in struct.post_module_structs.values()
+        for key, name, *_ in module_struct.named_key_modules()
+    }
+    inferred_prev_paths = set(evidence.prev_module_paths)
+    inferred_post_paths = set(evidence.post_module_paths)
+    declared_prev_paths = set(declared_prev)
+    declared_post_paths = set(declared_post)
     inferred_prev = tuple(
         dict.fromkeys(evidence.roles[path] for path in evidence.prev_module_paths if path in evidence.roles)
     )
@@ -171,10 +204,16 @@ def compare_structure_to_struct(
         block_paths_match=declared_blocks == evidence.block_paths,
         missing_block_paths=tuple(path for path in declared_blocks if path not in evidence.block_paths),
         extra_block_paths=tuple(path for path in evidence.block_paths if path not in declared_blocks),
+        prev_paths_match=inferred_prev_paths == declared_prev_paths,
+        missing_prev_paths=tuple(sorted(declared_prev_paths - inferred_prev_paths)),
+        extra_prev_paths=tuple(sorted(inferred_prev_paths - declared_prev_paths)),
+        post_paths_match=inferred_post_paths == declared_post_paths,
+        missing_post_paths=tuple(sorted(declared_post_paths - inferred_post_paths)),
+        extra_post_paths=tuple(sorted(inferred_post_paths - declared_post_paths)),
         inferred_prev_roles=inferred_prev,
-        declared_prev_roles=tuple(struct.get_prev_module_keys()),
+        declared_prev_roles=tuple(dict.fromkeys(declared_prev.values())),
         inferred_post_roles=inferred_post,
-        declared_post_roles=tuple(struct.get_post_module_keys()),
+        declared_post_roles=tuple(dict.fromkeys(declared_post.values())),
     )
 
 
@@ -190,34 +229,56 @@ def _main(argv: list[str] | None = None) -> int:
 
     from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
     from deepcompressor.app.diffusion.models import model_plugin_registry
-    from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
     from deepcompressor.utils.common import tree_map
+    from deepcompressor.graph.transform import prune_graph_transform_sources
+    from deepcompressor.graph.workflow import prepare_graph_transforms
 
     config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs)
-    pipeline = config.pipeline.build(device=args.device)
+    if args.sample:
+        if not os.path.isfile(args.sample):
+            raise FileNotFoundError(f"Calibration sample not found: {args.sample}")
+        sample = torch.load(args.sample, map_location=args.device, weights_only=False)
+    else:
+        sample = config.quant.calib.load_sample(map_location=args.device)
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    use_graph_transform = bool(
+        config.graph_spec
+        or config.refresh_graph_spec
+        or (plugin is not None and plugin.automatic_graph_transforms)
+    )
+    pipeline = config.pipeline.build(device=args.device, apply_patches=not use_graph_transform)
     model = plugin.extract_model(pipeline) if plugin is not None else (
         pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
     )
-    if args.sample:
-        sample = torch.load(args.sample, map_location=args.device, weights_only=False)
-    else:
-        dataset = config.quant.calib.build_dataset()
-        if not dataset:
-            raise FileNotFoundError(f"No calibration samples found in {config.quant.calib.path}")
-        sample = dataset[0]
 
     def move(value):
         return value.to(args.device) if isinstance(value, torch.Tensor) else value
 
     input_args = tree_map(move, sample.get("input_args", ()))
     input_kwargs = tree_map(move, sample.get("input_kwargs", {}))
+    graph_spec = None
+    if use_graph_transform:
+        spec_path = config.graph_spec or os.path.join(
+            "configs", "graph", f"{config.pipeline.name}.graph.yaml"
+        )
+        graph_spec = prepare_graph_transforms(
+            model,
+            *input_args,
+            spec_path=spec_path,
+            refresh=config.refresh_graph_spec,
+            probe_config={"pipeline": config.pipeline.name},
+            **input_kwargs,
+        )
     trace = probe_module(model, *input_args, probe_config={"pipeline": config.pipeline.name}, **input_kwargs)
     evidence = derive_structure_evidence(model, trace)
     payload = {"evidence": evidence.to_dict()}
     try:
+        from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
+
         struct = DiffusionModelStruct.construct(model if isinstance(pipeline, nn.Module) else pipeline)
         report = compare_structure_to_struct(model, evidence, struct)
+        if graph_spec is not None:
+            prune_graph_transform_sources(model, graph_spec)
         payload["validation"] = dataclasses.asdict(report)
         payload["validation"]["matches"] = report.matches
     except Exception as error:

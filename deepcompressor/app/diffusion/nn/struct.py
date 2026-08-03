@@ -118,6 +118,10 @@ from ..models import model_plugin_registry
 from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
 #from ..wan_i2v import WanImageToVideoPipelineForQuant
 
+_PLUGIN_DIT_MODEL_TYPES = model_plugin_registry.model_types()
+_PLUGIN_DIT_PIPELINE_TYPES = model_plugin_registry.pipeline_types()
+_PLUGIN_DIT_BLOCK_TYPES = model_plugin_registry.block_types()
+
 try:
     from boogu.models.transformers.block_lumina2 import LuminaFeedForward
     from boogu.models.transformers.transformer_boogu import (
@@ -150,7 +154,7 @@ _CORE_DIT_BLOCK_TYPES = (
     JointTransformerBlock,
     WanTransformerBlock,
 )
-DIT_BLOCK_TYPES = tuple(dict.fromkeys(_CORE_DIT_BLOCK_TYPES + model_plugin_registry.block_types()))
+DIT_BLOCK_TYPES = tuple(dict.fromkeys(_CORE_DIT_BLOCK_TYPES + _PLUGIN_DIT_BLOCK_TYPES))
 DIT_BLOCK_CLS = tp.Union[DIT_BLOCK_TYPES]
 UNET_BLOCK_CLS = tp.Union[
     DownBlock2D,
@@ -165,7 +169,7 @@ _CORE_DIT_MODEL_TYPES = (
     SD3Transformer2DModel,
     WanTransformer3DModel,
 )
-DIT_MODEL_TYPES = tuple(dict.fromkeys(_CORE_DIT_MODEL_TYPES + model_plugin_registry.model_types()))
+DIT_MODEL_TYPES = tuple(dict.fromkeys(_CORE_DIT_MODEL_TYPES + _PLUGIN_DIT_MODEL_TYPES))
 DIT_CLS = tp.Union[DIT_MODEL_TYPES]
 UNET_CLS = tp.Union[UNet2DModel, UNet2DConditionModel]
 MODEL_CLS = tp.Union[DIT_CLS, UNET_CLS]
@@ -175,7 +179,7 @@ _CORE_DIT_PIPELINE_TYPES = (
     #WanImageToVideoPipelineForQuant,
 )
 DIT_PIPELINE_TYPES = tuple(
-    dict.fromkeys(_CORE_DIT_PIPELINE_TYPES + model_plugin_registry.pipeline_types())
+    dict.fromkeys(_CORE_DIT_PIPELINE_TYPES + _PLUGIN_DIT_PIPELINE_TYPES)
 )
 DIT_PIPELINE_CLS = tp.Union[DIT_PIPELINE_TYPES]
 PIPELINE_CLS = tp.Union[UNET_PIPELINE_CLS, DIT_PIPELINE_CLS]

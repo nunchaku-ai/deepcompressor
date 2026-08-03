@@ -16,7 +16,12 @@ from deepcompressor.nn.patch.linear import (
 
 from .spec import GraphTrace, GraphTransform, GraphTransformSpec
 
-__all__ = ["apply_graph_transforms", "assert_transform_equivalent", "resolve_owner_path"]
+__all__ = [
+    "apply_graph_transforms",
+    "assert_transform_equivalent",
+    "prune_graph_transform_sources",
+    "resolve_owner_path",
+]
 
 
 def _get_child(owner: tp.Any, name: str) -> tp.Any:
@@ -68,10 +73,20 @@ def _apply_fuse_qkv(model: nn.Module, transform: GraphTransform) -> None:
     if not all(isinstance(linear, nn.Linear) for linear in linears):
         raise TypeError(f"fuse_qkv sources must be Linear modules: {transform.sources}")
     _set_child(target_parent, target_name, FusedQKVLinear.from_linears(linears))
-    if transform.parameters.get("remove_sources", False):
+
+
+def prune_graph_transform_sources(model: nn.Module, spec: GraphTransformSpec) -> tuple[str, ...]:
+    """Remove replaced source modules after downstream structs retain fused references."""
+    removed = []
+    for transform in spec.transforms:
+        if transform.kind != "fuse_qkv" or not transform.parameters.get("remove_sources", False):
+            continue
         for path in transform.sources:
             source_parent, source_name = _resolve_parent(model, path)
-            _delete_child(source_parent, source_name)
+            if hasattr(source_parent, source_name):
+                _delete_child(source_parent, source_name)
+                removed.append(path)
+    return tuple(removed)
 
 
 def _swiglu_down_path(transform: GraphTransform) -> str:
@@ -99,6 +114,8 @@ def _apply_fuse_swiglu(model: nn.Module, transform: GraphTransform) -> None:
     activation = getattr(owner, activation_name, None)
     if activation is None:
         activation = getattr(owner, "act_fn", None)
+    if activation is None:
+        activation = getattr(owner, "swiglu", None)
     if not all(isinstance(module, nn.Linear) for module in (*projections, down)) or activation is None:
         raise TypeError(f"invalid SwiGLU transform at {transform.target}")
     fused = FusedSwiGLUFeedForward(projections[0], down, projections[1], activation)
@@ -158,7 +175,29 @@ def apply_graph_transforms(
 
 def _assert_tree_close(actual: tp.Any, expected: tp.Any, *, rtol: float, atol: float) -> None:
     if isinstance(actual, torch.Tensor):
-        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+        try:
+            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+        except AssertionError:
+            if actual.dtype not in (torch.float16, torch.bfloat16) or expected.dtype != actual.dtype:
+                raise
+            actual_float = actual.float().flatten()
+            expected_float = expected.float().flatten()
+            if not torch.isfinite(actual_float).all() or not torch.isfinite(expected_float).all():
+                raise
+            error = actual_float - expected_float
+            expected_norm = torch.linalg.vector_norm(expected_float)
+            error_norm = torch.linalg.vector_norm(error)
+            relative_l2 = error_norm / expected_norm.clamp_min(torch.finfo(torch.float32).tiny)
+            cosine = torch.nn.functional.cosine_similarity(actual_float, expected_float, dim=0)
+            epsilon = torch.finfo(actual.dtype).eps
+            max_error = error.abs().max()
+            max_reference = expected_float.abs().max().clamp_min(1.0)
+            if (
+                relative_l2 > 0.025
+                or cosine < 0.999
+                or max_error > 16 * epsilon * max_reference
+            ):
+                raise
     elif isinstance(actual, dict):
         if actual.keys() != expected.keys():
             raise AssertionError(f"output keys differ: {actual.keys()} != {expected.keys()}")

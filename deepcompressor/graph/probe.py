@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import os
 import typing as tp
+import weakref
 from collections import Counter, defaultdict
 
 import torch
@@ -114,7 +115,7 @@ class GraphProbe:
         self.model = model
         self.probe_config = probe_config or {}
         self._owners = _discover_owned_modules(model)
-        self._tensor_ids: dict[tuple[tp.Any, ...], str] = {}
+        self._tensor_ids: dict[int, tuple[weakref.ReferenceType[torch.Tensor], str]] = {}
         self._tensor_meta: dict[str, tuple[tuple[int, ...], str, str]] = {}
         self._producers: dict[str, str] = {}
         self._consumers: dict[str, list[str]] = defaultdict(list)
@@ -124,28 +125,15 @@ class GraphProbe:
         self._module_frames: dict[nn.Module, list[tuple[tuple[str, ...], int]]] = {}
         self._module_call_counts: Counter[str] = Counter()
 
-    @staticmethod
-    def _tensor_key(tensor: torch.Tensor) -> tuple[tp.Any, ...]:
-        try:
-            version = tensor._version
-        except RuntimeError:
-            version = -1
-        return (
-            tensor.data_ptr(),
-            version,
-            tuple(tensor.shape),
-            tuple(tensor.stride()),
-            tensor.storage_offset(),
-            str(tensor.dtype),
-            str(tensor.device),
-        )
-
     def _tensor_id(self, tensor: torch.Tensor) -> str:
-        key = self._tensor_key(tensor)
-        tensor_id = self._tensor_ids.get(key)
-        if tensor_id is None:
-            tensor_id = f"tensor:{len(self._tensor_ids)}"
-            self._tensor_ids[key] = tensor_id
+        object_id = id(tensor)
+        known = self._tensor_ids.get(object_id)
+        if known is not None and known[0]() is tensor:
+            return known[1]
+
+        tensor_id = f"tensor:{len(self._tensor_meta)}"
+        self._tensor_ids[object_id] = (weakref.ref(tensor), tensor_id)
+        if tensor_id not in self._tensor_meta:
             self._tensor_meta[tensor_id] = (tuple(tensor.shape), str(tensor.dtype), str(tensor.device))
         return tensor_id
 
@@ -267,23 +255,26 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+    from deepcompressor.app.diffusion.models import model_plugin_registry
 
     config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs)
-    pipeline = config.pipeline.build(device=args.device, apply_patches=False)
-    model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
     sample_path = args.sample
     if sample_path is None:
-        dataset = config.quant.calib.build_dataset()
-        if not dataset.filepaths:
-            raise FileNotFoundError(f"No calibration samples found in {config.quant.calib.path}")
-        sample_path = dataset.filepaths[0]
+        sample_path = config.quant.calib.get_sample_path()
+    if not os.path.isfile(sample_path):
+        raise FileNotFoundError(f"Calibration sample not found: {sample_path}")
     sample = torch.load(sample_path, map_location=args.device, weights_only=False)
+    pipeline = config.pipeline.build(device=args.device, apply_patches=False)
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    model = plugin.extract_model(pipeline) if plugin is not None else (
+        pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+    )
     input_args = sample.get("input_args", ())
     input_kwargs = sample.get("input_kwargs", {})
     trace = probe_module(
         model,
         *input_args,
-        probe_config={"sample": os.path.abspath(sample_path), "device": args.device},
+        probe_config={"sample": os.path.normpath(sample_path), "device": args.device},
         **input_kwargs,
     )
     from .patterns import discover_graph_transforms

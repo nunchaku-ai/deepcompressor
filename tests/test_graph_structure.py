@@ -50,9 +50,9 @@ class GraphStructureTest(unittest.TestCase):
         self.assertEqual(evidence.prev_module_paths, ("x_embedder",))
         self.assertEqual(evidence.post_module_paths, ("proj_out",))
         self.assertIn(("blocks.0.q_proj", "blocks.0.k_proj"), evidence.shared_input_groups)
-        self.assertEqual(evidence.roles["x_embedder"], "embed")
+        self.assertEqual(evidence.roles["x_embedder"], "input_embed")
         self.assertEqual(evidence.roles["blocks.0.q_proj"], "attn_qkv_proj")
-        self.assertEqual(evidence.roles["proj_out"], "transformer_proj_out")
+        self.assertEqual(evidence.roles["proj_out"], "output_embed")
 
 
 if __name__ == "__main__":

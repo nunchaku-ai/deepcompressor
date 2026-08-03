@@ -11,7 +11,11 @@ import torch.nn.functional as F
 from deepcompressor.graph.probe import probe_module
 from deepcompressor.graph.patterns import discover_graph_transforms
 from deepcompressor.graph.spec import GraphTransformSpec
-from deepcompressor.graph.transform import assert_transform_equivalent
+from deepcompressor.graph.transform import (
+    _assert_tree_close,
+    assert_transform_equivalent,
+    prune_graph_transform_sources,
+)
 from deepcompressor.graph.workflow import prepare_graph_transforms
 from deepcompressor.nn.patch.linear import (
     ConcatLinear,
@@ -90,7 +94,44 @@ class _SwiGLUModel(nn.Module):
         return self.ff(inputs)
 
 
+class _NamedSwiGLU(_SwiGLU):
+    def __init__(self) -> None:
+        super().__init__()
+        self.swiglu = self.activation.forward
+        del self.activation
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.linear_2(self.swiglu(self.linear_1(inputs), self.linear_3(inputs)))
+
+
+class _DeclaredStorageReuseModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.Identity()
+        self.second = nn.Identity()
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        storage = inputs.clone()
+        first = self.first(storage.view_as(storage))
+        second = self.second(storage.view_as(storage))
+        return first + second
+
+
 class GraphProbeTest(unittest.TestCase):
+    def test_low_precision_equivalence_gate_allows_rounding_but_rejects_drift(self) -> None:
+        expected = torch.linspace(-1, 1, 1024, dtype=torch.bfloat16)
+
+        _assert_tree_close(expected + 0.0078125, expected, rtol=1e-5, atol=1e-6)
+        with self.assertRaises(AssertionError):
+            _assert_tree_close(expected + 0.25, expected, rtol=1e-5, atol=1e-6)
+
+    def test_probe_does_not_merge_distinct_tensors_that_reuse_storage(self) -> None:
+        model = _DeclaredStorageReuseModel()
+        trace = probe_module(model, torch.randn(2, 4))
+        calls = {call.path: call for call in trace.modules if call.path in {"first", "second"}}
+
+        self.assertNotEqual(calls["first"].inputs, calls["second"].inputs)
+
     def test_probe_captures_non_module_owner_and_tensor_boundaries(self) -> None:
         trace = probe_module(_ProbeModel(), torch.randn(2, 4), probe_config={"case": "unit"})
         paths = {call.path for call in trace.modules}
@@ -148,6 +189,15 @@ class GraphProbeTest(unittest.TestCase):
         assert_transform_equivalent(model, spec, inputs, trace=trace)
         self.assertIsInstance(model.ff, FusedSwiGLUFeedForward)
 
+    def test_swiglu_pattern_accepts_named_swiglu_callable(self) -> None:
+        model = nn.Sequential(_NamedSwiGLU())
+        inputs = torch.randn(3, 4)
+        trace = probe_module(model, inputs)
+        spec = discover_graph_transforms(trace, model)
+
+        assert_transform_equivalent(model, spec, inputs, trace=trace)
+        self.assertIsInstance(model[0], FusedSwiGLUFeedForward)
+
     def test_qkv_pattern_handles_plain_processor_owner_equivalently(self) -> None:
         model = _FusableQKVModel()
         inputs = torch.randn(2, 4)
@@ -156,6 +206,8 @@ class GraphProbeTest(unittest.TestCase):
 
         self.assertEqual([transform.kind for transform in spec.transforms], ["fuse_qkv"])
         assert_transform_equivalent(model, spec, inputs, trace=trace)
+        self.assertTrue(hasattr(model.processor, "q"))
+        prune_graph_transform_sources(model, spec)
         self.assertFalse(hasattr(model.processor, "q"))
         self.assertTrue(hasattr(model.processor, "qkv"))
 

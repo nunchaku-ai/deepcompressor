@@ -29,6 +29,8 @@ from deepcompressor.app.diffusion.quant import (
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
 from deepcompressor.app.diffusion.selectors import expand_selector_args
+from deepcompressor.graph.spec import GraphTransformSpec
+from deepcompressor.graph.transform import prune_graph_transform_sources
 from deepcompressor.graph.workflow import prepare_graph_transforms
 from deepcompressor.utils.common import tree_map
 
@@ -40,13 +42,10 @@ def _apply_configured_graph_transforms(
     config: DiffusionPtqRunConfig,
     *,
     automatic: bool = False,
-) -> None:
+) -> GraphTransformSpec | None:
     if not (automatic or config.graph_spec or config.refresh_graph_spec):
-        return
-    dataset = config.quant.calib.build_dataset()
-    if not dataset:
-        raise RuntimeError("graph probing requires at least one calibration sample")
-    sample = dataset[0]
+        return None
+    sample = config.quant.calib.load_sample(map_location="cpu")
     device = next(model.parameters()).device
 
     def move_to_model_device(value):
@@ -55,7 +54,7 @@ def _apply_configured_graph_transforms(
     input_args = tree_map(move_to_model_device, sample.get("input_args", ()))
     input_kwargs = tree_map(move_to_model_device, sample.get("input_kwargs", {}))
     spec_path = config.graph_spec or os.path.join("configs", "graph", f"{config.pipeline.name}.graph.yaml")
-    prepare_graph_transforms(
+    return prepare_graph_transforms(
         model,
         *input_args,
         spec_path=spec_path,
@@ -383,12 +382,14 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         else:
             raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
         raw_model.to(target_device)
-        _apply_configured_graph_transforms(
+        graph_spec = _apply_configured_graph_transforms(
             raw_model,
             config,
             automatic=bool(plugin is not None and plugin.automatic_graph_transforms),
         )
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
+        if graph_spec is not None:
+            prune_graph_transform_sources(raw_model, graph_spec)
         print(model.config)
         tools.logging.Formatter.indent_dec()
         save_dirpath = os.path.join(config.output.running_job_dirpath, "cache")

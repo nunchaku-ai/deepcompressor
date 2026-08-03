@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Calibration dataset for diffusion models."""
 
+import os
 import random
 import typing as tp
 from collections import OrderedDict
@@ -89,6 +90,16 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
     def build_dataset(self) -> "DiffusionCalibDataset":
         """Build the calibration dataset."""
         return DiffusionCalibDataset(self.path, num_samples=self.num_samples)
+
+    def get_sample_path(self, index: int = 0) -> str:
+        root = os.path.join(self.path, "caches") if os.path.isdir(os.path.join(self.path, "caches")) else self.path
+        paths = sorted(os.path.join(root, name) for name in os.listdir(root) if name.endswith(".pt"))
+        if not paths:
+            raise FileNotFoundError(f"No calibration samples found in {self.path}")
+        return paths[index]
+
+    def load_sample(self, index: int = 0, *, map_location=None) -> dict[str, tp.Any]:
+        return torch.load(self.get_sample_path(index), map_location=map_location, weights_only=False)
 
     def build_loader(self) -> "DiffusionCalibCacheLoader":
         """Build the data loader."""
