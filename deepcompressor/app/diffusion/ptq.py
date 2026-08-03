@@ -28,6 +28,7 @@ from deepcompressor.app.diffusion.quant import (
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
+from deepcompressor.app.diffusion.selectors import expand_selector_args
 from deepcompressor.graph.workflow import prepare_graph_transforms
 from deepcompressor.utils.common import tree_map
 
@@ -463,7 +464,9 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
 
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
-    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(sys.argv[1:])
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(
+        expand_selector_args(sys.argv[1:])
+    )
     assert isinstance(config, DiffusionPtqRunConfig)
     if len(unused_cfgs) > 0:
         tools.logging.warning(f"Unused configurations: {unused_cfgs}")

@@ -6,6 +6,8 @@ eval:
   guidance_scale: 0
   protocol: fmeuler{num_steps}-g{guidance_scale}
 quant:
+  layers:
+  - {match: "role:transformer_mod", tier: w4a4}
   calib:
     batch_size: 16
   wgts:

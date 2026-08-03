@@ -1,5 +1,6 @@
 pipeline:
   name: boogu-image-0.1-edit-turbo
+  path: Boogu/Boogu-Image-0.1-Edit-Turbo
   dtype: torch.bfloat16
   device: cuda:0
   task: image-to-image
@@ -9,13 +10,13 @@ eval:
   guidance_scale: 1.0
   protocol: dmd{num_steps}-g{guidance_scale}
 
-boogu:
-  model_path: Boogu/Boogu-Image-0.1-Edit-Turbo
-  boogu_root: Boogu-Image
-  device: cuda:0
-  local_files_only: true
-
 quant:
+  layers:
+  - {match: "role:transformer_norm", tier: bf16}
+  - {match: "role:transformer_add_norm", tier: bf16}
+  - {match: "role:transformer_mod", tier: bf16}
+  - {match: "role:transformer_proj_in", tier: w4a4, smooth: false, svd: false}
+  - {match: "role:transformer_proj_out", tier: w4a4, smooth: false, svd: false}
   enable_extra_wgts: false
   calib:
     data: qdiff-edit

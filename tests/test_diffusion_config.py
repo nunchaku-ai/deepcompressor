@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 
 import unittest
+from itertools import product
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.pipeline.config import LoRAConfig
+from deepcompressor.app.diffusion.selectors import expand_selector_args
 
 
 def _parse_model(name: str):
@@ -19,6 +21,18 @@ def _parse_model(name: str):
 
 
 class DiffusionConfigTest(unittest.TestCase):
+    @staticmethod
+    def _skip_snapshot(quant):
+        return {
+            "wgts": tuple(quant.wgts.skips),
+            "ipts": tuple(quant.ipts.skips),
+            "opts": tuple(quant.opts.skips),
+            "low_rank": tuple(quant.wgts.low_rank.skips) if quant.wgts.low_rank else (),
+            "gptq": tuple(quant.wgts.kernel_gptq.skips) if quant.wgts.kernel_gptq else (),
+            "smooth": tuple(quant.smooth.proj.skips) if quant.smooth and quant.smooth.proj else (),
+            "extra": tuple(quant.extra_wgts.includes) if quant.extra_wgts else (),
+        }
+
     def test_unset_calibration_batches_inherit_dataset_batch_size(self) -> None:
         config = _parse_model("pixart-sigma")
         targets = [
@@ -51,6 +65,78 @@ class DiffusionConfigTest(unittest.TestCase):
         self.assertEqual(first.cache_identity, same.cache_identity)
         self.assertNotEqual(first.cache_identity, changed.cache_identity)
         self.assertEqual(len(first.cache_identity), 16)
+
+    def test_compact_selector_requires_all_dimensions(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing"):
+            expand_selector_args(["--model", "flux.1-dev", "--format", "int4"])
+
+    def test_model_format_recipe_matrix_parses_to_expected_algorithms(self) -> None:
+        models = (
+            "flux.1-dev",
+            "qwenimage",
+            "flux2-klein",
+            "boogu-image-edit-turbo",
+        )
+        formats = ("int4", "nvfp4")
+        recipes = ("w4a4-svd-gptq", "w4a4-gptq", "w4a16-gptq", "bf16")
+        for model, quant_format, recipe in product(models, formats, recipes):
+            with self.subTest(model=model, format=quant_format, recipe=recipe):
+                args = expand_selector_args(
+                    [
+                        "--model",
+                        model,
+                        "--format",
+                        quant_format,
+                        "--recipe",
+                        recipe,
+                        "--preset",
+                        "fast",
+                    ]
+                )
+                config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args)
+                quant = config.quant
+
+                self.assertEqual(quant.format, quant_format)
+                self.assertEqual(quant.recipe, recipe)
+                self.assertEqual(quant.preset, "fast")
+                self.assertEqual(quant.calib.num_samples, 64)
+                self.assertEqual(quant.enabled_wgts, recipe != "bf16")
+                self.assertEqual(quant.enabled_ipts, recipe.startswith("w4a4"))
+                self.assertEqual(quant.enabled_smooth, recipe.startswith("w4a4"))
+                self.assertEqual(quant.wgts.enabled_low_rank, recipe == "w4a4-svd-gptq")
+                self.assertEqual(quant.wgts.enabled_gptq, recipe != "bf16")
+                self.assertTrue(quant.generate_default_dirname())
+
+    def test_svd_gptq_selector_preserves_legacy_skip_and_directory_identity(self) -> None:
+        models = ("flux.1-dev", "qwenimage", "flux2-klein", "boogu-image-edit-turbo")
+        for model, quant_format in product(models, ("int4", "nvfp4")):
+            with self.subTest(model=model, format=quant_format):
+                legacy_args = [
+                    f"examples/diffusion/configs/model/{model}.yaml",
+                    f"examples/diffusion/configs/svdquant/{quant_format}.yaml",
+                    "examples/diffusion/configs/svdquant/gptq.yaml",
+                ]
+                legacy, _ = DiffusionPtqRunConfig.get_parser().parse_args(legacy_args)
+                selected, _ = DiffusionPtqRunConfig.get_parser().parse_args(
+                    expand_selector_args(
+                        [
+                            "--model",
+                            model,
+                            "--format",
+                            quant_format,
+                            "--recipe",
+                            "w4a4-svd-gptq",
+                            "--preset",
+                            "accurate",
+                        ]
+                    )
+                )
+
+                self.assertEqual(self._skip_snapshot(selected.quant), self._skip_snapshot(legacy.quant))
+                self.assertEqual(
+                    selected.quant.generate_default_dirname(), legacy.quant.generate_default_dirname()
+                )
+                self.assertEqual(selected.cache.path, legacy.cache.path)
 
 
 if __name__ == "__main__":

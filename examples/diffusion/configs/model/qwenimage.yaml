@@ -10,6 +10,8 @@ eval:
   negative_prompt : " "
   txt_seq_lens : 512
 quant:
+  layers:
+  - {match: "role:transformer_mod", tier: w4a16}
   calib:
     batch_size: 8
   wgts:

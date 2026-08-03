@@ -64,16 +64,26 @@ class LayerQuantOverride:
         )
 
 
-BUILTIN_LAYER_OVERRIDES = (
-    LayerQuantOverride(match="*", tier="bf16"),
-    LayerQuantOverride(match="role:attn", tier="w4a4"),
-    LayerQuantOverride(match="role:attn_add", tier="w4a4"),
-    LayerQuantOverride(match="role:ffn", tier="w4a4"),
-    LayerQuantOverride(match="role:ffn_add", tier="w4a4"),
-    LayerQuantOverride(match="role:transformer_norm", tier="w4a16"),
-    LayerQuantOverride(match="role:transformer_add_norm", tier="w4a16"),
-    LayerQuantOverride(match="role:transformer_mod", tier="w4a16"),
-)
+def _builtin_layer_overrides(body_tier: str = "w4a4") -> tuple[LayerQuantOverride, ...]:
+    return (
+        LayerQuantOverride(match="role:embed", tier="bf16"),
+        LayerQuantOverride(match="role:resblock_shortcut", tier="bf16"),
+        LayerQuantOverride(match="role:resblock_time_proj", tier="bf16"),
+        LayerQuantOverride(match="role:transformer_proj_in", tier="bf16"),
+        LayerQuantOverride(match="role:transformer_proj_out", tier="bf16"),
+        LayerQuantOverride(match="role:down_sample", tier="bf16"),
+        LayerQuantOverride(match="role:up_sample", tier="bf16"),
+        LayerQuantOverride(match="role:attn", tier=body_tier),
+        LayerQuantOverride(match="role:attn_add", tier=body_tier),
+        LayerQuantOverride(match="role:ffn", tier=body_tier),
+        LayerQuantOverride(match="role:ffn_add", tier=body_tier),
+        LayerQuantOverride(match="role:transformer_norm", tier="w4a16"),
+        LayerQuantOverride(match="role:transformer_add_norm", tier="w4a16"),
+        LayerQuantOverride(match="role:transformer_mod", tier="w4a16"),
+    )
+
+
+BUILTIN_LAYER_OVERRIDES = _builtin_layer_overrides()
 
 
 def _match_keys(
@@ -118,9 +128,10 @@ def expand_layer_overrides(
     *,
     include_defaults: bool = True,
     class_names: dict[str, set[str]] | None = None,
+    body_tier: str = "w4a4",
 ) -> dict[str, LayerQuantDecision]:
     """Resolve ordered rules to concrete keys, with later rules winning."""
-    defaults = BUILTIN_LAYER_OVERRIDES if include_defaults else ()
+    defaults = _builtin_layer_overrides(body_tier) if include_defaults else ()
     rules = (*defaults, *overrides)
     decisions = {}
     for index, rule in enumerate(rules):

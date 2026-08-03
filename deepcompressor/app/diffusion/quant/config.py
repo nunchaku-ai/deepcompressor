@@ -50,10 +50,18 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
     rotation: QuantRotationConfig | None = None
     smooth: SmoothTransfomerConfig | None = None
     layers: list[LayerQuantOverride] = field(default_factory=list)
+    format: str = ""
+    recipe: str = ""
+    preset: str = ""
     develop_dtype: torch.dtype = field(default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False))
 
     def __post_init__(self) -> None:  # noqa: C901
         super().__post_init__()
+        self.layers = [
+            rule if isinstance(rule, LayerQuantOverride) else LayerQuantOverride(**rule)
+            for rule in self.layers
+        ]
+        self._apply_recipe()
         self.propagate_calib_settings()
         if self.rotation is not None and not self.rotation.transforms:
             self.rotation = None
@@ -79,6 +87,42 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 assert self.opts.smallest_group_shape[0] == -1, "static quantization requires batch group size to be -1"
         self.organize()
         self.unsigned_ipts = self.ipts.for_unsigned()
+
+    def _apply_recipe(self) -> None:
+        if self.format and self.format not in ("int4", "nvfp4"):
+            raise ValueError(f"Unknown quantization format: {self.format}")
+        if self.preset and self.preset not in ("accurate", "fast"):
+            raise ValueError(f"Unknown quantization preset: {self.preset}")
+        if not self.recipe:
+            return
+        if self.recipe not in ("w4a4-svd-gptq", "w4a4-gptq", "w4a16-gptq", "bf16"):
+            raise ValueError(f"Unknown quantization recipe: {self.recipe}")
+        if self.recipe == "w4a4-gptq":
+            self.wgts.low_rank = None
+        elif self.recipe == "w4a16-gptq":
+            self.wgts.low_rank = None
+            self.ipts.dtype = None
+            self.ipts.static = False
+            self.ipts.calib_range = None
+            self.smooth = None
+        elif self.recipe == "bf16":
+            self.wgts.dtype = None
+            self.wgts.kernel_gptq = None
+            self.wgts.low_rank = None
+            self.wgts.calib_range = None
+            self.wgts.skips.clear()
+            self.ipts.dtype = None
+            self.ipts.static = False
+            self.ipts.calib_range = None
+            self.ipts.skips.clear()
+            self.opts.dtype = None
+            self.opts.static = False
+            self.opts.calib_range = None
+            self.opts.skips.clear()
+            self.extra_wgts = None
+            self.smooth = None
+        if self.recipe.endswith("gptq") and self.wgts.kernel_gptq is None:
+            raise ValueError(f"Recipe {self.recipe} requires a GPTQ configuration")
 
     def propagate_calib_settings(self) -> None:
         """Fill unset search limits from the single calibration dataset declaration."""
@@ -450,8 +494,9 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
             dict[str, bool]: The organized flags.
         """
         key_map = type(self)._key_map
-        if self.layers:
-            decisions = expand_layer_overrides(key_map, self.layers)
+        if self.layers or self.recipe:
+            body_tier = "w4a16" if self.recipe == "w4a16-gptq" else "w4a4"
+            decisions = expand_layer_overrides(key_map, self.layers, body_tier=body_tier)
 
             def disabled(field: str) -> list[str]:
                 return sorted(key for key, decision in decisions.items() if not getattr(decision, field))

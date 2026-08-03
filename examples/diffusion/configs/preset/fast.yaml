@@ -1,0 +1,7 @@
+quant:
+  preset: fast
+  calib:
+    num_samples: 64
+  smooth:
+    proj:
+      num_grids: 5
