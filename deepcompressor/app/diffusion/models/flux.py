@@ -1,0 +1,152 @@
+# -*- coding: utf-8 -*-
+"""Flux.1 diffusion model plugin."""
+
+import os
+from pathlib import Path
+
+from .base import DiffusionModelPlugin, model_plugin_registry
+
+
+def _hf_cache_roots() -> list[Path]:
+    roots = []
+    if os.environ.get("HUGGINGFACE_HUB_CACHE"):
+        roots.append(Path(os.environ["HUGGINGFACE_HUB_CACHE"]))
+    if os.environ.get("HF_HOME"):
+        roots.append(Path(os.environ["HF_HOME"]) / "hub")
+    roots.extend(
+        [Path("/hpfs/huggingface_cache"), Path.home() / ".cache" / "huggingface" / "hub"]
+    )
+    return list(dict.fromkeys(root.expanduser() for root in roots))
+
+
+def resolve_local_hf_snapshot(model_id: str) -> Path | None:
+    model_cache_name = f"models--{model_id.replace('/', '--')}"
+    for root in _hf_cache_roots():
+        model_root = root / model_cache_name
+        refs_main = model_root / "refs" / "main"
+        if refs_main.exists():
+            snapshot = model_root / "snapshots" / refs_main.read_text(encoding="utf-8").strip()
+            if snapshot.exists():
+                return snapshot
+        snapshots_dir = model_root / "snapshots"
+        if snapshots_dir.exists():
+            snapshots = sorted(path for path in snapshots_dir.iterdir() if path.is_dir())
+            if snapshots:
+                return snapshots[-1]
+    return None
+
+
+class FluxPlugin(DiffusionModelPlugin):
+    names = ("flux.1-*",)
+    family = "flux"
+    struct_kind = "flux"
+
+    _paths = {
+        "flux.1-dev": "black-forest-labs/FLUX.1-dev",
+        "flux.1-canny-dev": "black-forest-labs/FLUX.1-Canny-dev",
+        "flux.1-depth-dev": "black-forest-labs/FLUX.1-Depth-dev",
+        "flux.1-fill-dev": "black-forest-labs/FLUX.1-Fill-dev",
+        "flux.1-kontext-dev": "black-forest-labs/FLUX.1-Kontext-dev",
+        "flux.1-schnell": "black-forest-labs/FLUX.1-schnell",
+    }
+
+    def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
+        from diffusers import AutoPipelineForText2Image, FluxControlPipeline, FluxFillPipeline
+
+        path = cfg.path or self._paths.get(cfg.name)
+        if not path:
+            raise ValueError(f"Path for {cfg.name} is not specified.")
+        if cfg.name in ("flux.1-canny-dev", "flux.1-depth-dev"):
+            pipeline = FluxControlPipeline.from_pretrained(path, torch_dtype=dtype)
+        elif cfg.name == "flux.1-fill-dev":
+            pipeline = FluxFillPipeline.from_pretrained(path, torch_dtype=dtype)
+        elif cfg.name == "flux.1-kontext-dev":
+            pipeline = self._build_kontext(dtype)
+            apply_patches = False
+        else:
+            pipeline = AutoPipelineForText2Image.from_pretrained(path, torch_dtype=dtype)
+        return self.finalize_pipeline(
+            pipeline, cfg, device=device, apply_patches=apply_patches
+        )
+
+    @staticmethod
+    def _build_kontext(dtype):
+        from diffusers import FlowMatchEulerDiscreteScheduler, FluxKontextPipeline
+        from diffusers.models import AutoencoderKL, FluxTransformer2DModel
+        from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
+
+        kontext_snapshot = resolve_local_hf_snapshot("black-forest-labs/FLUX.1-Kontext-dev")
+        dev_snapshot = resolve_local_hf_snapshot("black-forest-labs/FLUX.1-dev")
+        if kontext_snapshot is None or dev_snapshot is None:
+            missing = "Kontext" if kontext_snapshot is None else "FLUX.1-dev"
+            raise FileNotFoundError(f"Local cache for {missing} was not found.")
+        transformer_ckpt = kontext_snapshot / "flux1-kontext-dev.safetensors"
+        vae_ckpt = kontext_snapshot / "ae.safetensors"
+        if not transformer_ckpt.exists() or not vae_ckpt.exists():
+            raise FileNotFoundError(f"Incomplete Kontext snapshot: {kontext_snapshot}")
+        scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+            str(dev_snapshot), subfolder="scheduler", local_files_only=True
+        )
+        text_encoder = CLIPTextModel.from_pretrained(
+            str(dev_snapshot), subfolder="text_encoder", torch_dtype=dtype, local_files_only=True
+        )
+        tokenizer = CLIPTokenizer.from_pretrained(
+            str(dev_snapshot), subfolder="tokenizer", local_files_only=True
+        )
+        text_encoder_2 = T5EncoderModel.from_pretrained(
+            str(dev_snapshot), subfolder="text_encoder_2", torch_dtype=dtype, local_files_only=True
+        )
+        tokenizer_2 = T5TokenizerFast.from_pretrained(
+            str(dev_snapshot), subfolder="tokenizer_2", local_files_only=True
+        )
+        vae = AutoencoderKL.from_single_file(
+            str(vae_ckpt),
+            config=str(dev_snapshot),
+            subfolder="vae",
+            torch_dtype=dtype,
+            local_files_only=True,
+            low_cpu_mem_usage=False,
+        )
+        transformer = FluxTransformer2DModel.from_single_file(
+            str(transformer_ckpt),
+            config=str(dev_snapshot),
+            subfolder="transformer",
+            torch_dtype=dtype,
+            local_files_only=True,
+            low_cpu_mem_usage=False,
+        )
+        return FluxKontextPipeline(
+            scheduler=scheduler,
+            vae=vae,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            text_encoder_2=text_encoder_2,
+            tokenizer_2=tokenizer_2,
+            transformer=transformer,
+        )
+
+    def model_types(self):
+        from diffusers.models import FluxTransformer2DModel
+
+        return (FluxTransformer2DModel,)
+
+    def pipeline_types(self):
+        from diffusers import (
+            FluxControlPipeline,
+            FluxFillPipeline,
+            FluxKontextPipeline,
+            FluxPipeline,
+        )
+
+        return (FluxPipeline, FluxControlPipeline, FluxFillPipeline, FluxKontextPipeline)
+
+    def block_types(self):
+        from diffusers.models.transformers.transformer_flux import (
+            FluxSingleTransformerBlock,
+            FluxTransformerBlock,
+        )
+
+        return (FluxTransformerBlock, FluxSingleTransformerBlock)
+
+
+model_plugin_registry.register(FluxPlugin)

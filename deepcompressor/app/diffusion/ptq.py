@@ -2,6 +2,7 @@ import gc
 import json
 import os
 import pprint
+import sys
 import traceback
 
 import torch
@@ -10,12 +11,6 @@ from diffusers import DiffusionPipeline
 from deepcompressor.app.llm.nn.patch import patch_attention, patch_gemma_rms_norm
 from deepcompressor.app.llm.ptq import ptq as llm_ptq
 from deepcompressor.utils import tools
-from diffusers.models.transformers import (
-    FluxTransformer2DModel,
-    PixArtTransformer2DModel,
-    QwenImageTransformer2DModel,
-    SanaTransformer2DModel,
-)
 from deepcompressor.app.diffusion.config import (
     DiffusionPtqCacheConfig,
     DiffusionPtqRunConfig,
@@ -24,6 +19,7 @@ from deepcompressor.app.diffusion.config import (
 )
 from deepcompressor.app.diffusion.dist import DistributedPtqContext, atomic_torch_save
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
+from deepcompressor.app.diffusion.models import model_plugin_registry
 from deepcompressor.app.diffusion.quant import (
     load_diffusion_weights_state_dict,
     quantize_diffusion_activations,
@@ -364,14 +360,24 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
     use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec)
-    pipeline = config.pipeline.build(
-        device=dist.device if dist.is_distributed else config.pipeline.device,
-        apply_patches=not use_graph_transform,
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
+    preferred_build_device = plugin.build_device(config.pipeline) if plugin is not None else target_device
+    build_device = (
+        preferred_build_device
+        if torch.device(preferred_build_device).type == "cpu"
+        else target_device
     )
+    deferred_pipeline_move = torch.device(build_device).type == "cpu" and target_device.type != "cpu"
+    pipeline = config.pipeline.build(device=build_device, apply_patches=not use_graph_transform)
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
-        raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+        if plugin is not None:
+            raw_model = plugin.extract_model(pipeline)
+        else:
+            raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+        raw_model.to(target_device)
         _apply_configured_graph_transforms(raw_model, config)
-        model = DiffusionModelStruct.construct(pipeline)
+        model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         print(model.config)
         tools.logging.Formatter.indent_dec()
         save_dirpath = os.path.join(config.output.running_job_dirpath, "cache")
@@ -396,6 +402,8 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             dist=dist,
         )
     if config.pipeline.lora is not None:
+        if isinstance(pipeline, torch.nn.Module):
+            raise TypeError("LoRA loading requires a diffusion pipeline, not a bare denoising module")
         load_from = ""
         if config.quant.enabled_smooth:
             if config.load_from and dist.path_exists(os.path.join(config.load_from, "smooth.pt")):
@@ -407,8 +415,13 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             logger.info(f"* Loading smooth scales from {load_from}")
         config.pipeline.load_lora(pipeline, smooth_cache=torch.load(load_from) if load_from else None)
     if dist.save_outputs and config.text is not None and config.text.is_enabled():
+        if isinstance(pipeline, torch.nn.Module):
+            raise TypeError("Text encoder PTQ requires a diffusion pipeline")
         for encoder_name, encoder, tokenizer in config.pipeline.extract_text_encoders(pipeline):
             logger.info(f"* Post-training quantizing the text encoder {encoder_name}")
+            if deferred_pipeline_move:
+                encoder = encoder.to(target_device)
+                setattr(pipeline, encoder_name, encoder)
             patch_attention(encoder)
             patch_gemma_rms_norm(encoder)
             save_dirpath = os.path.join(save_dirpath, "encoder")
@@ -430,66 +443,12 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         output=config.output.running_dirpath, job=config.output.running_job_dirname
     )
     if config.skip_eval and dist.save_outputs:
-        with torch.no_grad():
-            pipeline.transformer = model
-            prompts = "A cat holding a sign that says hello world"
-            target_seq_len = 64
-
-            # Encode prompts with padding to target_seq_len
-            prompt_embeds, prompt_embeds_mask = pipeline.encode_prompt(
-                prompt=prompts,
-                prompt_embeds=None,
-                prompt_embeds_mask=None,
-                device=pipeline.device,
-                num_images_per_prompt=1,
-                max_sequence_length=512,
-            )
-            current_seq_len = prompt_embeds.shape[1]
-            if current_seq_len < target_seq_len:
-                pad_len = target_seq_len - current_seq_len
-                # Pad encoder_hidden_states: [batch, seq_len, hidden] -> [batch, target_seq_len, hidden]
-                prompt_embeds = torch.nn.functional.pad(
-                    prompt_embeds, (0, 0, 0, pad_len), value=0
-                )
-                # Pad encoder_hidden_states_mask: [batch, seq_len] -> [batch, target_seq_len]
-                prompt_embeds_mask = torch.nn.functional.pad(
-                    prompt_embeds_mask, (0, pad_len), value=0
-                )
-
-            negative_prompt_embeds, negative_prompt_embeds_mask = pipeline.encode_prompt(
-                prompt=" ",
-                prompt_embeds=None,
-                prompt_embeds_mask=None,
-                device=pipeline.device,
-                num_images_per_prompt=1,
-                max_sequence_length=512,
-            )
-            current_seq_len = negative_prompt_embeds.shape[1]
-            if current_seq_len < target_seq_len:
-                pad_len = target_seq_len - current_seq_len
-                # Pad encoder_hidden_states: [batch, seq_len, hidden] -> [batch, target_seq_len, hidden]
-                negative_prompt_embeds = torch.nn.functional.pad(
-                    negative_prompt_embeds, (0, 0, 0, pad_len), value=0
-                )
-                # Pad encoder_hidden_states_mask: [batch, seq_len] -> [batch, target_seq_len]
-                negative_prompt_embeds_mask = torch.nn.functional.pad(
-                    negative_prompt_embeds_mask, (0, pad_len), value=0
-                )
-
-            generator = torch.manual_seed(0)
-            # Use the custom pipeline with target_seq_len parameter
-            image = pipeline(
-                prompt_embeds=prompt_embeds,
-                prompt_embeds_mask=prompt_embeds_mask,
-                negative_prompt_embeds=negative_prompt_embeds,
-                negative_prompt_embeds_mask=negative_prompt_embeds_mask,
-                target_seq_len=target_seq_len,
-                num_inference_steps=50,
-                true_cfg_scale=4.0,
-                generator=generator,
-            ).images[0]
-            image.save("qwen-image-test.png")
+        logger.info("* Skipping generation and evaluation")
     elif dist.save_outputs:
+        if isinstance(pipeline, torch.nn.Module):
+            raise TypeError("Evaluation of a bare denoising module requires a plugin override")
+        if deferred_pipeline_move and not config.skip_gen:
+            pipeline = pipeline.to(target_device)
         logger.info(f"* Evaluating model {'(skipping generation)' if config.skip_gen else ''}")
         tools.logging.Formatter.indent_inc()
         results = config.eval.evaluate(pipeline, skip_gen=config.skip_gen, task=config.pipeline.task)
@@ -499,20 +458,12 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             with open(config.output.get_running_job_path("results.json"), "w") as f:
                 json.dump(results, f, indent=2, sort_keys=True)
     dist.finish_output(config.output)
+    return pipeline
 
 
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
-    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(
-        [
-            "examples/diffusion/configs/model/qwenimage.yaml",
-            "examples/diffusion/configs/svdquant/int4.yaml",
-            "examples/diffusion/configs/svdquant/fast.yaml",
-            "examples/diffusion/configs/svdquant/gptq.yaml",
-        ]
-    )
-    config.skip_eval = True
-    config.save_model =  "./qwen-image1/"
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(sys.argv[1:])
     assert isinstance(config, DiffusionPtqRunConfig)
     if len(unused_cfgs) > 0:
         tools.logging.warning(f"Unused configurations: {unused_cfgs}")

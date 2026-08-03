@@ -114,6 +114,7 @@ from deepcompressor.nn.struct.base import BaseModuleStruct
 from deepcompressor.utils.common import join_name
 
 from .attention import DiffusionAttentionProcessor
+from ..models import model_plugin_registry
 from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
 #from ..wan_i2v import WanImageToVideoPipelineForQuant
 
@@ -144,29 +145,13 @@ except ImportError:
 __all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct"]
 
 
-_DIT_BLOCK_CLS_LIST = [
+_CORE_DIT_BLOCK_TYPES = (
     BasicTransformerBlock,
     JointTransformerBlock,
-    FluxSingleTransformerBlock,
-    FluxTransformerBlock,
-    QwenImageTransformerBlock,
     WanTransformerBlock,
-    SanaTransformerBlock,
-]
-if Flux2TransformerBlock is not None:
-    _DIT_BLOCK_CLS_LIST.extend([Flux2TransformerBlock, Flux2SingleTransformerBlock])
-if BooguImageTransformerBlock is not None:
-    _DIT_BLOCK_CLS_LIST.extend(
-        [
-            BooguImageTransformerBlock,
-            BooguImageNoiseRefinerTransformerBlock,
-            BooguImageRefImgRefinerTransformerBlock,
-            BooguImageContextRefinerTransformerBlock,
-            BooguImageSingleStreamTransformerBlock,
-            BooguImageDoubleStreamTransformerBlock,
-        ]
-    )
-DIT_BLOCK_CLS = tp.Union[tuple(_DIT_BLOCK_CLS_LIST)]
+)
+DIT_BLOCK_TYPES = tuple(dict.fromkeys(_CORE_DIT_BLOCK_TYPES + model_plugin_registry.block_types()))
+DIT_BLOCK_CLS = tp.Union[DIT_BLOCK_TYPES]
 UNET_BLOCK_CLS = tp.Union[
     DownBlock2D,
     CrossAttnDownBlock2D,
@@ -175,38 +160,24 @@ UNET_BLOCK_CLS = tp.Union[
     UpBlock2D,
     CrossAttnUpBlock2D,
 ]
-_DIT_CLS_LIST = [
+_CORE_DIT_MODEL_TYPES = (
     Transformer2DModel,
-    PixArtTransformer2DModel,
-    QwenImageTransformer2DModel,
     SD3Transformer2DModel,
-    FluxTransformer2DModel,
     WanTransformer3DModel,
-    SanaTransformer2DModel,
-]
-if Flux2Transformer2DModel is not None:
-    _DIT_CLS_LIST.append(Flux2Transformer2DModel)
-if BooguImageTransformer2DModel is not None:
-    _DIT_CLS_LIST.append(BooguImageTransformer2DModel)
-DIT_CLS = tp.Union[tuple(_DIT_CLS_LIST)]
+)
+DIT_MODEL_TYPES = tuple(dict.fromkeys(_CORE_DIT_MODEL_TYPES + model_plugin_registry.model_types()))
+DIT_CLS = tp.Union[DIT_MODEL_TYPES]
 UNET_CLS = tp.Union[UNet2DModel, UNet2DConditionModel]
 MODEL_CLS = tp.Union[DIT_CLS, UNET_CLS]
 UNET_PIPELINE_CLS = tp.Union[StableDiffusionPipeline, StableDiffusionXLPipeline]
-_DIT_PIPELINE_CLS_LIST = [
+_CORE_DIT_PIPELINE_TYPES = (
     StableDiffusion3Pipeline,
-    PixArtAlphaPipeline,
-    PixArtSigmaPipeline,
-    FluxPipeline,
-    FluxControlPipeline,
-    FluxFillPipeline,
-    FluxKontextPipeline,
-    QwenImagePipeline,
     #WanImageToVideoPipelineForQuant,
-    SanaPipeline,
-]
-if Flux2KleinPipeline is not None:
-    _DIT_PIPELINE_CLS_LIST.append(Flux2KleinPipeline)
-DIT_PIPELINE_CLS = tp.Union[tuple(_DIT_PIPELINE_CLS_LIST)]
+)
+DIT_PIPELINE_TYPES = tuple(
+    dict.fromkeys(_CORE_DIT_PIPELINE_TYPES + model_plugin_registry.pipeline_types())
+)
+DIT_PIPELINE_CLS = tp.Union[DIT_PIPELINE_TYPES]
 PIPELINE_CLS = tp.Union[UNET_PIPELINE_CLS, DIT_PIPELINE_CLS]
 
 
@@ -352,11 +323,13 @@ class DiffusionModelStruct(DiffusionBlockStruct):
     ) -> "DiffusionModelStruct":
         if isinstance(module, UNET_PIPELINE_CLS):
             module = module.unet
-        elif isinstance(module, DIT_PIPELINE_CLS):
-            module = module.transformer
+        else:
+            plugin = model_plugin_registry.find_pipeline(module)
+            if plugin is not None:
+                module = plugin.extract_model(module)
         if isinstance(module, UNET_CLS):
             return UNetStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
-        elif isinstance(module, DIT_CLS):
+        elif model_plugin_registry.find_model(module) is not None or isinstance(module, DIT_CLS):
             return DiTStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         raise NotImplementedError(f"Unsupported module type: {type(module)}")
 
@@ -2520,13 +2493,16 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiTStruct":
-        if isinstance(module, DIT_PIPELINE_CLS):
-            module = module.transformer
-        if isinstance(module, FluxTransformer2DModel):
+        pipeline_plugin = model_plugin_registry.find_pipeline(module)
+        if pipeline_plugin is not None:
+            module = pipeline_plugin.extract_model(module)
+        model_plugin = model_plugin_registry.find_model(module)
+        struct_kind = model_plugin.struct_kind if model_plugin is not None else "dit"
+        if struct_kind == "flux":
             return FluxStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
-        elif Flux2Transformer2DModel is not None and isinstance(module, Flux2Transformer2DModel):
+        elif struct_kind == "flux2":
             return Flux2Struct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
-        elif BooguImageTransformer2DModel is not None and isinstance(module, BooguImageTransformer2DModel):
+        elif struct_kind == "boogu":
             return BooguStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         else:
             if isinstance(module, PixArtTransformer2DModel):

@@ -11,6 +11,7 @@ from torch import nn
 from tqdm import tqdm
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.models import model_plugin_registry
 from deepcompressor.utils.common import hash_str_to_int, tree_map
 
 from deepcompressor.app.diffusion.utils import get_control
@@ -23,7 +24,7 @@ def process(x: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(x.float().numpy()).to(dtype)
 
 
-def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset):
+def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_config=None):
     samples_dirpath = os.path.join(config.output.root, "samples")
     caches_dirpath = os.path.join(config.output.root, "caches")
     os.makedirs(samples_dirpath, exist_ok=True)
@@ -31,7 +32,10 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset):
     caches = []
 
     pipeline = config.pipeline.build()
-    model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    model = plugin.extract_model(pipeline) if plugin is not None else (
+        pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+    )
     assert isinstance(model, nn.Module)
     model.register_forward_hook(CollectHook(caches=caches), with_kwargs=True)
 
@@ -56,12 +60,15 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset):
         task = config.pipeline.task
         control_root = config.eval.control_root
         if task in ["canny-to-image", "depth-to-image", "inpainting"]:
+            dataset_name = collect_config.dataset_name if collect_config is not None else dataset.config_name
             controls = get_control(
                 task,
                 batch["image"],
                 names=batch["filename"],
                 data_root=os.path.join(
-                    control_root, collect_config.dataset_name, f"{dataset.config_name}-{config.eval.num_samples}"
+                    control_root,
+                    dataset_name,
+                    f"{dataset.config_name}-{config.eval.num_samples}",
                 ),
             )
             if task == "inpainting":
@@ -70,49 +77,10 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset):
             else:
                 pipeline_kwargs["control_image"] = controls
 
-        target_seq_len = 64
-        prompt_embeds, prompt_embeds_mask = pipeline.encode_prompt(
-            prompt=prompts,
-            prompt_embeds=None,
-            prompt_embeds_mask=None,
-            device=pipeline.device,
-            num_images_per_prompt=1,
-            max_sequence_length=512,
-        )
-        current_seq_len = prompt_embeds.shape[1]
-        if current_seq_len < target_seq_len:
-            pad_len = target_seq_len - current_seq_len
-        # Pad encoder_hidden_states: [batch, seq_len, hidden] -> [batch, 512, hidden]
-        prompt_embeds = torch.nn.functional.pad(
-            prompt_embeds, (0, 0, 0, pad_len), value=0
-        )
-        # Pad encoder_hidden_states_mask: [batch, seq_len] -> [batch, 512]
-        prompt_embeds_mask = torch.nn.functional.pad(
-            prompt_embeds_mask, (0,  pad_len), value=0
-        )
-        
-        negative_prompt_embeds, negative_prompt_embeds_mask = pipeline.encode_prompt(
-            prompt=" ",
-            prompt_embeds=None,
-            prompt_embeds_mask=None,
-            device=pipeline.device,
-            num_images_per_prompt=1,
-            max_sequence_length=512,
-        )
-        current_seq_len = negative_prompt_embeds.shape[1]
-        if current_seq_len < target_seq_len:
-            pad_len = target_seq_len - current_seq_len
-        # Pad encoder_hidden_states: [batch, seq_len, hidden] -> [batch, 512, hidden]
-        negative_prompt_embeds = torch.nn.functional.pad(
-            negative_prompt_embeds, (0, 0, 0, pad_len), value=0
-        )
-        # Pad encoder_hidden_states_mask: [batch, seq_len] -> [batch, 512]
-        negative_prompt_embeds_mask = torch.nn.functional.pad(
-            negative_prompt_embeds_mask, (0,  pad_len), value=0
-        )
-        
-        
-        result_images = pipeline(prompt_embeds=prompt_embeds, prompt_embeds_mask=prompt_embeds_mask, negative_prompt_embeds=negative_prompt_embeds, negative_prompt_embeds_mask=negative_prompt_embeds_mask,generator=generators, target_seq_len=target_seq_len, **pipeline_kwargs).images
+        call_kwargs = {"prompt": prompts, "generator": generators, **pipeline_kwargs}
+        if plugin is not None:
+            call_kwargs = plugin.prepare_calib_inputs(pipeline, call_kwargs)
+        result_images = pipeline(**call_kwargs).images
         num_guidances = (len(caches) // batch_size) // config.eval.num_steps
         num_steps = len(caches) // (batch_size * num_guidances)
         assert (
@@ -156,7 +124,7 @@ class CollectConfig:
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
     parser.add_config(CollectConfig, scope="collect", prefix="collect")
-    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(["examples/diffusion/configs/model/flux2-klein-distilled.yaml", "examples/diffusion/configs/collect/qdiff.yaml"])
+    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args()
     ptq_config, collect_config = configs[""], configs["collect"]
     assert isinstance(ptq_config, DiffusionPtqRunConfig)
     assert isinstance(collect_config, CollectConfig)
@@ -185,4 +153,4 @@ if __name__ == "__main__":
 
     ptq_config.output.root = collect_dirpath
     os.makedirs(ptq_config.output.root, exist_ok=True)
-    collect(ptq_config, dataset=dataset)
+    collect(ptq_config, dataset=dataset, collect_config=collect_config)

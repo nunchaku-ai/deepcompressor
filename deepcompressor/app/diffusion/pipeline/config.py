@@ -5,17 +5,11 @@ import gc
 import os
 import typing as tp
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import torch
-from diffusers.models import AutoencoderKL
 from diffusers.pipelines import (
     AutoPipelineForText2Image,
     DiffusionPipeline,
-    FluxControlPipeline,
-    FluxFillPipeline,
-    FluxKontextPipeline,
-    SanaPipeline,
 )
 from omniconfig import configclass
 from torch import nn
@@ -33,51 +27,10 @@ from ..nn.patch import (
     replace_up_block_conv_with_concat_conv,
     shift_input_activations,
 )
-from ..qwenimage import QwenImagePipelineWithSeqLen as QwenImagePipeline
+from ..models import model_plugin_registry
 #from ..wan_i2v import WanImageToVideoPipelineForQuant
 #from diffusers.pipelines.qwenimage import QwenImagePipeline
 __all__ = ["DiffusionPipelineConfig"]
-
-
-def _hf_cache_roots() -> list[Path]:
-    roots: list[Path] = []
-    if os.environ.get("HUGGINGFACE_HUB_CACHE"):
-        roots.append(Path(os.environ["HUGGINGFACE_HUB_CACHE"]))
-    if os.environ.get("HF_HOME"):
-        roots.append(Path(os.environ["HF_HOME"]) / "hub")
-    roots.extend(
-        [
-            Path("/hpfs/huggingface_cache"),
-            Path.home() / ".cache" / "huggingface" / "hub",
-        ]
-    )
-    unique_roots: list[Path] = []
-    seen: set[Path] = set()
-    for root in roots:
-        root = root.expanduser()
-        if root in seen:
-            continue
-        unique_roots.append(root)
-        seen.add(root)
-    return unique_roots
-
-
-def _resolve_local_hf_snapshot(model_id: str) -> Path | None:
-    model_cache_name = f"models--{model_id.replace('/', '--')}"
-    for root in _hf_cache_roots():
-        model_root = root / model_cache_name
-        refs_main = model_root / "refs" / "main"
-        if refs_main.exists():
-            snapshot_name = refs_main.read_text(encoding="utf-8").strip()
-            snapshot_dir = model_root / "snapshots" / snapshot_name
-            if snapshot_dir.exists():
-                return snapshot_dir
-        snapshots_dir = model_root / "snapshots"
-        if snapshots_dir.exists():
-            snapshot_dirs = sorted(path for path in snapshots_dir.iterdir() if path.is_dir())
-            if snapshot_dirs:
-                return snapshot_dirs[-1]
-    return None
 
 
 @configclass
@@ -172,8 +125,6 @@ class DiffusionPipelineConfig:
         """
         if dtype is None:
             dtype = self.dtype
-        if device is None:
-            device = self.device
         _factory = self._pipeline_factories.get(self.name)
         if _factory is not None:
             if not apply_patches:
@@ -185,6 +136,18 @@ class DiffusionPipelineConfig:
                 device=device,
                 shift_activations=self.shift_activations,
             )
+        plugin = model_plugin_registry.maybe_get(self.name)
+        if plugin is not None:
+            if device is None:
+                device = plugin.build_device(self)
+            return plugin.build_pipeline(
+                self,
+                dtype=dtype,
+                device=device,
+                apply_patches=apply_patches,
+            )
+        if device is None:
+            device = self.device
         return self._default_build(
             name=self.name,
             path=self.path,
@@ -209,8 +172,13 @@ class DiffusionPipelineConfig:
             `list[tuple[str, PreTrainedModel, PreTrainedTokenizer]]`:
                 The list of text encoder name, model, and tokenizer.
         """
-        _extractor = self._text_extractors.get(self.name, self._default_extract_text_encoders)
-        return _extractor(pipeline, supported)
+        _extractor = self._text_extractors.get(self.name)
+        if _extractor is not None:
+            return _extractor(pipeline, supported)
+        plugin = model_plugin_registry.maybe_get(self.name)
+        if plugin is not None:
+            return plugin.extract_text_encoders(pipeline, supported)
+        return self._default_extract_text_encoders(pipeline, supported)
 
     @classmethod
     def register_pipeline_factory(
@@ -405,149 +373,14 @@ class DiffusionPipelineConfig:
                 path = "stabilityai/stable-diffusion-xl-base-1.0"
             elif name == "sdxl-turbo":
                 path = "stabilityai/sdxl-turbo"
-            elif name == "pixart-sigma":
-                path = "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
-            elif name == "flux.1-dev":
-                path = "black-forest-labs/FLUX.1-dev"
-            elif name == "flux.1-canny-dev":
-                path = "black-forest-labs/FLUX.1-Canny-dev"
-            elif name == "flux.1-depth-dev":
-                path = "black-forest-labs/FLUX.1-Depth-dev"
-            elif name == "flux.1-fill-dev":
-                path = "black-forest-labs/FLUX.1-Fill-dev"
-            elif name == "flux.1-kontext-dev":
-                path = "black-forest-labs/FLUX.1-Kontext-dev"
-            elif name == "flux.1-schnell":
-                path = "black-forest-labs/FLUX.1-schnell"
-            elif name.startswith("qwenimage"):
-                path = "Qwen/Qwen-Image"
-            elif name == "wan2-i2v":
-                path = "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
-            elif name == "flux2-klein":
-                path = "black-forest-labs/FLUX.2-klein-base-4B"
-            elif name == "flux2-klein-distilled":
-                path = "black-forest-labs/FLUX.2-klein-4B"
-            elif name == "flux2-klein-9b":
-                path = "black-forest-labs/FLUX.2-klein-base-9B"
-            elif name == "flux2-klein-9b-distilled":
-                path = "black-forest-labs/FLUX.2-klein-9B"
             else:
                 raise ValueError(f"Path for {name} is not specified.")
-        if name in ["flux.1-canny-dev", "flux.1-depth-dev"]:
-            pipeline = FluxControlPipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name == "flux.1-fill-dev":
-            pipeline = FluxFillPipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name == "flux.1-kontext-dev":
-            from diffusers import FlowMatchEulerDiscreteScheduler
-            from diffusers.models import FluxTransformer2DModel
-            from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
-
-            kontext_snapshot = _resolve_local_hf_snapshot("black-forest-labs/FLUX.1-Kontext-dev")
-            dev_snapshot = _resolve_local_hf_snapshot("black-forest-labs/FLUX.1-dev")
-            if kontext_snapshot is None:
-                raise FileNotFoundError("Local cache for black-forest-labs/FLUX.1-Kontext-dev was not found.")
-            if dev_snapshot is None:
-                raise FileNotFoundError("Local cache for black-forest-labs/FLUX.1-dev was not found.")
-
-            transformer_ckpt = kontext_snapshot / "flux1-kontext-dev.safetensors"
-            vae_ckpt = kontext_snapshot / "ae.safetensors"
-            if not transformer_ckpt.exists():
-                raise FileNotFoundError(f"Kontext transformer checkpoint not found: {transformer_ckpt}")
-            if not vae_ckpt.exists():
-                raise FileNotFoundError(f"Kontext VAE checkpoint not found: {vae_ckpt}")
-
-            print(f"[kontext] dev snapshot: {dev_snapshot}", flush=True)
-            print(f"[kontext] kontext transformer: {transformer_ckpt}", flush=True)
-            print(f"[kontext] kontext vae: {vae_ckpt}", flush=True)
-            print("[kontext] loading scheduler", flush=True)
-            scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
-                str(dev_snapshot),
-                subfolder="scheduler",
-                local_files_only=True,
-            )
-            print("[kontext] loading clip text encoder", flush=True)
-            text_encoder = CLIPTextModel.from_pretrained(
-                str(dev_snapshot),
-                subfolder="text_encoder",
-                torch_dtype=dtype,
-                local_files_only=True,
-            )
-            print("[kontext] loading clip tokenizer", flush=True)
-            tokenizer = CLIPTokenizer.from_pretrained(
-                str(dev_snapshot),
-                subfolder="tokenizer",
-                local_files_only=True,
-            )
-            print("[kontext] loading t5 text encoder", flush=True)
-            text_encoder_2 = T5EncoderModel.from_pretrained(
-                str(dev_snapshot),
-                subfolder="text_encoder_2",
-                torch_dtype=dtype,
-                local_files_only=True,
-            )
-            print("[kontext] loading t5 tokenizer", flush=True)
-            tokenizer_2 = T5TokenizerFast.from_pretrained(
-                str(dev_snapshot),
-                subfolder="tokenizer_2",
-                local_files_only=True,
-            )
-            print("[kontext] loading vae from single file", flush=True)
-            vae = AutoencoderKL.from_single_file(
-                str(vae_ckpt),
-                config=str(dev_snapshot),
-                subfolder="vae",
-                torch_dtype=dtype,
-                local_files_only=True,
-                low_cpu_mem_usage=False,
-            )
-            print("[kontext] loading transformer from single file", flush=True)
-            transformer = FluxTransformer2DModel.from_single_file(
-                str(transformer_ckpt),
-                config=str(dev_snapshot),
-                subfolder="transformer",
-                torch_dtype=dtype,
-                local_files_only=True,
-                low_cpu_mem_usage=False,
-            )
-            print("[kontext] constructing pipeline", flush=True)
-            pipeline = FluxKontextPipeline(
-                scheduler=scheduler,
-                vae=vae,
-                text_encoder=text_encoder,
-                tokenizer=tokenizer,
-                text_encoder_2=text_encoder_2,
-                tokenizer_2=tokenizer_2,
-                transformer=transformer,
-            )
-            print("[kontext] pipeline constructed", flush=True)
-        elif name.startswith("sana-"):
-            if dtype == torch.bfloat16:
-                pipeline = SanaPipeline.from_pretrained(path, variant="bf16", torch_dtype=dtype, use_safetensors=True)
-                pipeline.vae.to(dtype)
-                pipeline.text_encoder.to(dtype)
-            else:
-                pipeline = SanaPipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name.startswith("qwenimage"):
-            pipeline = QwenImagePipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name == "wan2-i2v":
-            pass
-            #pipeline = WanImageToVideoPipelineForQuant.from_pretrained(path, torch_dtype=dtype)
-        elif name.startswith("flux2-klein"):
-            from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline
-
-            if path.startswith("black-forest-labs/"):
-                local_snapshot = _resolve_local_hf_snapshot(path)
-                if local_snapshot is not None:
-                    print(f"[flux2-klein] using local snapshot: {local_snapshot}", flush=True)
-                    path = str(local_snapshot)
-            pipeline = Flux2KleinPipeline.from_pretrained(path, torch_dtype=dtype, local_files_only=True)
-        else:
-            pipeline = AutoPipelineForText2Image.from_pretrained(path, torch_dtype=dtype)
+        pipeline = AutoPipelineForText2Image.from_pretrained(path, torch_dtype=dtype)
         print(f"[pipeline] moving {name} to {device}", flush=True)
         pipeline = pipeline.to(device)
         print(f"[pipeline] moved {name} to {device}", flush=True)
         model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
-        if apply_patches and name != "flux.1-kontext-dev":
+        if apply_patches:
             print(f"[pipeline] patch fused linear for {name}", flush=True)
             replace_fused_linear_with_concat_linear(model)
             print(f"[pipeline] patch up block conv for {name}", flush=True)
@@ -575,7 +408,7 @@ class DiffusionPipelineConfig:
                 The list of text encoder name, model, and tokenizer.
         """
         results: list[tuple[str, PreTrainedModel, PreTrainedTokenizer]] = []
-        for key in vars.__dict__.keys():
+        for key in vars(pipeline):
             if key.startswith("text_encoder"):
                 suffix = key[len("text_encoder") :]
                 encoder, tokenizer = getattr(pipeline, f"text_encoder{suffix}"), getattr(pipeline, f"tokenizer{suffix}")
