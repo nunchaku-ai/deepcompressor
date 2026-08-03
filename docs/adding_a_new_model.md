@@ -21,7 +21,8 @@ Use the optional hooks only for real model differences:
 - `extract_text_encoders()` for nonstandard encoder ownership.
 - `post_build()` for model-level changes shared by PTQ and calibration collection.
 - `prepare_calib_inputs()` for per-batch input conventions.
-- `automatic_graph_transforms` when the model should always use probed graph transformations.
+- `automatic_graph_spec_path()` when graph specs differ by model variant or some variants must retain
+  the compatibility patch path.
 - `export_spec` for backend-specific serialization.
 
 Imports for optional external repositories must stay inside plugin methods. Add the module to the
@@ -85,3 +86,26 @@ an `OutputPolicy`, not in global string replacements.
 
 `ZImagePlugin` is the repository dry run: it adds registry and model-declaration support without a
 model-specific patch function or copied PTQ entrypoint.
+
+## Transformer-only variants
+
+Plugins may return a bare `nn.Module`. This is the supported path for variants that merge adapters
+before quantization and do not expose a standard diffusers pipeline. Set `skip_eval: true` unless the
+plugin provides its own evaluation override.
+
+SGFR is the in-repository example. PTQ and calibration collection use the shared entrypoints:
+
+```bash
+python -m deepcompressor.app.diffusion.ptq \
+  examples/diffusion/configs/__default__.yaml \
+  examples/diffusion/configs/model/sgfr.yaml \
+  examples/diffusion/configs/svdquant/nvfp4.yaml \
+  examples/diffusion/configs/svdquant/gptq.yaml
+
+python -m deepcompressor.app.diffusion.dataset.collect.calib \
+  examples/diffusion/configs/model/sgfr.yaml \
+  examples/diffusion/configs/collect/sgfr.yaml
+```
+
+The SGFR plugin owns external-module loading, LoRA fusion, the custom image dataset, and its sampling
+loop. Its cache identity includes the base snapshot and all three merged adapter specifications.

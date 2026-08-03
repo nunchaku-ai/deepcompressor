@@ -15,11 +15,9 @@ from deepcompressor.app.diffusion.nn.patch import (
     shift_input_activations,
 )
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
-from deepcompressor.app.diffusion.ptq_sgfr import (
-    DEFAULT_ARGV,
-    SgfrPtqConfig,
-    _configure_sgfr_calib,
-    _load_sgfr_module,
+from deepcompressor.app.diffusion.models.sgfr import (
+    DEFAULT_KLEIN_CACHE_DIR,
+    load_sgfr_module,
 )
 from deepcompressor.app.diffusion.quant import (
     load_diffusion_weights_state_dict,
@@ -31,6 +29,11 @@ from deepcompressor.utils import tools
 
 DEFAULT_QUANT_DIR = Path("./svdquant_sgfr_klein_9b_nvfp4-r64")
 DEFAULT_OUTPUT = Path("./outputs/sgfr_fakequant/E38C065E-C6E4-4C03-A6EF-8C30F5466635_fakequant.png")
+DEFAULT_CONFIGS = [
+    "examples/diffusion/configs/model/sgfr.yaml",
+    "examples/diffusion/configs/svdquant/nvfp4.yaml",
+    "examples/diffusion/configs/svdquant/gptq.yaml",
+]
 
 
 def _prepare_1024(image: Image.Image, size: int) -> Image.Image:
@@ -40,21 +43,17 @@ def _prepare_1024(image: Image.Image, size: int) -> Image.Image:
     return ImageOps.fit(image, (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
 
 
-def _parse_quant_config() -> tuple[DiffusionPtqRunConfig, SgfrPtqConfig]:
+def _parse_quant_config() -> DiffusionPtqRunConfig:
     parser = DiffusionPtqRunConfig.get_parser()
-    parser.add_config(SgfrPtqConfig, scope="sgfr", prefix="sgfr")
-    configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(DEFAULT_ARGV)
-    config, sgfr_config = configs[""], configs["sgfr"]
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(DEFAULT_CONFIGS)
     assert isinstance(config, DiffusionPtqRunConfig)
-    assert isinstance(sgfr_config, SgfrPtqConfig)
     config.quant.wgts.low_rank.rank = 64
-    _configure_sgfr_calib(config)
     if unused_cfgs:
         tools.logging.warning(f"Unused configurations: {unused_cfgs}")
     if unused_args is not None:
         tools.logging.warning(f"Unused arguments: {unused_args}")
     assert len(unknown_args) == 0, f"Unknown arguments: {unknown_args}"
-    return config, sgfr_config
+    return config
 
 
 @torch.inference_mode()
@@ -74,21 +73,25 @@ def _load_base_transformer(sgfr, device: str, dtype: torch.dtype):
 
 
 @torch.inference_mode()
-def _load_fakequant_transformer(config: DiffusionPtqRunConfig, sgfr_config: SgfrPtqConfig, quant_dir: Path):
+def _load_fakequant_transformer(config: DiffusionPtqRunConfig, device: str, quant_dir: Path):
     required = [quant_dir / "model.pt", quant_dir / "branch.pt", quant_dir / "smooth.pt"]
     missing = [path for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError("Missing fake-quant checkpoint files: " + ", ".join(map(str, missing)))
 
-    sgfr = _load_sgfr_module(sgfr_config)
-    model = _load_base_transformer(sgfr, device=sgfr_config.device, dtype=config.pipeline.dtype)
+    sgfr = load_sgfr_module(
+        klein_cache_dir=config.pipeline.path or DEFAULT_KLEIN_CACHE_DIR,
+        classifier=False,
+        mask_fusion=False,
+    )
+    model = _load_base_transformer(sgfr, device=device, dtype=config.pipeline.dtype)
     replace_fused_linear_with_concat_linear(model)
     replace_up_block_conv_with_concat_conv(model)
     if config.pipeline.shift_activations:
         shift_input_activations(model)
 
     model_struct = DiffusionModelStruct.construct(model)
-    smooth_cache = torch.load(quant_dir / "smooth.pt", map_location=sgfr_config.device)
+    smooth_cache = torch.load(quant_dir / "smooth.pt", map_location=device)
     smooth_diffusion(model_struct, config.quant, smooth_cache=smooth_cache)
     del smooth_cache
     gc.collect()
@@ -97,8 +100,8 @@ def _load_fakequant_transformer(config: DiffusionPtqRunConfig, sgfr_config: Sgfr
     load_diffusion_weights_state_dict(
         model_struct,
         config.quant,
-        state_dict=torch.load(quant_dir / "model.pt", map_location=sgfr_config.device),
-        branch_state_dict=torch.load(quant_dir / "branch.pt", map_location=sgfr_config.device),
+        state_dict=torch.load(quant_dir / "model.pt", map_location=device),
+        branch_state_dict=torch.load(quant_dir / "branch.pt", map_location=device),
     )
     quantize_diffusion_activations(model_struct, config.quant)
     model_struct.module.eval()
@@ -185,13 +188,12 @@ def main() -> None:
     args = ap.parse_args()
 
     tools.logging.setup(level=tools.logging.INFO)
-    config, sgfr_config = _parse_quant_config()
-    sgfr_config.device = args.device
-    sgfr_config.mask_fusion = args.mask_fusion
-    sgfr_config.classifier = args.classifier
+    config = _parse_quant_config()
 
     quant_dir = Path(args.quant_dir).expanduser().resolve()
-    sgfr, transformer = _load_fakequant_transformer(config, sgfr_config, quant_dir)
+    sgfr, transformer = _load_fakequant_transformer(config, args.device, quant_dir)
+    sgfr.CLASSIFIER_ENABLED = args.classifier
+    sgfr.MASK_FUSION_ENABLED = args.mask_fusion
     _load_runtime_without_transformer(sgfr, transformer, device=args.device, dtype=config.pipeline.dtype)
 
     src = Path(args.src).expanduser().resolve()

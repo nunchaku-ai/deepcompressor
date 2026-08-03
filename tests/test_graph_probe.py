@@ -117,6 +117,24 @@ class _DeclaredStorageReuseModel(nn.Module):
         return first + second
 
 
+class _ChunkActivation(nn.Module):
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        gate, up = inputs.chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+
+class _NestedSplitModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 12)
+        self.activation = _ChunkActivation()
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        qkv, mlp = self.proj(inputs).split((6, 6), dim=-1)
+        q, k, v = qkv.chunk(3, dim=-1)
+        return q.mean() + k.mean() + v.mean() + self.activation(mlp).mean()
+
+
 class GraphProbeTest(unittest.TestCase):
     def test_low_precision_equivalence_gate_allows_rounding_but_rejects_drift(self) -> None:
         expected = torch.linspace(-1, 1, 1024, dtype=torch.bfloat16)
@@ -178,6 +196,16 @@ class GraphProbeTest(unittest.TestCase):
         self.assertIsInstance(model.cat_proj, ConcatLinear)
         self.assertIsInstance(model.split_proj, SplitOutputLinear)
         self.assertIsInstance(model.down, ShiftedLinear)
+
+    def test_split_output_flattens_same_scope_partitions_only(self) -> None:
+        model = _NestedSplitModel()
+        inputs = torch.randn(2, 4)
+        trace = probe_module(model, inputs)
+        spec = discover_graph_transforms(trace, model)
+        split = next(transform for transform in spec.transforms if transform.kind == "split_output")
+
+        self.assertEqual(split.parameters["widths"], [2, 2, 2, 6])
+        assert_transform_equivalent(model, spec, inputs, trace=trace)
 
     def test_swiglu_pattern_replaces_feed_forward_equivalently(self) -> None:
         model = _SwiGLUModel()

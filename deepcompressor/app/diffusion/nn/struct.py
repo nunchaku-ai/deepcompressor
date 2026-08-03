@@ -963,8 +963,10 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
     # endregion
 
     def __post_init__(self) -> None:
-        assert len(self.up_projs) == len(self.down_projs) == 1
-        assert len(self.up_proj_rnames) == len(self.down_proj_rnames) == 1
+        assert len(self.up_projs) >= 1
+        assert len(self.down_projs) == 1
+        assert len(self.up_proj_rnames) == len(self.up_projs)
+        assert len(self.down_proj_rnames) == 1
         self.experts = [self.module]
         super().__post_init__()
 
@@ -1014,10 +1016,7 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
             up_proj, up_proj_rname = module.linear_in, "linear_in"
             down_proj, down_proj_rname = module.linear_out, "linear_out"
             act_type = "swish_glu"
-            if isinstance(up_proj, ConcatLinear):
-                pass
-            else:
-                assert isinstance(up_proj, nn.Linear)
+            assert isinstance(up_proj, (nn.Linear, SplitOutputLinear))
             assert isinstance(down_proj, nn.Linear)
             ffn = module
         elif Flux2SingleTransformerBlock is not None and isinstance(module, Flux2SingleTransformerBlock):
@@ -1051,8 +1050,14 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
             act_type = "silu_conv_silu_glu"
         else:
             raise NotImplementedError(f"Unsupported module type: {type(module)}")
+        if isinstance(up_proj, SplitOutputLinear):
+            up_projs = list(up_proj.linears)
+            up_proj_rnames = [f"{up_proj_rname}.linears.{index}" for index in range(len(up_projs))]
+        else:
+            up_projs = [up_proj]
+            up_proj_rnames = [up_proj_rname]
         config = FeedForwardConfigStruct(
-            hidden_size=up_proj.weight.shape[1],
+            hidden_size=up_projs[0].weight.shape[1],
             intermediate_size=down_proj.weight.shape[1],
             intermediate_act_type=act_type,
             num_experts=1,
@@ -1065,9 +1070,9 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
             rname=rname,
             rkey=rkey,
             config=config,
-            up_projs=[up_proj],
+            up_projs=up_projs,
             down_projs=[down_proj],
-            up_proj_rnames=[up_proj_rname],
+            up_proj_rnames=up_proj_rnames,
             down_proj_rnames=[down_proj_rname],
         )
 

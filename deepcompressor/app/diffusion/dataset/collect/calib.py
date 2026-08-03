@@ -124,10 +124,16 @@ class CollectConfig:
     num_samples: int = 128
     images_path: str = ""
     model_path: str = ""
+    model_root: str = ""
+    klein_cache_dir: str = ""
     boogu_root: str = "Boogu-Image"
     steps: int = -1
+    guidance_scale: float | None = None
     device: str = "cuda:0"
     seed: int = 42
+    merge_lora: bool = True
+    classifier: bool = False
+    mask_fusion: bool = False
     instruction_sequence_length: int = 256
     max_input_image_pixels: int = 2048 * 2048
     max_input_image_side_length: int = 2048 * 2
@@ -147,8 +153,10 @@ if __name__ == "__main__":
         print(f"Warning: unused arguments {unused_args}")
     assert len(unknown_args) == 0, f"Unknown arguments: {unknown_args}"
 
-    if collect_config.steps > 0:
-        ptq_config.eval.num_steps = collect_config.steps
+    ptq_config.eval.update_sampling(
+        num_steps=collect_config.steps if collect_config.steps > 0 else None,
+        guidance_scale=collect_config.guidance_scale,
+    )
     collect_dirpath = os.path.join(
         collect_config.root,
         str(ptq_config.pipeline.dtype),

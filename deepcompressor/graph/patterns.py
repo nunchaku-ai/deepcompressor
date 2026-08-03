@@ -80,6 +80,32 @@ def _linear_calls(trace: GraphTrace) -> list[GraphModuleCall]:
     return [call for call in trace.modules if call.module_type.endswith((".Linear", ".ShiftedLinear"))]
 
 
+def _split_output_widths(
+    consumer: tp.Any,
+    *,
+    operators: dict[str, tp.Any],
+    tensors: dict[str, tp.Any],
+) -> list[int]:
+    """Flatten partition-only split chains without crossing module boundaries."""
+    dim = consumer.metadata.get("dim", -1)
+
+    def visit(tensor_id: str) -> list[int]:
+        tensor = tensors[tensor_id]
+        nested = [
+            operators[consumer_id]
+            for consumer_id in tensor.consumers
+            if consumer_id in operators
+            and operators[consumer_id].scope == consumer.scope
+            and operators[consumer_id].metadata.get("dim", -1) == dim
+            and any(token in operators[consumer_id].op.lower() for token in ("split", "chunk"))
+        ]
+        if len(nested) == 1:
+            return [width for output_id in nested[0].outputs for width in visit(output_id)]
+        return [tensor.shape[dim]]
+
+    return [width for output_id in consumer.outputs for width in visit(output_id)]
+
+
 def discover_graph_transforms(
     trace: GraphTrace,
     model: nn.Module | None = None,
@@ -185,10 +211,7 @@ def discover_graph_transforms(
                     split_consumers.append(consumer)
         if split_consumers:
             consumer = split_consumers[0]
-            output_widths = [
-                tensors[tensor_id].shape[consumer.metadata.get("dim", -1)]
-                for tensor_id in consumer.outputs
-            ]
+            output_widths = _split_output_widths(consumer, operators=operators, tensors=tensors)
             transforms.append(
                 GraphTransform(
                     kind="split_output",

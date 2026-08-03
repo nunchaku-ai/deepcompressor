@@ -15,6 +15,7 @@ from deepcompressor.utils.config.output import OutputConfig
 
 from .cache import DiffusionPtqCacheConfig, DiffusionQuantCacheConfig
 from .eval import DiffusionEvalConfig
+from .models import model_plugin_registry
 from .nn.struct import DiffusionModelStruct
 from .pipeline import DiffusionPipelineConfig
 from .quant import DiffusionQuantConfig
@@ -129,6 +130,10 @@ class DiffusionPtqRunConfig:
                 )
                 if self.pipeline.lora is not None:
                     self.cache.dirpath.add_children("lora", self.pipeline.lora.cache_identity)
+                plugin = model_plugin_registry.maybe_get(self.pipeline.name)
+                plugin_identity = plugin.cache_identity(self.pipeline) if plugin is not None else ""
+                if plugin_identity:
+                    self.cache.dirpath.add_children("plugin", plugin_identity)
                 self.cache.path = self.cache.dirpath.clone().add_children(f"{self.pipeline.name}.pt")
             else:
                 self.cache.dirpath = self.cache.path = None

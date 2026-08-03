@@ -1,0 +1,29 @@
+pipeline:
+  name: flux2-klein-9b-distilled-sgfr
+  path: /root/models--black-forest-labs--FLUX.2-klein-9B
+  dtype: torch.bfloat16
+  device: cuda:0
+skip_eval: true
+eval:
+  num_steps: 1
+  guidance_scale: 1.0
+  protocol: fmeuler{num_steps}-g{guidance_scale}
+quant:
+  layers:
+  - {match: "role:transformer_mod", tier: w4a4}
+  calib:
+    data: sgfr
+    path: datasets/{dtype}/{model}/{protocol}/{data}/s512
+    num_samples: 128
+    smooth_num_samples: 128
+    batch_size: 8
+    sample_sharding: true
+  wgts:
+    calib_range: &range_calib {element_batch_size: 64, element_size: 512}
+    low_rank: {rank: 256, task_parallel: true}
+  ipts:
+    calib_range: *range_calib
+  opts:
+    calib_range: *range_calib
+  smooth:
+    task_parallel: true

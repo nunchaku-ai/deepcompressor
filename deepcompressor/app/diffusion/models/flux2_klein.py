@@ -7,10 +7,22 @@ from .base import DiffusionModelPlugin, model_plugin_registry
 
 
 class Flux2KleinPlugin(DiffusionModelPlugin):
-    names = ("flux2-klein*",)
+    names = (
+        "flux2-klein",
+        "flux2-klein-distilled",
+        "flux2-klein-9b",
+        "flux2-klein-9b-distilled",
+    )
     family = "flux2"
     struct_kind = "flux2"
+    automatic_graph_transforms = True
     export_spec = FLUX2_EXPORT_SPEC
+
+    _graph_specs = {
+        "flux2-klein": "flux2-klein.graph.yaml",
+        "flux2-klein-distilled": "flux2-klein.graph.yaml",
+        "flux2-klein-9b": "flux2-klein-9b.graph.yaml",
+    }
 
     _paths = {
         "flux2-klein": "black-forest-labs/FLUX.2-klein-base-4B",
@@ -21,6 +33,10 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
 
     def build_device(self, cfg):
         return "cpu"
+
+    def automatic_graph_spec_path(self, cfg):
+        filename = self._graph_specs.get(cfg.name)
+        return f"configs/graph/{filename}" if filename else ""
 
     def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
         from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline

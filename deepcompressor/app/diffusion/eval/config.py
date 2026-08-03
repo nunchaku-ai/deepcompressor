@@ -106,10 +106,34 @@ class DiffusionEvalConfig:
 
     def __post_init__(self):
         assert self.protocol
-        self.protocol = self.protocol.lower().format(num_steps=self.num_steps, guidance_scale=self.guidance_scale)
+        self._protocol_template = self.protocol.lower()
+        self.protocol = self._protocol_template.format(
+            num_steps=self.num_steps, guidance_scale=self.guidance_scale
+        )
         assert 0 <= self.chunk_start < self.chunk_step
         if self.chunk_start == 0 and self.chunk_step == 1:
             self.chunk_only = False
+
+    def update_sampling(
+        self,
+        *,
+        num_steps: int | None = None,
+        guidance_scale: float | None = None,
+    ) -> None:
+        """Update collection sampling parameters and refresh their dataset identity."""
+        if num_steps is not None and num_steps != self.num_steps:
+            if "{num_steps}" not in self._protocol_template:
+                raise ValueError("Protocol must contain {num_steps} when collection steps are overridden")
+            self.num_steps = num_steps
+        if guidance_scale is not None and guidance_scale != self.guidance_scale:
+            if "{guidance_scale}" not in self._protocol_template:
+                raise ValueError(
+                    "Protocol must contain {guidance_scale} when collection guidance is overridden"
+                )
+            self.guidance_scale = guidance_scale
+        self.protocol = self._protocol_template.format(
+            num_steps=self.num_steps, guidance_scale=self.guidance_scale
+        )
 
     def get_pipeline_kwargs(self) -> dict[str, tp.Any]:
         kwargs = {}

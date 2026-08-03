@@ -16,7 +16,7 @@
 - [x] Add export spec types and Flux output policies.
 - [x] Add QwenImage, Flux2 Klein, Boogu, and Z-Image plugin modules.
 - [ ] Run real-model graph and numerical A/B gates for Flux.1, QwenImage, Flux2 Klein, and Boogu.
-- [ ] Delete legacy SGFR and model-specific collectors after equivalent plugin collectors exist.
+- [x] Delete legacy SGFR and model-specific collectors after equivalent plugin collectors exist.
 
 ## 4. Distributed validation
 

@@ -5,6 +5,7 @@ import abc
 import fnmatch
 import importlib
 import importlib.util
+import os
 import typing as tp
 
 import torch
@@ -125,6 +126,14 @@ class DiffusionModelPlugin(abc.ABC):
     def graph_transform_overrides(self) -> tp.Any | None:
         return None
 
+    def automatic_graph_spec_path(self, cfg: tp.Any) -> str:
+        if not self.automatic_graph_transforms:
+            return ""
+        return os.path.join("configs", "graph", f"{cfg.name}.graph.yaml")
+
+    def cache_identity(self, cfg: tp.Any) -> str:
+        return ""
+
     def struct_overrides(self) -> tp.Any | None:
         return None
 
@@ -173,6 +182,7 @@ class ModelPluginRegistry:
             ".flux",
             ".qwenimage",
             ".flux2_klein",
+            ".sgfr",
             ".boogu",
             ".zimage",
         ):

@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.eval.config import DiffusionEvalConfig
 from deepcompressor.app.diffusion.pipeline.config import LoRAConfig
 from deepcompressor.app.diffusion.dataset.calib import DiffusionCalibCacheLoaderConfig
 from deepcompressor.app.diffusion.selectors import expand_selector_args
@@ -84,6 +85,23 @@ class DiffusionConfigTest(unittest.TestCase):
         self.assertEqual(first.cache_identity, same.cache_identity)
         self.assertNotEqual(first.cache_identity, changed.cache_identity)
         self.assertEqual(len(first.cache_identity), 16)
+
+    def test_collection_sampling_refreshes_protocol_identity(self) -> None:
+        config = DiffusionEvalConfig(
+            protocol="fmeuler{num_steps}-g{guidance_scale}",
+            num_steps=4,
+            guidance_scale=1.0,
+        )
+
+        config.update_sampling(num_steps=1, guidance_scale=2.5)
+
+        self.assertEqual(config.protocol, "fmeuler1-g2.5")
+
+    def test_collection_sampling_rejects_fixed_protocol(self) -> None:
+        config = DiffusionEvalConfig(protocol="fmeuler4-g1.0", num_steps=4, guidance_scale=1.0)
+
+        with self.assertRaisesRegex(ValueError, "num_steps"):
+            config.update_sampling(num_steps=1)
 
     def test_compact_selector_requires_all_dimensions(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing"):

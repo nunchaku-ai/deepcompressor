@@ -233,7 +233,9 @@ transforms:
   - single_transformer_blocks.0.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -253,7 +255,9 @@ transforms:
   - single_transformer_blocks.1.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -273,7 +277,9 @@ transforms:
   - single_transformer_blocks.2.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -293,7 +299,9 @@ transforms:
   - single_transformer_blocks.3.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -313,7 +321,9 @@ transforms:
   - single_transformer_blocks.4.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -333,7 +343,9 @@ transforms:
   - single_transformer_blocks.5.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -353,7 +365,9 @@ transforms:
   - single_transformer_blocks.6.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -373,7 +387,9 @@ transforms:
   - single_transformer_blocks.7.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -393,7 +409,9 @@ transforms:
   - single_transformer_blocks.8.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -413,7 +431,9 @@ transforms:
   - single_transformer_blocks.9.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -433,7 +453,9 @@ transforms:
   - single_transformer_blocks.10.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -453,7 +475,9 @@ transforms:
   - single_transformer_blocks.11.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -473,7 +497,9 @@ transforms:
   - single_transformer_blocks.12.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -493,7 +519,9 @@ transforms:
   - single_transformer_blocks.13.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -513,7 +541,9 @@ transforms:
   - single_transformer_blocks.14.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -533,7 +563,9 @@ transforms:
   - single_transformer_blocks.15.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -553,7 +585,9 @@ transforms:
   - single_transformer_blocks.16.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -573,7 +607,9 @@ transforms:
   - single_transformer_blocks.17.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -593,7 +629,9 @@ transforms:
   - single_transformer_blocks.18.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions
@@ -613,7 +651,9 @@ transforms:
   - single_transformer_blocks.19.attn.to_qkv_mlp_proj
   parameters:
     widths:
-    - 9216
+    - 3072
+    - 3072
+    - 3072
     - 18432
     dim: -1
   reason: linear output is split into independently consumed tensor partitions

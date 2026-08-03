@@ -42,6 +42,7 @@ def apply_configured_graph_transforms(
     config: DiffusionPtqRunConfig,
     *,
     automatic: bool = False,
+    automatic_spec_path: str = "",
     sample: dict | None = None,
 ) -> GraphTransformSpec | None:
     if not (automatic or config.graph_spec or config.refresh_graph_spec):
@@ -55,7 +56,11 @@ def apply_configured_graph_transforms(
 
     input_args = tree_map(move_to_model_device, sample.get("input_args", ()))
     input_kwargs = tree_map(move_to_model_device, sample.get("input_kwargs", {}))
-    spec_path = config.graph_spec or os.path.join("configs", "graph", f"{config.pipeline.name}.graph.yaml")
+    spec_path = (
+        config.graph_spec
+        or automatic_spec_path
+        or os.path.join("configs", "graph", f"{config.pipeline.name}.graph.yaml")
+    )
     return prepare_graph_transforms(
         model,
         *input_args,
@@ -364,10 +369,13 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    automatic_graph_spec = (
+        plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
+    )
     use_graph_transform = bool(
         config.graph_spec
         or config.refresh_graph_spec
-        or (plugin is not None and plugin.automatic_graph_transforms)
+        or automatic_graph_spec
     )
     target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
     preferred_build_device = plugin.build_device(config.pipeline) if plugin is not None else target_device
@@ -387,7 +395,8 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         graph_spec = apply_configured_graph_transforms(
             raw_model,
             config,
-            automatic=bool(plugin is not None and plugin.automatic_graph_transforms),
+            automatic=bool(automatic_graph_spec),
+            automatic_spec_path=automatic_graph_spec,
         )
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         if graph_spec is not None:

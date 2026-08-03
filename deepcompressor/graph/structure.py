@@ -273,10 +273,13 @@ def _main(argv: list[str] | None = None) -> int:
     else:
         sample = config.quant.calib.load_sample(map_location=args.device)
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    automatic_graph_spec = (
+        plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
+    )
     use_graph_transform = bool(
         config.graph_spec
         or config.refresh_graph_spec
-        or (plugin is not None and plugin.automatic_graph_transforms)
+        or automatic_graph_spec
     )
     pipeline = config.pipeline.build(device=args.device, apply_patches=not use_graph_transform)
     model = plugin.extract_model(pipeline) if plugin is not None else (
@@ -291,7 +294,7 @@ def _main(argv: list[str] | None = None) -> int:
     trace = probe_module(model, *input_args, probe_config={"pipeline": config.pipeline.name}, **input_kwargs)
     graph_spec = None
     if use_graph_transform:
-        spec_path = config.graph_spec or os.path.join(
+        spec_path = config.graph_spec or automatic_graph_spec or os.path.join(
             "configs", "graph", f"{config.pipeline.name}.graph.yaml"
         )
         graph_spec = prepare_graph_transforms(
