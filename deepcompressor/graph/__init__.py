@@ -9,11 +9,15 @@ __all__ = [
     "GraphTransform",
     "GraphTransformSpec",
     "SkippedTransform",
+    "StructureEvidence",
+    "StructureValidationReport",
     "apply_graph_transforms",
     "assert_transform_equivalent",
     "discover_graph_transforms",
     "probe_module",
     "prepare_graph_transforms",
+    "derive_structure_evidence",
+    "compare_structure_to_struct",
 ]
 
 _EXPORT_MODULES = {
@@ -27,6 +31,10 @@ _EXPORT_MODULES = {
     "apply_graph_transforms": ".transform",
     "assert_transform_equivalent": ".transform",
     "prepare_graph_transforms": ".workflow",
+    "StructureEvidence": ".structure",
+    "StructureValidationReport": ".structure",
+    "derive_structure_evidence": ".structure",
+    "compare_structure_to_struct": ".structure",
 }
 
 

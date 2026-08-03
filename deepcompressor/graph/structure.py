@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""Derive model structure from declarations and runtime graph evidence."""
+
+import argparse
+import dataclasses
+import fnmatch
+import json
+import os
+import typing as tp
+from collections import defaultdict
+
+import torch.nn as nn
+
+from .probe import probe_module
+from .spec import GraphModuleCall, GraphTrace
+
+__all__ = [
+    "StructureEvidence",
+    "StructureValidationReport",
+    "compare_structure_to_struct",
+    "derive_structure_evidence",
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class StructureEvidence:
+    model_type: str
+    declared_block_types: tuple[str, ...]
+    block_paths: tuple[str, ...]
+    module_order: tuple[str, ...]
+    prev_module_paths: tuple[str, ...]
+    post_module_paths: tuple[str, ...]
+    shared_input_groups: tuple[tuple[str, ...], ...]
+    roles: dict[str, str]
+    casting_warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, tp.Any]:
+        return dataclasses.asdict(self)
+
+    def dumps(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, sort_keys=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class StructureValidationReport:
+    block_paths_match: bool
+    missing_block_paths: tuple[str, ...]
+    extra_block_paths: tuple[str, ...]
+    inferred_prev_roles: tuple[str, ...]
+    declared_prev_roles: tuple[str, ...]
+    inferred_post_roles: tuple[str, ...]
+    declared_post_roles: tuple[str, ...]
+
+    @property
+    def matches(self) -> bool:
+        return (
+            self.block_paths_match
+            and set(self.inferred_prev_roles) == set(self.declared_prev_roles)
+            and set(self.inferred_post_roles) == set(self.declared_post_roles)
+        )
+
+
+def _declared_block_types(model: nn.Module) -> tuple[str, ...]:
+    names = getattr(model, "_repeated_blocks", None) or getattr(model, "_no_split_modules", None) or ()
+    if isinstance(names, str):
+        names = (names,)
+    return tuple(names)
+
+
+def _class_name(call: GraphModuleCall) -> str:
+    return call.module_type.rsplit(".", 1)[-1]
+
+
+def _is_leaf_call(call: GraphModuleCall) -> bool:
+    return call.module_type.endswith((".Linear", ".Conv2d", ".Embedding"))
+
+
+def _infer_role(path: str) -> str:
+    name = path.rsplit(".", 1)[-1].lower()
+    if any(token in name for token in ("to_q", "q_proj", "to_k", "k_proj", "to_v", "v_proj", "qkv")):
+        return "attn_qkv_proj"
+    if any(token in name for token in ("to_out", "out_proj", "o_proj")):
+        return "attn_out_proj"
+    if any(token in name for token in ("up_proj", "linear_1", "linear_3", "w1", "w3")):
+        return "ffn_up_proj"
+    if any(token in name for token in ("down_proj", "linear_2", "w2")):
+        return "ffn_down_proj"
+    if "norm" in name:
+        return "transformer_norm"
+    if any(token in name for token in ("mod", "adaln")):
+        return "transformer_mod"
+    if any(token in name for token in ("embed", "patch", "img_in", "txt_in", "x_embedder")):
+        return "embed"
+    if name in ("proj_in", "context_embedder"):
+        return "transformer_proj_in"
+    if name in ("proj_out",):
+        return "transformer_proj_out"
+    return ""
+
+
+def _casting_warnings(model: nn.Module, roles: dict[str, str]) -> tuple[str, ...]:
+    patterns = tuple(getattr(model, "_skip_layerwise_casting_patterns", ()) or ())
+    patterns += tuple(getattr(model, "_keep_in_fp32_modules", ()) or ())
+    warnings = []
+    for path, role in roles.items():
+        if any(fnmatch.fnmatchcase(path, f"*{pattern}*") for pattern in patterns) and role not in (
+            "embed",
+            "transformer_norm",
+            "transformer_mod",
+        ):
+            warnings.append(f"casting-sensitive path has non-bf16 role prior: {path} -> {role or 'unknown'}")
+    return tuple(warnings)
+
+
+def derive_structure_evidence(model: nn.Module, trace: GraphTrace) -> StructureEvidence:
+    """Apply the declaration -> execution -> tensor-sharing evidence cascade."""
+    declared_types = _declared_block_types(model)
+    block_paths = tuple(
+        dict.fromkeys(call.path for call in trace.modules if _class_name(call) in declared_types)
+    )
+    leaf_calls = [call for call in trace.modules if _is_leaf_call(call)]
+    module_order = tuple(call.path for call in leaf_calls)
+    block_indexes = [
+        index
+        for index, call in enumerate(leaf_calls)
+        if any(call.path == path or call.path.startswith(f"{path}.") for path in block_paths)
+    ]
+    if block_indexes:
+        first_block, last_block = min(block_indexes), max(block_indexes)
+        prev_paths = tuple(call.path for call in leaf_calls[:first_block])
+        post_paths = tuple(call.path for call in leaf_calls[last_block + 1 :])
+    else:
+        prev_paths, post_paths = (), ()
+    shared = defaultdict(list)
+    for call in leaf_calls:
+        if call.inputs:
+            shared[call.inputs[0]].append(call.path)
+    shared_groups = tuple(
+        tuple(dict.fromkeys(paths)) for paths in shared.values() if len(set(paths)) > 1
+    )
+    roles = {path: role for path in module_order if (role := _infer_role(path))}
+    return StructureEvidence(
+        model_type=trace.model_type,
+        declared_block_types=declared_types,
+        block_paths=block_paths,
+        module_order=module_order,
+        prev_module_paths=prev_paths,
+        post_module_paths=post_paths,
+        shared_input_groups=shared_groups,
+        roles=roles,
+        casting_warnings=_casting_warnings(model, roles),
+    )
+
+
+def compare_structure_to_struct(
+    model: nn.Module,
+    evidence: StructureEvidence,
+    struct: tp.Any,
+) -> StructureValidationReport:
+    module_paths = {id(module): path for path, module in model.named_modules()}
+    declared_blocks = tuple(
+        module_paths.get(id(block.module), "<unregistered>") for block in struct.block_structs
+    )
+    inferred_prev = tuple(
+        dict.fromkeys(evidence.roles[path] for path in evidence.prev_module_paths if path in evidence.roles)
+    )
+    inferred_post = tuple(
+        dict.fromkeys(evidence.roles[path] for path in evidence.post_module_paths if path in evidence.roles)
+    )
+    return StructureValidationReport(
+        block_paths_match=declared_blocks == evidence.block_paths,
+        missing_block_paths=tuple(path for path in declared_blocks if path not in evidence.block_paths),
+        extra_block_paths=tuple(path for path in evidence.block_paths if path not in declared_blocks),
+        inferred_prev_roles=inferred_prev,
+        declared_prev_roles=tuple(struct.get_prev_module_keys()),
+        inferred_post_roles=inferred_post,
+        declared_post_roles=tuple(struct.get_post_module_keys()),
+    )
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Compare derived structure evidence with the current struct")
+    parser.add_argument("configs", nargs="+", help="Diffusion model and quantization YAML files")
+    parser.add_argument("--sample", help="Calibration .pt sample; defaults to the first configured sample")
+    parser.add_argument("--output", required=True, help="Output JSON report")
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args(argv)
+
+    import torch
+
+    from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+    from deepcompressor.app.diffusion.models import model_plugin_registry
+    from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
+    from deepcompressor.utils.common import tree_map
+
+    config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs)
+    pipeline = config.pipeline.build(device=args.device)
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    model = plugin.extract_model(pipeline) if plugin is not None else (
+        pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+    )
+    if args.sample:
+        sample = torch.load(args.sample, map_location=args.device, weights_only=False)
+    else:
+        dataset = config.quant.calib.build_dataset()
+        if not dataset:
+            raise FileNotFoundError(f"No calibration samples found in {config.quant.calib.path}")
+        sample = dataset[0]
+
+    def move(value):
+        return value.to(args.device) if isinstance(value, torch.Tensor) else value
+
+    input_args = tree_map(move, sample.get("input_args", ()))
+    input_kwargs = tree_map(move, sample.get("input_kwargs", {}))
+    trace = probe_module(model, *input_args, probe_config={"pipeline": config.pipeline.name}, **input_kwargs)
+    evidence = derive_structure_evidence(model, trace)
+    payload = {"evidence": evidence.to_dict()}
+    try:
+        struct = DiffusionModelStruct.construct(model if isinstance(pipeline, nn.Module) else pipeline)
+        report = compare_structure_to_struct(model, evidence, struct)
+        payload["validation"] = dataclasses.asdict(report)
+        payload["validation"]["matches"] = report.matches
+    except Exception as error:
+        payload["validation_error"] = f"{type(error).__name__}: {error}"
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    with open(args.output, "w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2, sort_keys=True)
+    print(f"wrote {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
