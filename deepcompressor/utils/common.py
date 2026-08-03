@@ -113,13 +113,28 @@ def split_sequence(lst: tp.Sequence[tp.Any], splits: tp.Sequence[int]) -> list[l
 
 
 def tree_map(func: tp.Callable[[tp.Any], tp.Any], tree: tp.Any) -> tp.Any:
-    """Apply a function to tree-structured data."""
+    """Apply a function to tree-structured data.
+
+    Handles dict, list, tuple, torch.Tensor, np.ndarray, and dataclass-like objects.
+    """
     if isinstance(tree, dict):
         return {k: tree_map(func, v) for k, v in tree.items()}
     elif isinstance(tree, (list, tuple)):
         return type(tree)(tree_map(func, v) for v in tree)
     elif isinstance(tree, (torch.Tensor, np.ndarray)):
         return func(tree)
+    elif hasattr(tree, "__dataclass_fields__"):
+        # Handle dataclass objects - process each field
+        import dataclasses
+        changes = {}
+        for field in dataclasses.fields(tree):
+            value = getattr(tree, field.name)
+            new_value = tree_map(func, value)
+            if new_value is not value:
+                changes[field.name] = new_value
+        if changes:
+            return dataclasses.replace(tree, **changes)
+        return tree
     else:
         return tree
 
@@ -191,16 +206,30 @@ def tree_split(tree: tp.Any) -> list[tp.Any]:
     return ret
 
 
-def tree_collate(batch: list[tp.Any] | tuple[tp.Any, ...]) -> tp.Any:
-    """Collate function for tree-structured data."""
+def tree_collate(batch: list[tp.Any] | tuple[tp.Any, ...], cat_equal: bool = False) -> tp.Any:
+    """Collate function for tree-structured data.
+
+    Args:
+        batch: List of items to collate.
+        cat_equal: If True, cat equal tensors instead of returning single tensor.
+                   This is needed for SeedVR2 which uses vid_shape/txt_shape to track
+                   sequence lengths per sample - multiple samples should be concatenated
+                   along batch dimension even if their shapes are identical.
+    """
     if isinstance(batch[0], dict):
-        return {k: tree_collate([d[k] for d in batch]) for k in batch[0]}
+        return {k: tree_collate([d[k] for d in batch], cat_equal=cat_equal) for k in batch[0]}
     elif isinstance(batch[0], (list, tuple)):
-        return [tree_collate(samples) for samples in zip(*batch, strict=True)]
+        return [tree_collate(samples, cat_equal=cat_equal) for samples in zip(*batch, strict=True)]
     elif isinstance(batch[0], torch.Tensor):
-        # if all tensors in batch are exactly the same, return the tensor itself
+        # if all tensors in batch are exactly the same
         if all(torch.equal(batch[0], b) for b in batch):
-            return batch[0]
+            if cat_equal:
+                # Cat all tensors to preserve batch dimension
+                # e.g., vid_shape [1,3] x 8 -> [8,3], timestep [1] x 8 -> [8]
+                return torch.cat(batch)
+            else:
+                # Return single tensor (original behavior)
+                return batch[0]
         else:
             return torch.cat(batch)
     else:
