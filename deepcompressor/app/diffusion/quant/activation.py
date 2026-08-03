@@ -10,6 +10,7 @@ from tqdm import tqdm
 
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.data.common import TensorType
+from deepcompressor.nn.patch.linear import ShiftedLinear
 from deepcompressor.utils import tools
 
 from ..nn.struct import (
@@ -20,6 +21,7 @@ from ..nn.struct import (
     DiffusionTransformerBlockStruct,
 )
 from .config import DiffusionQuantConfig
+from .memory import get_orig_weight, release_layer_orig_weights
 from .quantizer import DiffusionActivationQuantizer
 from .utils import get_needs_inputs_fn, get_needs_outputs_fn
 
@@ -98,7 +100,7 @@ def quantize_diffusion_block_activations(  # noqa: C901
             if grandparent.parallel and parent.idx == 0:
                 if orig_state_dict:
                     orig_struct_wgts = {
-                        proj_module: (proj_module.weight, orig_state_dict[f"{proj_name}.weight"])
+                        proj_module: get_orig_weight(orig_state_dict, proj_name, proj_module)
                         for _, proj_name, proj_module, _, _ in grandparent.named_key_modules()
                     }
                 if field_name == "q_proj":
@@ -137,7 +139,7 @@ def quantize_diffusion_block_activations(  # noqa: C901
                 eval_kwargs = parent.filter_kwargs(layer_kwargs) if layer_kwargs else {}
                 if orig_state_dict:
                     orig_struct_wgts = {
-                        proj_module: (proj_module.weight, orig_state_dict[f"{proj_name}.weight"])
+                        proj_module: get_orig_weight(orig_state_dict, proj_name, proj_module)
                         for _, proj_name, proj_module, _, _ in parent.named_key_modules()
                     }
                 if field_name == "q_proj":
@@ -159,7 +161,7 @@ def quantize_diffusion_block_activations(  # noqa: C901
         if modules is None:
             assert module not in used_modules
             used_modules.add(module)
-            orig_wgts = [(module.weight, orig_state_dict[f"{module_name}.weight"])] if orig_state_dict else None
+            orig_wgts = [get_orig_weight(orig_state_dict, module_name, module)] if orig_state_dict else None
             args_caches.append((module_key, In, [module], [module_name], module, module_name, None, orig_wgts))
         else:
             orig_wgts = []
@@ -175,9 +177,9 @@ def quantize_diffusion_block_activations(  # noqa: C901
     quantizers: dict[str, DiffusionActivationQuantizer] = {}
     tools.logging.Formatter.indent_inc()
     for module_key, tensor_type, modules, module_names, eval_module, eval_name, eval_kwargs, orig_wgts in args_caches:
-        if isinstance(modules[0], nn.Linear):
+        if isinstance(modules[0], (nn.Linear, ShiftedLinear)):
             channels_dim = -1
-            assert all(isinstance(m, nn.Linear) for m in modules)
+            assert all(isinstance(m, (nn.Linear, ShiftedLinear)) for m in modules)
         elif isinstance(modules[0], nn.Conv2d):
             channels_dim = 1
             assert all(isinstance(m, nn.Conv2d) for m in modules)
@@ -275,6 +277,8 @@ def quantize_diffusion_activations(
                     layer_kwargs=layer_kwargs,
                     orig_state_dict=orig_state_dict,
                 )
+                if orig_state_dict:
+                    release_layer_orig_weights(orig_state_dict, layer)
                 quantizers.update(block_quantizers)
     else:
         for _, layer in model.get_named_layers(

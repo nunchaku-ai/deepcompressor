@@ -21,6 +21,7 @@ if DEFAULT_BOOGU_ROOT.is_dir() and DEFAULT_BOOGU_ROOT.as_posix() not in sys.path
     sys.path.insert(0, DEFAULT_BOOGU_ROOT.as_posix())
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.dist import DistributedPtqContext
 from deepcompressor.app.diffusion.nn.patch import (
     replace_boogu_attention_with_fused_qkv,
     replace_boogu_feed_forward_with_fused_linear,
@@ -30,7 +31,6 @@ from deepcompressor.app.diffusion.nn.patch import (
 from deepcompressor.app.diffusion.nn.struct import BooguStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.ptq import ptq
 from deepcompressor.utils import tools
-from deepcompressor.utils.distributed import get_distributed_runtime
 
 
 __all__ = ["main"]
@@ -95,18 +95,13 @@ def main(
     logging_level: int = tools.logging.DEBUG,
 ) -> SimpleNamespace:
     """Quantize the Boogu denoising transformer without loading MLLM or VAE."""
-    dist = get_distributed_runtime(initialize=True)
-    if dist.is_distributed:
-        config.output.timestamp = dist.broadcast_object(config.output.timestamp if dist.is_main_process else None)
-    if dist.is_main_process:
-        config.output.lock()
-    config_path = config.output.get_running_job_path("config.yaml")
-    log_path = config.output.get_running_job_path("run.log")
-    if dist.is_distributed and not dist.is_main_process:
-        rank_dirpath = os.path.join(config.output.running_job_dirpath, f"rank-{dist.rank}")
-        os.makedirs(rank_dirpath, exist_ok=True)
-        config_path = os.path.join(rank_dirpath, "config.yaml")
-        log_path = os.path.join(rank_dirpath, "run.log")
+    low_rank = config.quant.wgts.low_rank
+    dist = DistributedPtqContext.create(
+        sample_sharding=config.quant.calib.sample_sharding,
+        smooth_task_parallel=config.quant.enabled_smooth and config.quant.smooth.task_parallel,
+        low_rank_task_parallel=bool(low_rank and low_rank.task_parallel),
+    )
+    config_path, log_path = dist.prepare_output(config.output)
     config.dump(path=config_path)
     tools.logging.setup(path=log_path, level=logging_level)
     logger = tools.logging.getLogger(__name__)
@@ -149,10 +144,11 @@ def main(
         config.quant,
         cache=config.cache,
         load_dirpath=config.load_from,
-        save_dirpath=save_dirpath if dist.is_main_process else "",
+        save_dirpath=save_dirpath if dist.save_outputs else "",
         copy_on_save=config.copy_on_save,
-        save_model=save_model and dist.is_main_process,
-        cache_read_only=not dist.is_main_process,
+        save_model=save_model and dist.save_outputs,
+        cache_read_only=dist.cache_read_only,
+        dist=dist,
     )
     dist.barrier()
     if dist.is_main_process and config.skip_eval and not config.skip_gen:
@@ -198,8 +194,7 @@ def main(
         image.save(output_path)
         logger.info("* Saved quantized inference result to %s", output_path)
     logger.info("=== Boogu Transformer PTQ Complete ===")
-    if dist.is_main_process:
-        config.output.unlock()
+    dist.finish_output(config.output)
     return SimpleNamespace(transformer=model_struct.module)
 
 
@@ -219,7 +214,7 @@ if __name__ == "__main__":
     try:
         main(config, boogu_config, logging_level=tools.logging.DEBUG)
     except Exception as error:
-        dist = get_distributed_runtime(initialize=False)
+        dist = DistributedPtqContext.create()
         tools.logging.Formatter.indent_reset()
         tools.logging.error("=== Error ===")
         tools.logging.error(traceback.format_exc())

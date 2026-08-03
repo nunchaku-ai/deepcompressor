@@ -23,7 +23,9 @@ quant:
     num_samples: 128
     batch_size: 1
     num_workers: 1
+    sample_sharding: true
   smooth:
+    task_parallel: true
     proj:
       sample_batch_size: 1
       sample_size: -1

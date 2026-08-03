@@ -14,6 +14,7 @@ from deepcompressor.nn.patch.lowrank import LowRankBranch
 from deepcompressor.utils import tools
 from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
 
+from ..dist import execute_task_shards
 from ..nn.struct import (
     BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
@@ -21,7 +22,8 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
-from .lowrank_parallel import copy_branch_shard_to_cpu, get_local_task_indexes, merge_branch_shards
+from .file_cache import make_file_cache_dir, remove_file_cache_dir
+from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .utils import wrap_joint_attn
 
@@ -247,24 +249,38 @@ def execute_low_rank_branch_tasks(
             torch.cuda.empty_cache()
         return
 
-    local_branch_state_dict: dict[str, dict[str, torch.Tensor]] = {}
-    local_task_indexes = set(get_local_task_indexes(len(tasks), dist.rank, dist.world_size))
+    pending_tasks = [task for task in tasks if task.module_name not in branch_state_dict]
 
-    for task_idx, task in enumerate(tasks):
-        should_calibrate = task.module_name not in branch_state_dict
-        if should_calibrate and task_idx in local_task_indexes:
-            logger.debug("- Calibrating low-rank branch for %s", ", ".join(task.module_names))
-            tools.logging.Formatter.indent_inc()
-            local_branch_state_dict[task.module_name] = calibrate_low_rank_branch_task(task, config, layer_cache)
+    def calibrate(task: LowRankBranchTask) -> dict[str, torch.Tensor]:
+        logger.debug("- Calibrating low-rank branch for %s", ", ".join(task.module_names))
+        tools.logging.Formatter.indent_inc()
+        try:
+            return calibrate_low_rank_branch_task(task, config, layer_cache)
+        finally:
             tools.logging.Formatter.indent_dec()
             gc.collect()
             torch.cuda.empty_cache()
 
-    # all_gather_object is only reliable for CPU tensor payloads with Gloo.
-    # Calibration emits CUDA state tensors, so detach and copy them first.
-    gathered_branch_shards = dist.all_gather_object(copy_branch_shard_to_cpu(local_branch_state_dict))
-    branch_state_dict.update(merge_branch_shards(gathered_branch_shards))
-    dist.barrier()
+    file_cache_dir = make_file_cache_dir(
+        dist, env_var="DEEPCOMPRESSOR_LOWRANK_FILE_CACHE_DIR", prefix="lowrank-branch-"
+    )
+    try:
+        branch_state_dict.update(
+            execute_task_shards(
+                pending_tasks,
+                calibrate,
+                key=lambda task: task.module_name,
+                cost=lambda task: sum(module.weight.numel() for module in task.modules),
+                runtime=dist,
+                file_cache_dir=file_cache_dir,
+            )
+        )
+        dist.barrier()
+    finally:
+        dist.barrier()
+        if dist.is_main_process:
+            remove_file_cache_dir(file_cache_dir)
+        dist.barrier()
 
     for task in tasks:
         if task.module_name not in branch_state_dict:

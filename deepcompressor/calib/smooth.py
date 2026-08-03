@@ -221,7 +221,8 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         self.alpha_beta_pairs = self.config.get_alpha_beta_pairs()
         self._dist = get_distributed_runtime(initialize=False)
         self._task_parallel = (
-            self._dist.is_distributed
+            self.config.task_parallel
+            and self._dist.is_distributed
             and torch.distributed.is_available()
             and torch.distributed.is_initialized()
         )

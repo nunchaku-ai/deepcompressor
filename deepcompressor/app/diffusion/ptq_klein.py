@@ -18,9 +18,9 @@ from diffusers import DiffusionPipeline
 from deepcompressor.utils import tools
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.dist import DistributedPtqContext
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
 from deepcompressor.app.diffusion.ptq import ptq
-from deepcompressor.utils.distributed import get_distributed_runtime
 
 __all__ = ["main"]
 
@@ -36,18 +36,12 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         The diffusion pipeline with quantized model.
     """
     low_rank = config.quant.wgts.low_rank
-    dist = get_distributed_runtime(initialize=bool(low_rank and low_rank.task_parallel))
-    if dist.is_distributed:
-        config.output.timestamp = dist.broadcast_object(config.output.timestamp if dist.is_main_process else None)
-    if dist.is_main_process:
-        config.output.lock()
-    config_path = config.output.get_running_job_path("config.yaml")
-    log_path = config.output.get_running_job_path("run.log")
-    if dist.is_distributed and not dist.is_main_process:
-        rank_dirpath = os.path.join(config.output.running_job_dirpath, f"rank-{dist.rank}")
-        os.makedirs(rank_dirpath, exist_ok=True)
-        config_path = os.path.join(rank_dirpath, "config.yaml")
-        log_path = os.path.join(rank_dirpath, "run.log")
+    dist = DistributedPtqContext.create(
+        sample_sharding=config.quant.calib.sample_sharding,
+        smooth_task_parallel=config.quant.enabled_smooth and config.quant.smooth.task_parallel,
+        low_rank_task_parallel=bool(low_rank and low_rank.task_parallel),
+    )
+    config_path, log_path = dist.prepare_output(config.output)
     config.dump(path=config_path)
     tools.logging.setup(path=log_path, level=logging_level)
     logger = tools.logging.getLogger(__name__)
@@ -101,10 +95,11 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             config.quant,
             cache=config.cache,
             load_dirpath=config.load_from,
-            save_dirpath=save_dirpath if dist.is_main_process else "",
+            save_dirpath=save_dirpath if dist.save_outputs else "",
             copy_on_save=config.copy_on_save,
-            save_model=save_model and dist.is_main_process,
-            cache_read_only=not dist.is_main_process,
+            save_model=save_model and dist.save_outputs,
+            cache_read_only=dist.cache_read_only,
+            dist=dist,
         )
 
     dist.barrier()
@@ -112,11 +107,11 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     if config.pipeline.lora is not None:
         load_from = ""
         if config.quant.enabled_smooth:
-            if config.load_from and os.path.exists(os.path.join(config.load_from, "smooth.pt")):
+            if config.load_from and dist.path_exists(os.path.join(config.load_from, "smooth.pt")):
                 load_from = os.path.join(config.load_from, "smooth.pt")
-            elif config.cache.path and os.path.exists(config.cache.path.smooth):
+            elif config.cache and config.cache.path and dist.path_exists(config.cache.path.smooth):
                 load_from = config.cache.path.smooth
-            elif os.path.exists(os.path.join(save_dirpath, "smooth.pt")):
+            elif dist.path_exists(os.path.join(save_dirpath, "smooth.pt")):
                 load_from = os.path.join(save_dirpath, "smooth.pt")
             logger.info(f"* Loading smooth scales from {load_from}")
         config.pipeline.load_lora(pipeline, smooth_cache=torch.load(load_from) if load_from else None)
@@ -153,7 +148,9 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         output=config.output.running_dirpath, job=config.output.running_job_dirname
     )
 
-    if defer_full_pipeline_to_device and (config.pipeline.lora is not None or config.text is not None or not config.skip_gen):
+    if defer_full_pipeline_to_device and (
+        config.pipeline.lora is not None or config.text is not None or not config.skip_gen
+    ):
         logger.info(f"* Moving the full pipeline to {target_device} for prompt-based generation")
         pipeline = pipeline.to(target_device)
         gc.collect()
@@ -188,9 +185,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             with open(config.output.get_running_job_path("results.json"), "w") as f:
                 json.dump(results, f, indent=2, sort_keys=True)
 
-    dist.barrier()
-    if dist.is_main_process:
-        config.output.unlock()
+    dist.finish_output(config.output)
     return pipeline
 
 

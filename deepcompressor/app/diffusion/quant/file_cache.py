@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""File-backed activation cache helpers for distributed diffusion PTQ."""
+"""File-backed activation cache helpers for diffusion PTQ."""
 
 import os
 import shutil
@@ -11,67 +11,99 @@ import torch
 
 from deepcompressor.data.cache import IOTensorsCache, TensorCache, TensorsCache
 
+__all__ = [
+    "clear_layer_cache",
+    "layer_cache_from_file_shards",
+    "layer_cache_to_file_shard",
+    "make_file_cache_dir",
+    "remove_file_cache_dir",
+]
 
-def _tensor_to_shard(
+
+def _tensor_cache_to_file_shard(
     cache: TensorCache,
+    *,
     dirpath: str,
     prefix: str,
     memo: dict[int, dict[str, tp.Any]],
 ) -> dict[str, tp.Any]:
-    if id(cache) in memo:
-        return memo[id(cache)]
-    paths = []
+    cache_id = id(cache)
+    if cache_id in memo:
+        return memo[cache_id]
+    tensor_paths: list[str] = []
     for idx, tensor in enumerate(cache.data):
         path = os.path.join(dirpath, f"{prefix}.{idx}.pt")
         torch.save(tensor.detach().cpu(), path)
-        paths.append(path)
-    result = {
+        tensor_paths.append(path)
+    meta = {
         "channels_dim": cache.channels_dim,
         "reshape": cache.reshape,
         "orig_device": str(cache.orig_device),
         "num_cached": cache.num_cached,
         "num_total": cache.num_total,
         "num_samples": cache.num_samples,
-        "tensor_paths": paths,
+        "tensor_paths": tensor_paths,
     }
-    memo[id(cache)] = result
-    return result
+    memo[cache_id] = meta
+    return meta
 
 
-def _tensors_to_shard(cache, dirpath, prefix, memo):
+def _tensors_cache_to_file_shard(
+    cache: TensorsCache | None,
+    *,
+    dirpath: str,
+    prefix: str,
+    memo: dict[int, dict[str, tp.Any]],
+) -> dict[str, tp.Any] | None:
     if cache is None:
         return None
     return {
         "items": [
-            (key, _tensor_to_shard(tensor, dirpath, f"{prefix}.{idx}", memo))
+            (
+                key,
+                _tensor_cache_to_file_shard(tensor, dirpath=dirpath, prefix=f"{prefix}.{idx}", memo=memo),
+            )
             for idx, (key, tensor) in enumerate(cache.items())
         ]
     }
 
 
-def layer_cache_to_file_shard(layer_cache, *, dirpath: str, rank: int):
+def layer_cache_to_file_shard(
+    layer_cache: dict[str, IOTensorsCache],
+    *,
+    dirpath: str,
+    rank: int,
+) -> dict[str, tp.Any]:
     os.makedirs(dirpath, exist_ok=True)
-    memo = {}
+    memo: dict[int, dict[str, tp.Any]] = {}
     return {
-        name: {
-            "inputs": _tensors_to_shard(cache.inputs, dirpath, f"rank{rank}.{idx}.inputs", memo),
-            "outputs": _tensors_to_shard(cache.outputs, dirpath, f"rank{rank}.{idx}.outputs", memo),
+        module_name: {
+            "inputs": _tensors_cache_to_file_shard(
+                cache.inputs, dirpath=dirpath, prefix=f"rank{rank}.{module_idx}.inputs", memo=memo
+            ),
+            "outputs": _tensors_cache_to_file_shard(
+                cache.outputs, dirpath=dirpath, prefix=f"rank{rank}.{module_idx}.outputs", memo=memo
+            ),
         }
-        for idx, (name, cache) in enumerate(layer_cache.items())
+        for module_idx, (module_name, cache) in enumerate(layer_cache.items())
     }
 
 
-def _tensor_from_shards(shards, device, memo):
-    key = tuple(tuple(shard["tensor_paths"]) for shard in shards)
-    if key in memo:
-        return memo[key]
+def _load_file_tensor(path: str) -> torch.Tensor:
+    return torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+
+
+def _tensor_cache_from_file_shards(
+    shards: list[dict[str, tp.Any]],
+    device: torch.device | str,
+    memo: dict[tuple[tuple[str, ...], ...], TensorCache],
+) -> TensorCache:
+    cache_key = tuple(tuple(shard["tensor_paths"]) for shard in shards)
+    if cache_key in memo:
+        return memo[cache_key]
     base = shards[0]
     cache = TensorCache(
-        data=[
-            torch.load(path, map_location="cpu", mmap=True, weights_only=True)
-            for shard in shards
-            for path in shard["tensor_paths"]
-        ],
+        data=[_load_file_tensor(path) for shard in shards for path in shard["tensor_paths"]],
         channels_dim=base["channels_dim"],
         reshape=base["reshape"],
         orig_device=device,
@@ -79,44 +111,61 @@ def _tensor_from_shards(shards, device, memo):
         num_total=sum(shard["num_total"] for shard in shards),
         num_samples=sum(shard["num_samples"] for shard in shards),
     )
-    memo[key] = cache
+    memo[cache_key] = cache
     return cache
 
 
-def _tensors_from_shards(shards, device, memo):
+def _tensors_cache_from_file_shards(
+    shards: list[dict[str, tp.Any] | None],
+    device: torch.device | str,
+    memo: dict[tuple[tuple[str, ...], ...], TensorCache],
+) -> TensorsCache | None:
     shards = [shard for shard in shards if shard is not None]
     if not shards:
         return None
-    items = OrderedDict()
+    items: OrderedDict[str | int, TensorCache] = OrderedDict()
     for idx, (key, _) in enumerate(shards[0]["items"]):
-        items[key] = _tensor_from_shards([shard["items"][idx][1] for shard in shards], device, memo)
+        items[key] = _tensor_cache_from_file_shards(
+            [shard["items"][idx][1] for shard in shards], device=device, memo=memo
+        )
     return TensorsCache(items)
 
 
-def layer_cache_from_file_shards(shards, device):
-    memo = {}
-    return {
-        key: IOTensorsCache(
-            inputs=_tensors_from_shards([shard[key]["inputs"] for shard in shards], device, memo),
-            outputs=_tensors_from_shards([shard[key]["outputs"] for shard in shards], device, memo),
-        )
-        for key in shards[0]
-    }
+def _io_cache_from_file_shards(
+    shards: list[dict[str, tp.Any]],
+    device: torch.device | str,
+    memo: dict[tuple[tuple[str, ...], ...], TensorCache],
+) -> IOTensorsCache:
+    return IOTensorsCache(
+        inputs=_tensors_cache_from_file_shards([shard["inputs"] for shard in shards], device=device, memo=memo),
+        outputs=_tensors_cache_from_file_shards([shard["outputs"] for shard in shards], device=device, memo=memo),
+    )
 
 
-def clear_layer_cache(layer_cache) -> None:
-    seen = set()
+def layer_cache_from_file_shards(
+    shards: list[dict[str, tp.Any]],
+    device: torch.device | str,
+) -> dict[str, IOTensorsCache]:
+    keys = list(shards[0].keys())
+    memo: dict[tuple[tuple[str, ...], ...], TensorCache] = {}
+    return {key: _io_cache_from_file_shards([shard[key] for shard in shards], device=device, memo=memo) for key in keys}
+
+
+def clear_layer_cache(layer_cache: dict[str, IOTensorsCache]) -> None:
+    seen: set[int] = set()
     for cache in layer_cache.values():
-        if id(cache) not in seen:
-            seen.add(id(cache))
-            cache.clear()
+        cache_id = id(cache)
+        if cache_id in seen:
+            continue
+        seen.add(cache_id)
+        cache.clear()
 
 
 def make_file_cache_dir(dist, *, env_var: str, prefix: str) -> str:
     if dist.is_main_process:
-        root = os.environ.get(env_var)
-        if root:
-            os.makedirs(root, exist_ok=True)
+        root = os.environ.get(env_var) or os.environ.get("DEEPCOMPRESSOR_FILE_CACHE_ROOT")
+        root = os.path.abspath(os.path.expanduser(root or ".tmp"))
+        os.makedirs(root, exist_ok=True)
         path = tempfile.mkdtemp(prefix=prefix, dir=root)
     else:
         path = None

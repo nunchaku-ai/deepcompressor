@@ -8,6 +8,7 @@ eval:
 quant:
   calib:
     batch_size: 16
+    sample_sharding: true
   wgts:
     calib_range:
       element_batch_size: 64
@@ -48,6 +49,7 @@ quant:
       element_size: 512
       sample_size: -1
   smooth:
+    task_parallel: true
     proj:
       element_batch_size: -1
       sample_batch_size: 16

@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from deepcompressor.app.diffusion.dist import assert_same_dataset_fingerprint
 from deepcompressor.calib.smooth import ActivationSmoother, smooth_linear_modules
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.quantizer import Quantizer
@@ -743,7 +744,12 @@ def smooth_diffusion(
             assert smooth_cache.get("attn.fuse_when_possible", True) == config.smooth.attn.fuse_when_possible
     if not smooth_cache:
         dist = get_distributed_runtime(initialize=False)
-        shard_samples = dist.is_distributed and torch.distributed.is_available() and torch.distributed.is_initialized()
+        shard_samples = (
+            config.calib.sample_sharding
+            and dist.is_distributed
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        )
         local_device = dist.device if dist.is_distributed else ("cuda" if torch.cuda.is_available() else "cpu")
         file_cache_dir = (
             make_file_cache_dir(dist, env_var="DEEPCOMPRESSOR_SMOOTH_FILE_CACHE_DIR", prefix="smooth-")
@@ -752,9 +758,12 @@ def smooth_diffusion(
         )
         with tools.logging.redirect_tqdm():
             try:
+                calib_loader = config.calib.build_loader()
+                if shard_samples:
+                    assert_same_dataset_fingerprint(calib_loader.dataset, dist)
                 for layer_idx, (_, (layer, layer_cache, layer_kwargs)) in enumerate(
                     tqdm(
-                        config.calib.build_loader().iter_layer_activations(
+                        calib_loader.iter_layer_activations(
                             model,
                             needs_inputs_fn=get_needs_inputs_fn(model, config),
                             skip_pre_modules=True,

@@ -2,12 +2,63 @@
 """Helpers for torchrun-style distributed jobs."""
 
 import os
-from dataclasses import dataclass
+import typing as tp
+from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import timedelta
 
 import torch
 
-__all__ = ["DistributedRuntime", "get_distributed_runtime"]
+__all__ = [
+    "DistributedRuntime",
+    "copy_collective_payload_to_cpu",
+    "get_distributed_runtime",
+    "validate_collective_payload",
+]
+
+
+def copy_collective_payload_to_cpu(value: tp.Any) -> tp.Any:
+    """Copy tensors in an object-collective payload to safe CPU storage."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device="cpu").contiguous().clone()
+    if isinstance(value, dict):
+        return type(value)((key, copy_collective_payload_to_cpu(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return [copy_collective_payload_to_cpu(item) for item in value]
+    if isinstance(value, tuple):
+        items = [copy_collective_payload_to_cpu(item) for item in value]
+        if hasattr(value, "_fields"):
+            return type(value)(*items)
+        return type(value)(items)
+    if is_dataclass(value) and not isinstance(value, type):
+        return replace(
+            value,
+            **{
+                field.name: copy_collective_payload_to_cpu(getattr(value, field.name))
+                for field in fields(value)
+            },
+        )
+    return value
+
+
+def validate_collective_payload(value: tp.Any, *, path: str = "payload") -> None:
+    """Reject tensors that are unsafe to serialize through object collectives."""
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu":
+            raise ValueError(f"{path} must be on CPU, got {value.device}")
+        if value.requires_grad or value.grad_fn is not None:
+            raise ValueError(f"{path} must be detached")
+        if not value.is_contiguous():
+            raise ValueError(f"{path} must be contiguous")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            validate_collective_payload(item, path=f"{path}[{key!r}]")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            validate_collective_payload(item, path=f"{path}[{index}]")
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            validate_collective_payload(getattr(value, field.name), path=f"{path}.{field.name}")
 
 
 @dataclass(frozen=True)
@@ -42,6 +93,8 @@ class DistributedRuntime:
         return values[0]
 
     def all_gather_object(self, obj) -> list:
+        obj = copy_collective_payload_to_cpu(obj)
+        validate_collective_payload(obj)
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return [obj]
         values = [None for _ in range(self.world_size)]
