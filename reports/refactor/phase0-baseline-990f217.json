@@ -1,0 +1,1304 @@
+{
+  "boundary_declarations": {
+    "BooguStruct": {
+      "input_embed_rkey": "input_embed",
+      "norm_in_rkey": "input_embed",
+      "norm_out_rkey": "output_embed",
+      "proj_in_rkey": "input_embed",
+      "proj_out_rkey": "output_embed",
+      "text_embed_rkey": "text_embed",
+      "text_norm_rkey": "text_embed",
+      "time_embed_rkey": "time_embed"
+    },
+    "DiTStruct": {
+      "input_embed_rkey": "input_embed",
+      "norm_in_rkey": "input_embed",
+      "norm_out_rkey": "output_embed",
+      "proj_in_rkey": "input_embed",
+      "proj_out_rkey": "output_embed",
+      "text_embed_rkey": "text_embed",
+      "text_norm_rkey": "text_embed",
+      "time_embed_rkey": "time_embed"
+    },
+    "Flux2Struct": {
+      "input_embed_rkey": "input_embed",
+      "norm_in_rkey": "input_embed",
+      "norm_out_rkey": "output_embed",
+      "proj_in_rkey": "input_embed",
+      "proj_out_rkey": "output_embed",
+      "text_embed_rkey": "text_embed",
+      "text_norm_rkey": "text_embed",
+      "time_embed_rkey": "time_embed"
+    },
+    "FluxStruct": {
+      "input_embed_rkey": "input_embed",
+      "norm_in_rkey": "input_embed",
+      "norm_out_rkey": "output_embed",
+      "proj_in_rkey": "input_embed",
+      "proj_out_rkey": "output_embed",
+      "text_embed_rkey": "text_embed",
+      "text_norm_rkey": "text_embed",
+      "time_embed_rkey": "time_embed"
+    },
+    "UNetStruct": {
+      "add_time_embed_rkey": "time_embed",
+      "input_embed_rkey": "input_embed",
+      "norm_out_rkey": "output_embed",
+      "proj_out_rkey": "output_embed",
+      "text_embed_rkey": "text_embed",
+      "time_embed_rkey": "time_embed"
+    }
+  },
+  "config_snapshots": {
+    "boogu-image-edit-turbo/int4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff-edit.128/branch/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+tan+tm+tn]-x.skip.[e+tan+tm+tn]-y.skip.[]/shift/lowrank.r64/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[r+s+tpi+tpo]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r64.earlystop/lowrank.skip.[r+s+tpi+tpo]/boogu-image-0.1-edit-turbo.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff-edit.128/smooth/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+tan+tm+tn]-x.skip.[e+tan+tm+tn]-y.skip.[]/shift/lowrank.r64/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[r+s+tpi+tpo]/boogu-image-0.1-edit-turbo.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]].w.[e+tan+tm+tn]-low.r64.i100.e.skip.[r+s+tpi+tpo]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[r+s+tpi+tpo]-gptq-qdiff-edit.128",
+      "skips": {
+        "extra_wgts": [],
+        "gptq": [],
+        "ipts": [
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "input_embed",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "mid_resblock_conv",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "up_resblock_conv",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "mid_resblock_conv",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "up_resblock_conv",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts": [
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "input_embed",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {
+        "boogu": {
+          "boogu_root": "Boogu-Image",
+          "device": "cuda:0",
+          "local_files_only": true,
+          "model_path": "Boogu/Boogu-Image-0.1-Edit-Turbo"
+        }
+      }
+    },
+    "boogu-image-edit-turbo/nvfp4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff-edit.128/branch/w.4-x.4-y.16/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16/w.skip.[e+tan+tm+tn]-x.skip.[e+tan+tm+tn]-y.skip.[]/lowrank.r64/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[r+s+tpi+tpo]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r64.earlystop/lowrank.skip.[r+s+tpi+tpo]/boogu-image-0.1-edit-turbo.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff-edit.128/smooth/w.4-x.4-y.16/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16/w.skip.[e+tan+tm+tn]-x.skip.[e+tan+tm+tn]-y.skip.[]/lowrank.r64/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[r+s+tpi+tpo]/boogu-image-0.1-edit-turbo.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]].w.[e+tan+tm+tn]-low.r64.i100.e.skip.[r+s+tpi+tpo]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[r+s+tpi+tpo]-gptq-qdiff-edit.128",
+      "skips": {
+        "extra_wgts": [],
+        "gptq": [],
+        "ipts": [
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "input_embed",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "mid_resblock_conv",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "up_resblock_conv",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "mid_resblock_conv",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "up_resblock_conv",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts": [
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "input_embed",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {
+        "boogu": {
+          "boogu_root": "Boogu-Image",
+          "device": "cuda:0",
+          "local_files_only": true,
+          "model_path": "Boogu/Boogu-Image-0.1-Edit-Turbo"
+        }
+      }
+    },
+    "flux.1-dev/int4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tn]/flux.1-dev.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/flux.1-dev.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tn].w.[e+rs+rtp+s+tpi+tpo]-low.r32.i100.e.skip.[rc+tan+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    },
+    "flux.1-dev/nvfp4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tn]/flux.1-dev.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/flux.1-dev.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tn].w.[e+rs+rtp+s+tpi+tpo]-extra.[tan+tn]-low.r32.i100.e.skip.[rc+tan+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    },
+    "flux2-klein/int4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tn]/flux2-klein.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/flux2-klein.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tn].w.[e+rs+rtp+s+tpi+tpo]-low.r32.i100.e.skip.[rc+tan+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    },
+    "flux2-klein/nvfp4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tn]/flux2-klein.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tn]/flux2-klein.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tn].w.[e+rs+rtp+s+tpi+tpo]-extra.[tan+tn]-low.r32.i100.e.skip.[rc+tan+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    },
+    "qwenimage/int4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tm+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tm+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tm+tn]/qwenimage.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16/w.sint4-x.sint4.u-y.bf16/w.v64.bf16-x.v64.bf16-y.tnsr.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tm+tn+tpi+tpo]-y.skip.[]/shift/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tm+tn]/qwenimage.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tm+tn].w.[e+rs+rtp+s+tpi+tpo]-low.r32.i100.e.skip.[rc+tan+tm+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tm+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    },
+    "qwenimage/nvfp4": {
+      "cache_paths": {
+        "acts": "",
+        "branch": "runs/diffusion/cache/quant/qdiff.128/branch/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tm+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tm+tn]/lowrank.OutputsError.Manual.Layer.d2.en1.sn1/lowrank.i100.r32.earlystop/lowrank.skip.[rc+tan+tm+tn]/qwenimage.pt",
+        "smooth": "runs/diffusion/cache/quant/qdiff.128/smooth/w.4-x.4-y.16-w.4/w.sfp4_e2m1_all-x.sfp4_e2m1_all-y.bf16-w.sint4/w.v16.sfp8_e4m3_nan.tsnr.bf16-x.v16.sfp8_e4m3_nan-y.tnsr.bf16-w.v64.bf16/w.skip.[e+rs+rtp+s+tpi+tpo]-x.skip.[e+rs+rtp+s+tan+tm+tn+tpi+tpo]-y.skip.[]-w.include.[tan+tn]/lowrank.r32/smooth.proj.OutputsError.GridSearch.Layer.d2.en1.sn1/smooth.proj.[a.AbsMax.b.AbsMax]/smooth.proj.g20.bn2.lr.nf/smooth.proj.skip.[rc+tan+tm+tn]/qwenimage.pt",
+        "wgts": ""
+      },
+      "default_dirname": "skip.x.[[w]+tan+tm+tn].w.[e+rs+rtp+s+tpi+tpo]-extra.[tan+tn]-low.r32.i100.e.skip.[rc+tan+tm+tn]-smth.proj.GridSearch.bn2.[AbsMax].lr.skip.[rc+tan+tm+tn]-gptq-qdiff.128",
+      "skips": {
+        "extra_wgts": [
+          "down_transformer_add_norm",
+          "down_transformer_norm",
+          "mid_transformer_add_norm",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_norm",
+          "up_transformer_add_norm",
+          "up_transformer_norm"
+        ],
+        "gptq": [],
+        "ipts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "ipts_calib_range": [],
+        "low_rank": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "opts": [],
+        "opts_calib_range": [],
+        "smooth": [
+          "down_resblock_conv",
+          "down_transformer_add_norm",
+          "down_transformer_mod",
+          "down_transformer_norm",
+          "mid_resblock_conv",
+          "mid_transformer_add_norm",
+          "mid_transformer_mod",
+          "mid_transformer_norm",
+          "transformer_add_norm",
+          "transformer_mod",
+          "transformer_norm",
+          "up_resblock_conv",
+          "up_transformer_add_norm",
+          "up_transformer_mod",
+          "up_transformer_norm"
+        ],
+        "wgts": [
+          "down_resblock_shortcut",
+          "down_resblock_time_proj",
+          "down_sample",
+          "down_transformer_proj_in",
+          "down_transformer_proj_out",
+          "input_embed",
+          "mid_resblock_shortcut",
+          "mid_resblock_time_proj",
+          "mid_transformer_proj_in",
+          "mid_transformer_proj_out",
+          "output_embed",
+          "text_embed",
+          "time_embed",
+          "up_resblock_shortcut",
+          "up_resblock_time_proj",
+          "up_sample",
+          "up_transformer_proj_in",
+          "up_transformer_proj_out"
+        ],
+        "wgts_calib_range": []
+      },
+      "unknown_args": [],
+      "unused_args": null,
+      "unused_configs": {}
+    }
+  },
+  "gitignore_relevant": [
+    "__pycache__/",
+    ".cache",
+    ".pytest_cache/",
+    ".webassets-cache",
+    ".mypy_cache/",
+    "/datasets/",
+    "/outputs/"
+  ],
+  "key_map": {
+    "attn": [
+      "attn_img_out",
+      "attn_out_proj",
+      "attn_qkv_proj",
+      "attn_txt_out",
+      "down_attn_out_proj",
+      "down_attn_qkv_proj",
+      "mid_attn_out_proj",
+      "mid_attn_qkv_proj",
+      "up_attn_out_proj",
+      "up_attn_qkv_proj"
+    ],
+    "attn_add": [
+      "attn_add_out_proj",
+      "attn_add_qkv_proj",
+      "down_attn_add_out_proj",
+      "down_attn_add_qkv_proj",
+      "mid_attn_add_out_proj",
+      "mid_attn_add_qkv_proj",
+      "up_attn_add_out_proj",
+      "up_attn_add_qkv_proj"
+    ],
+    "attn_add_out_proj": [
+      "attn_add_out_proj",
+      "down_attn_add_out_proj",
+      "mid_attn_add_out_proj",
+      "up_attn_add_out_proj"
+    ],
+    "attn_add_qkv_proj": [
+      "attn_add_qkv_proj",
+      "down_attn_add_qkv_proj",
+      "mid_attn_add_qkv_proj",
+      "up_attn_add_qkv_proj"
+    ],
+    "attn_img_out": [
+      "attn_img_out"
+    ],
+    "attn_out_proj": [
+      "attn_out_proj",
+      "down_attn_out_proj",
+      "mid_attn_out_proj",
+      "up_attn_out_proj"
+    ],
+    "attn_qkv_proj": [
+      "attn_qkv_proj",
+      "down_attn_qkv_proj",
+      "mid_attn_qkv_proj",
+      "up_attn_qkv_proj"
+    ],
+    "attn_txt_out": [
+      "attn_txt_out"
+    ],
+    "down": [
+      "down_attn_add_out_proj",
+      "down_attn_add_qkv_proj",
+      "down_attn_out_proj",
+      "down_attn_qkv_proj",
+      "down_ffn_add_down_proj",
+      "down_ffn_add_up_proj",
+      "down_ffn_down_proj",
+      "down_ffn_up_proj",
+      "down_resblock_conv",
+      "down_resblock_shortcut",
+      "down_resblock_time_proj",
+      "down_sample",
+      "down_transformer_add_norm",
+      "down_transformer_mod",
+      "down_transformer_norm",
+      "down_transformer_proj_in",
+      "down_transformer_proj_out"
+    ],
+    "down_attn_add_out_proj": [
+      "down_attn_add_out_proj"
+    ],
+    "down_attn_add_qkv_proj": [
+      "down_attn_add_qkv_proj"
+    ],
+    "down_attn_out_proj": [
+      "down_attn_out_proj"
+    ],
+    "down_attn_qkv_proj": [
+      "down_attn_qkv_proj"
+    ],
+    "down_ffn_add_down_proj": [
+      "down_ffn_add_down_proj"
+    ],
+    "down_ffn_add_up_proj": [
+      "down_ffn_add_up_proj"
+    ],
+    "down_ffn_down_proj": [
+      "down_ffn_down_proj"
+    ],
+    "down_ffn_up_proj": [
+      "down_ffn_up_proj"
+    ],
+    "down_resblock_conv": [
+      "down_resblock_conv"
+    ],
+    "down_resblock_shortcut": [
+      "down_resblock_shortcut"
+    ],
+    "down_resblock_time_proj": [
+      "down_resblock_time_proj"
+    ],
+    "down_sample": [
+      "down_sample"
+    ],
+    "down_transformer_add_norm": [
+      "down_transformer_add_norm"
+    ],
+    "down_transformer_mod": [
+      "down_transformer_mod"
+    ],
+    "down_transformer_norm": [
+      "down_transformer_norm"
+    ],
+    "down_transformer_proj_in": [
+      "down_transformer_proj_in"
+    ],
+    "down_transformer_proj_out": [
+      "down_transformer_proj_out"
+    ],
+    "embed": [
+      "input_embed",
+      "output_embed",
+      "text_embed",
+      "time_embed"
+    ],
+    "ffn": [
+      "down_ffn_down_proj",
+      "down_ffn_up_proj",
+      "ffn_down_proj",
+      "ffn_up_proj",
+      "mid_ffn_down_proj",
+      "mid_ffn_up_proj",
+      "up_ffn_down_proj",
+      "up_ffn_up_proj"
+    ],
+    "ffn_add": [
+      "down_ffn_add_down_proj",
+      "down_ffn_add_up_proj",
+      "ffn_add_down_proj",
+      "ffn_add_up_proj",
+      "mid_ffn_add_down_proj",
+      "mid_ffn_add_up_proj",
+      "up_ffn_add_down_proj",
+      "up_ffn_add_up_proj"
+    ],
+    "ffn_add_down_proj": [
+      "down_ffn_add_down_proj",
+      "ffn_add_down_proj",
+      "mid_ffn_add_down_proj",
+      "up_ffn_add_down_proj"
+    ],
+    "ffn_add_up_proj": [
+      "down_ffn_add_up_proj",
+      "ffn_add_up_proj",
+      "mid_ffn_add_up_proj",
+      "up_ffn_add_up_proj"
+    ],
+    "ffn_down_proj": [
+      "down_ffn_down_proj",
+      "ffn_down_proj",
+      "mid_ffn_down_proj",
+      "up_ffn_down_proj"
+    ],
+    "ffn_up_proj": [
+      "down_ffn_up_proj",
+      "ffn_up_proj",
+      "mid_ffn_up_proj",
+      "up_ffn_up_proj"
+    ],
+    "img_out": [
+      "attn_img_out"
+    ],
+    "input_embed": [
+      "input_embed"
+    ],
+    "mid": [
+      "mid_attn_add_out_proj",
+      "mid_attn_add_qkv_proj",
+      "mid_attn_out_proj",
+      "mid_attn_qkv_proj",
+      "mid_ffn_add_down_proj",
+      "mid_ffn_add_up_proj",
+      "mid_ffn_down_proj",
+      "mid_ffn_up_proj",
+      "mid_resblock_conv",
+      "mid_resblock_shortcut",
+      "mid_resblock_time_proj",
+      "mid_transformer_add_norm",
+      "mid_transformer_mod",
+      "mid_transformer_norm",
+      "mid_transformer_proj_in",
+      "mid_transformer_proj_out"
+    ],
+    "mid_attn_add_out_proj": [
+      "mid_attn_add_out_proj"
+    ],
+    "mid_attn_add_qkv_proj": [
+      "mid_attn_add_qkv_proj"
+    ],
+    "mid_attn_out_proj": [
+      "mid_attn_out_proj"
+    ],
+    "mid_attn_qkv_proj": [
+      "mid_attn_qkv_proj"
+    ],
+    "mid_ffn_add_down_proj": [
+      "mid_ffn_add_down_proj"
+    ],
+    "mid_ffn_add_up_proj": [
+      "mid_ffn_add_up_proj"
+    ],
+    "mid_ffn_down_proj": [
+      "mid_ffn_down_proj"
+    ],
+    "mid_ffn_up_proj": [
+      "mid_ffn_up_proj"
+    ],
+    "mid_resblock_conv": [
+      "mid_resblock_conv"
+    ],
+    "mid_resblock_shortcut": [
+      "mid_resblock_shortcut"
+    ],
+    "mid_resblock_time_proj": [
+      "mid_resblock_time_proj"
+    ],
+    "mid_transformer_add_norm": [
+      "mid_transformer_add_norm"
+    ],
+    "mid_transformer_mod": [
+      "mid_transformer_mod"
+    ],
+    "mid_transformer_norm": [
+      "mid_transformer_norm"
+    ],
+    "mid_transformer_proj_in": [
+      "mid_transformer_proj_in"
+    ],
+    "mid_transformer_proj_out": [
+      "mid_transformer_proj_out"
+    ],
+    "output_embed": [
+      "output_embed"
+    ],
+    "resblock": [
+      "down_resblock_conv",
+      "down_resblock_shortcut",
+      "down_resblock_time_proj",
+      "mid_resblock_conv",
+      "mid_resblock_shortcut",
+      "mid_resblock_time_proj",
+      "up_resblock_conv",
+      "up_resblock_shortcut",
+      "up_resblock_time_proj"
+    ],
+    "resblock_conv": [
+      "down_resblock_conv",
+      "mid_resblock_conv",
+      "up_resblock_conv"
+    ],
+    "resblock_shortcut": [
+      "down_resblock_shortcut",
+      "mid_resblock_shortcut",
+      "up_resblock_shortcut"
+    ],
+    "resblock_time_proj": [
+      "down_resblock_time_proj",
+      "mid_resblock_time_proj",
+      "up_resblock_time_proj"
+    ],
+    "sample": [
+      "down_sample",
+      "up_sample"
+    ],
+    "text_embed": [
+      "text_embed"
+    ],
+    "time_embed": [
+      "time_embed"
+    ],
+    "transformer_add_norm": [
+      "down_transformer_add_norm",
+      "mid_transformer_add_norm",
+      "transformer_add_norm",
+      "up_transformer_add_norm"
+    ],
+    "transformer_mod": [
+      "down_transformer_mod",
+      "mid_transformer_mod",
+      "transformer_mod",
+      "up_transformer_mod"
+    ],
+    "transformer_norm": [
+      "down_transformer_norm",
+      "mid_transformer_norm",
+      "transformer_norm",
+      "up_transformer_norm"
+    ],
+    "transformer_proj_in": [
+      "down_transformer_proj_in",
+      "mid_transformer_proj_in",
+      "up_transformer_proj_in"
+    ],
+    "transformer_proj_out": [
+      "down_transformer_proj_out",
+      "mid_transformer_proj_out",
+      "up_transformer_proj_out"
+    ],
+    "txt_out": [
+      "attn_txt_out"
+    ],
+    "up": [
+      "up_attn_add_out_proj",
+      "up_attn_add_qkv_proj",
+      "up_attn_out_proj",
+      "up_attn_qkv_proj",
+      "up_ffn_add_down_proj",
+      "up_ffn_add_up_proj",
+      "up_ffn_down_proj",
+      "up_ffn_up_proj",
+      "up_resblock_conv",
+      "up_resblock_shortcut",
+      "up_resblock_time_proj",
+      "up_sample",
+      "up_transformer_add_norm",
+      "up_transformer_mod",
+      "up_transformer_norm",
+      "up_transformer_proj_in",
+      "up_transformer_proj_out"
+    ],
+    "up_attn_add_out_proj": [
+      "up_attn_add_out_proj"
+    ],
+    "up_attn_add_qkv_proj": [
+      "up_attn_add_qkv_proj"
+    ],
+    "up_attn_out_proj": [
+      "up_attn_out_proj"
+    ],
+    "up_attn_qkv_proj": [
+      "up_attn_qkv_proj"
+    ],
+    "up_ffn_add_down_proj": [
+      "up_ffn_add_down_proj"
+    ],
+    "up_ffn_add_up_proj": [
+      "up_ffn_add_up_proj"
+    ],
+    "up_ffn_down_proj": [
+      "up_ffn_down_proj"
+    ],
+    "up_ffn_up_proj": [
+      "up_ffn_up_proj"
+    ],
+    "up_resblock_conv": [
+      "up_resblock_conv"
+    ],
+    "up_resblock_shortcut": [
+      "up_resblock_shortcut"
+    ],
+    "up_resblock_time_proj": [
+      "up_resblock_time_proj"
+    ],
+    "up_sample": [
+      "up_sample"
+    ],
+    "up_transformer_add_norm": [
+      "up_transformer_add_norm"
+    ],
+    "up_transformer_mod": [
+      "up_transformer_mod"
+    ],
+    "up_transformer_norm": [
+      "up_transformer_norm"
+    ],
+    "up_transformer_proj_in": [
+      "up_transformer_proj_in"
+    ],
+    "up_transformer_proj_out": [
+      "up_transformer_proj_out"
+    ]
+  },
+  "patch_functions": [
+    {
+      "doc": "Shift inputs of Boogu modulation Linears that directly follow SiLU.",
+      "line": 61,
+      "name": "shift_boogu_silu_linear_inputs"
+    },
+    {
+      "doc": "Fuse Boogu LuminaFeedForward's two SwiGLU input projections.",
+      "line": 80,
+      "name": "replace_boogu_feed_forward_with_fused_linear"
+    },
+    {
+      "doc": "Fuse Boogu GQA projections which consume the same hidden states.",
+      "line": 105,
+      "name": "replace_boogu_attention_with_fused_qkv"
+    },
+    {
+      "doc": "Replace up_block convolutions in UNet with ConcatConv.",
+      "line": 144,
+      "name": "replace_up_block_conv_with_concat_conv"
+    },
+    {
+      "doc": "Replace fused Linear in FluxSingleTransformerBlock / Flux2 blocks with ConcatLinear.",
+      "line": 181,
+      "name": "replace_fused_linear_with_concat_linear"
+    },
+    {
+      "doc": "Shift input activations of convolutions and linear layers if their lowerbound is negative.\n\nArgs:\n    model (nn.Module): model to shift input activations.",
+      "line": 208,
+      "name": "shift_input_activations"
+    },
+    {
+      "doc": "Replace Attention processor with DiffusionAttentionProcessor.",
+      "line": 244,
+      "name": "replace_attn_processor"
+    }
+  ],
+  "revision": "990f217"
+}
