@@ -15,6 +15,23 @@ __all__ = [
     "validate_collective_payload",
 ]
 
+_OBJECT_COLLECTIVE_GROUP = None
+_OBJECT_COLLECTIVE_WORLD = None
+
+
+def _get_object_collective_group():
+    """Use Gloo for CPU object collectives when the default group is NCCL."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return None
+    if str(torch.distributed.get_backend()).lower() != "nccl":
+        return None
+    global _OBJECT_COLLECTIVE_GROUP, _OBJECT_COLLECTIVE_WORLD
+    world = torch.distributed.group.WORLD
+    if _OBJECT_COLLECTIVE_GROUP is None or _OBJECT_COLLECTIVE_WORLD is not world:
+        _OBJECT_COLLECTIVE_GROUP = torch.distributed.new_group(backend="gloo")
+        _OBJECT_COLLECTIVE_WORLD = world
+    return _OBJECT_COLLECTIVE_GROUP
+
 
 def copy_collective_payload_to_cpu(value: tp.Any) -> tp.Any:
     """Copy tensors in an object-collective payload to safe CPU storage."""
@@ -83,13 +100,13 @@ class DistributedRuntime:
 
     def barrier(self) -> None:
         if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.barrier()
+            torch.distributed.barrier(group=_get_object_collective_group())
 
     def broadcast_object(self, obj):
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return obj
         values = [obj]
-        torch.distributed.broadcast_object_list(values, src=0)
+        torch.distributed.broadcast_object_list(values, src=0, group=_get_object_collective_group())
         return values[0]
 
     def all_gather_object(self, obj) -> list:
@@ -98,7 +115,7 @@ class DistributedRuntime:
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return [obj]
         values = [None for _ in range(self.world_size)]
-        torch.distributed.all_gather_object(values, obj)
+        torch.distributed.all_gather_object(values, obj, group=_get_object_collective_group())
         return values
 
 

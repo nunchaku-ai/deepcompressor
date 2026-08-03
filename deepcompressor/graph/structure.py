@@ -12,7 +12,7 @@ from collections import defaultdict
 import torch.nn as nn
 
 from .probe import probe_module
-from .spec import GraphModuleCall, GraphTrace
+from .spec import GraphModuleCall, GraphTrace, GraphTransformSpec
 
 __all__ = [
     "StructureEvidence",
@@ -86,7 +86,10 @@ def _is_leaf_call(call: GraphModuleCall) -> bool:
 def _infer_role(path: str) -> str:
     lowered = path.lower()
     name = path.rsplit(".", 1)[-1].lower()
-    if any(token in lowered for token in ("time_embed", "time_guidance_embed", "time_text_embed")):
+    if any(
+        token in lowered
+        for token in ("time_embed", "time_caption_embed", "time_guidance_embed", "time_text_embed")
+    ):
         return "time_embed"
     if any(token in lowered for token in ("double_stream_modulation", "single_stream_modulation")):
         return "time_embed"
@@ -175,20 +178,49 @@ def compare_structure_to_struct(
     model: nn.Module,
     evidence: StructureEvidence,
     struct: tp.Any,
+    graph_spec: GraphTransformSpec | None = None,
 ) -> StructureValidationReport:
+    def canonical_paths(path: str) -> tuple[str, ...]:
+        if graph_spec is None:
+            return (path,)
+        for transform in graph_spec.transforms:
+            if transform.kind == "shift_unsigned" and path == f"{transform.target}.linear":
+                return (transform.target,)
+            if transform.kind in ("split_input", "split_output") and path.startswith(
+                f"{transform.target}.linears."
+            ):
+                return (transform.target,)
+            if transform.kind == "fuse_qkv" and path == transform.target:
+                return transform.sources
+            if transform.kind == "fuse_swiglu":
+                if path == f"{transform.target}.linear_1":
+                    return transform.sources
+                if path == f"{transform.target}.linear_2":
+                    source_parent = transform.sources[0].rpartition(".")[0]
+                    source_names = {source.rpartition(".")[-1] for source in transform.sources}
+                    down_name = (
+                        "linear_2"
+                        if {"linear_1", "linear_3"}.issubset(source_names)
+                        else "down_proj" if {"gate_proj", "up_proj"}.issubset(source_names) else "w2"
+                    )
+                    return (f"{source_parent}.{down_name}" if source_parent else down_name,)
+        return (path,)
+
     module_paths = {id(module): path for path, module in model.named_modules()}
     declared_blocks = tuple(
         module_paths.get(id(block.module), "<unregistered>") for block in struct.block_structs
     )
     declared_prev = {
-        name: key
+        canonical_name: key
         for module_struct in struct.pre_module_structs.values()
         for key, name, *_ in module_struct.named_key_modules()
+        for canonical_name in canonical_paths(name)
     }
     declared_post = {
-        name: key
+        canonical_name: key
         for module_struct in struct.post_module_structs.values()
         for key, name, *_ in module_struct.named_key_modules()
+        for canonical_name in canonical_paths(name)
     }
     inferred_prev_paths = set(evidence.prev_module_paths)
     inferred_post_paths = set(evidence.post_module_paths)
@@ -256,6 +288,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     input_args = tree_map(move, sample.get("input_args", ()))
     input_kwargs = tree_map(move, sample.get("input_kwargs", {}))
+    trace = probe_module(model, *input_args, probe_config={"pipeline": config.pipeline.name}, **input_kwargs)
     graph_spec = None
     if use_graph_transform:
         spec_path = config.graph_spec or os.path.join(
@@ -266,17 +299,17 @@ def _main(argv: list[str] | None = None) -> int:
             *input_args,
             spec_path=spec_path,
             refresh=config.refresh_graph_spec,
+            trace=trace,
             probe_config={"pipeline": config.pipeline.name},
             **input_kwargs,
         )
-    trace = probe_module(model, *input_args, probe_config={"pipeline": config.pipeline.name}, **input_kwargs)
     evidence = derive_structure_evidence(model, trace)
     payload = {"evidence": evidence.to_dict()}
     try:
         from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
 
         struct = DiffusionModelStruct.construct(model if isinstance(pipeline, nn.Module) else pipeline)
-        report = compare_structure_to_struct(model, evidence, struct)
+        report = compare_structure_to_struct(model, evidence, struct, graph_spec=graph_spec)
         if graph_spec is not None:
             prune_graph_transform_sources(model, graph_spec)
         payload["validation"] = dataclasses.asdict(report)

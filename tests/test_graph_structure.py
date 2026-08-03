@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from deepcompressor.graph.probe import probe_module
-from deepcompressor.graph.structure import derive_structure_evidence
+from deepcompressor.graph.structure import _infer_role, derive_structure_evidence
 
 
 class _DeclaredBlock(nn.Module):
@@ -53,6 +53,9 @@ class GraphStructureTest(unittest.TestCase):
         self.assertEqual(evidence.roles["x_embedder"], "input_embed")
         self.assertEqual(evidence.roles["blocks.0.q_proj"], "attn_qkv_proj")
         self.assertEqual(evidence.roles["proj_out"], "output_embed")
+
+    def test_time_caption_children_use_time_embedding_role(self) -> None:
+        self.assertEqual(_infer_role("time_caption_embed.timestep_embedder.linear_1"), "time_embed")
 
 
 if __name__ == "__main__":

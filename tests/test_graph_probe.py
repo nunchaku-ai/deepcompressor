@@ -230,6 +230,7 @@ class GraphProbeTest(unittest.TestCase):
                 _ProbeModel(),
                 inputs,
                 spec_path=path,
+                trace=probe_module(_ProbeModel(), inputs),
                 tier_resolver=tier_resolver,
             )
 
