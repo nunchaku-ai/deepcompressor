@@ -26,6 +26,7 @@ class DiffusionModelPlugin(abc.ABC):
     requires: tp.ClassVar[tuple[str, ...]] = ()
     export_spec: tp.ClassVar[tp.Any | None] = None
     struct_kind: tp.ClassVar[str] = "dit"
+    automatic_graph_transforms: tp.ClassVar[bool] = False
 
     def matches_name(self, name: str) -> bool:
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in self.names)
@@ -165,6 +166,7 @@ class ModelPluginRegistry:
             ".qwenimage",
             ".flux2_klein",
             ".boogu",
+            ".zimage",
         ):
             importlib.import_module(module, __package__)
 

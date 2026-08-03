@@ -1,0 +1,87 @@
+# Adding a Diffusion Model
+
+DeepCompressor routes DiT models through a small plugin contract. Model-specific loading and input
+preparation belong in the plugin; graph rewrites, layer selection, distributed PTQ, and cache safety
+remain shared infrastructure.
+
+## 1. Add the plugin
+
+Create `deepcompressor/app/diffusion/models/<model>.py` and register one
+`DiffusionModelPlugin` instance with `model_plugin_registry`.
+
+Required fields and method:
+
+- `names`: exact names or fnmatch patterns used by `pipeline.name`.
+- `family`: output-directory family.
+- `build_pipeline()`: return a diffusers pipeline or a bare `nn.Module`.
+
+Use the optional hooks only for real model differences:
+
+- `build_device()` for CPU-deferred construction.
+- `extract_text_encoders()` for nonstandard encoder ownership.
+- `post_build()` for model-level changes shared by PTQ and calibration collection.
+- `prepare_calib_inputs()` for per-batch input conventions.
+- `automatic_graph_transforms` when the model should always use probed graph transformations.
+- `export_spec` for backend-specific serialization.
+
+Imports for optional external repositories must stay inside plugin methods. Add the module to the
+builtin module list in `models/base.py`; importing the registry itself must not require model weights.
+
+## 2. Probe the graph
+
+Collect at least one representative calibration sample, then generate a reviewed transform spec:
+
+```bash
+python -m deepcompressor.graph.probe \
+  examples/diffusion/configs/model/<model>.yaml \
+  examples/diffusion/configs/svdquant/int4.yaml \
+  --sample datasets/<sample>.pt \
+  --output configs/graph/<model>.graph.yaml \
+  --device cuda
+```
+
+The spec fingerprint must match at PTQ time. Every applied and skipped candidate carries a reason,
+and application runs a pre/post forward `allclose` gate.
+
+## 3. Validate structure evidence
+
+The model should declare `_repeated_blocks` or `_no_split_modules`. Compare that declaration and the
+runtime execution evidence with the current struct before enabling derived structure by default:
+
+```bash
+python -m deepcompressor.graph.structure \
+  examples/diffusion/configs/model/<model>.yaml \
+  examples/diffusion/configs/svdquant/int4.yaml \
+  --sample datasets/<sample>.pt \
+  --output reports/<model>-structure.json \
+  --device cuda
+```
+
+Do not switch away from a hand-written struct while the report contains block, prev, or post
+differences. Use ordered `quant.layers` overrides for genuine exceptions.
+
+## 4. Add configuration and export policy
+
+Model YAML should contain identity, evaluation defaults, calibration batch size, and only exceptional
+layer rules. Formats, recipes, and presets are selected independently:
+
+```bash
+python -m deepcompressor.app.diffusion.ptq \
+  --model <model> --format nvfp4 --recipe w4a4-svd-gptq --preset accurate
+```
+
+If the model is exported to Nunchaku, add a `ModelExportSpec` under
+`deepcompressor/backend/nunchaku/specs/` and assign it to the plugin. Keep legacy output key names in
+an `OutputPolicy`, not in global string replacements.
+
+## 5. Required checks
+
+- Plugin selection, optional dependency failure, and CPU-deferred build behavior.
+- Graph pattern coverage and transform equivalence on representative inputs.
+- Derived block order and prev/post roles against the current struct.
+- Legacy YAML versus compact selector skip sets and cache paths.
+- Single-process and multi-process PTQ consistency for each enabled parallel axis.
+- Backend output key and tensor equality against the previous converter.
+
+`ZImagePlugin` is the repository dry run: it adds registry and model-declaration support without a
+model-specific patch function or copied PTQ entrypoint.

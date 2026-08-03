@@ -11,6 +11,7 @@ class BooguPlugin(DiffusionModelPlugin):
     names = ("boogu-image-*",)
     family = "boogu"
     struct_kind = "boogu"
+    automatic_graph_transforms = True
 
     @staticmethod
     def _ensure_importable() -> None:

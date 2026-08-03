@@ -49,6 +49,10 @@ class DiffusionPluginTest(unittest.TestCase):
             type(model_plugin_registry.get("flux2-klein-9b-distilled")).__name__,
             "Flux2KleinPlugin",
         )
+        self.assertTrue(model_plugin_registry.get("boogu-image-0.1-edit-turbo").automatic_graph_transforms)
+        zimage = model_plugin_registry.get("z-image-dry-run")
+        self.assertEqual(type(zimage).__name__, "ZImagePlugin")
+        self.assertEqual(zimage.model_types()[0]._repeated_blocks, ["ZImageTransformerBlock"])
 
     def test_pipeline_config_delegates_build_to_plugin(self) -> None:
         plugin = _DummyPlugin()

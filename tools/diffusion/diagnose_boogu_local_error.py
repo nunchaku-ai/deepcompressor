@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from deepcompressor.app.diffusion.diagnose_boogu_layer_error import (
+from tools.diffusion.diagnose_boogu_layer_error import (
     DEFAULT_CACHE,
     _metrics,
     _to_device,

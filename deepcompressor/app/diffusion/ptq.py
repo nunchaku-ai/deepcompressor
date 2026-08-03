@@ -38,8 +38,10 @@ __all__ = ["ptq"]
 def _apply_configured_graph_transforms(
     model: torch.nn.Module,
     config: DiffusionPtqRunConfig,
+    *,
+    automatic: bool = False,
 ) -> None:
-    if not (config.graph_spec or config.refresh_graph_spec):
+    if not (automatic or config.graph_spec or config.refresh_graph_spec):
         return
     dataset = config.quant.calib.build_dataset()
     if not dataset:
@@ -360,8 +362,12 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("=== Start Evaluating ===")
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
-    use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec)
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    use_graph_transform = bool(
+        config.graph_spec
+        or config.refresh_graph_spec
+        or (plugin is not None and plugin.automatic_graph_transforms)
+    )
     target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
     preferred_build_device = plugin.build_device(config.pipeline) if plugin is not None else target_device
     build_device = (
@@ -377,7 +383,11 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         else:
             raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
         raw_model.to(target_device)
-        _apply_configured_graph_transforms(raw_model, config)
+        _apply_configured_graph_transforms(
+            raw_model,
+            config,
+            automatic=bool(plugin is not None and plugin.automatic_graph_transforms),
+        )
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         print(model.config)
         tools.logging.Formatter.indent_dec()
