@@ -20,6 +20,7 @@ from deepcompressor.utils import tools
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
 from deepcompressor.app.diffusion.ptq import ptq
+from deepcompressor.utils.distributed import get_distributed_runtime
 
 __all__ = ["main"]
 
@@ -34,9 +35,21 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     Returns:
         The diffusion pipeline with quantized model.
     """
-    config.output.lock()
-    config.dump(path=config.output.get_running_job_path("config.yaml"))
-    tools.logging.setup(path=config.output.get_running_job_path("run.log"), level=logging_level)
+    low_rank = config.quant.wgts.low_rank
+    dist = get_distributed_runtime(initialize=bool(low_rank and low_rank.task_parallel))
+    if dist.is_distributed:
+        config.output.timestamp = dist.broadcast_object(config.output.timestamp if dist.is_main_process else None)
+    if dist.is_main_process:
+        config.output.lock()
+    config_path = config.output.get_running_job_path("config.yaml")
+    log_path = config.output.get_running_job_path("run.log")
+    if dist.is_distributed and not dist.is_main_process:
+        rank_dirpath = os.path.join(config.output.running_job_dirpath, f"rank-{dist.rank}")
+        os.makedirs(rank_dirpath, exist_ok=True)
+        config_path = os.path.join(rank_dirpath, "config.yaml")
+        log_path = os.path.join(rank_dirpath, "run.log")
+    config.dump(path=config_path)
+    tools.logging.setup(path=log_path, level=logging_level)
     logger = tools.logging.getLogger(__name__)
 
     logger.info("=== Configurations ===")
@@ -47,7 +60,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info(config.output.job_dirpath)
 
     logger.info("=== Start Evaluating ===")
-    target_device = torch.device(config.pipeline.device)
+    target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
     defer_full_pipeline_to_device = config.pipeline.name.startswith("flux2-klein")
     build_device = "cpu" if defer_full_pipeline_to_device else config.pipeline.device
     logger.info(
@@ -88,10 +101,13 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             config.quant,
             cache=config.cache,
             load_dirpath=config.load_from,
-            save_dirpath=save_dirpath,
+            save_dirpath=save_dirpath if dist.is_main_process else "",
             copy_on_save=config.copy_on_save,
-            save_model=save_model,
+            save_model=save_model and dist.is_main_process,
+            cache_read_only=not dist.is_main_process,
         )
+
+    dist.barrier()
 
     if config.pipeline.lora is not None:
         load_from = ""
@@ -145,7 +161,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             torch.cuda.empty_cache()
 
     if config.skip_eval:
-        if not config.skip_gen:
+        if dist.is_main_process and not config.skip_gen:
             logger.info("* Running quantized Klein inference test")
             with torch.no_grad():
                 pipeline.transformer = model
@@ -172,7 +188,9 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             with open(config.output.get_running_job_path("results.json"), "w") as f:
                 json.dump(results, f, indent=2, sort_keys=True)
 
-    config.output.unlock()
+    dist.barrier()
+    if dist.is_main_process:
+        config.output.unlock()
     return pipeline
 
 
