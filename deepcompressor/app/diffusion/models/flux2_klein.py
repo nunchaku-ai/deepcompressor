@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Flux2 Klein diffusion model plugin."""
 
+from deepcompressor.backend.nunchaku.specs import FLUX2_EXPORT_SPEC
+
 from .base import DiffusionModelPlugin, model_plugin_registry
 
 
@@ -8,6 +10,7 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
     names = ("flux2-klein*",)
     family = "flux2"
     struct_kind = "flux2"
+    export_spec = FLUX2_EXPORT_SPEC
 
     _paths = {
         "flux2-klein": "black-forest-labs/FLUX.2-klein-base-4B",

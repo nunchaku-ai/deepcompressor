@@ -4,6 +4,8 @@
 import os
 from pathlib import Path
 
+from deepcompressor.backend.nunchaku.specs import FLUX1_EXPORT_SPEC
+
 from .base import DiffusionModelPlugin, model_plugin_registry
 
 
@@ -40,6 +42,7 @@ class FluxPlugin(DiffusionModelPlugin):
     names = ("flux.1-*",)
     family = "flux"
     struct_kind = "flux"
+    export_spec = FLUX1_EXPORT_SPEC
 
     _paths = {
         "flux.1-dev": "black-forest-labs/FLUX.1-dev",

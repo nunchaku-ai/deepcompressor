@@ -7,6 +7,7 @@ import safetensors.torch
 import torch
 import tqdm
 
+from deepcompressor.backend.nunchaku.specs import FLUX1_EXPORT_SPEC, FLUX2_EXPORT_SPEC, OutputPolicy
 from deepcompressor.backend.nunchaku.utils import convert_to_nunchaku_w4x4y16_linear_weight, convert_to_nunchaku_w4x16_linear_weight
 
 
@@ -21,6 +22,7 @@ def convert_to_nunchaku_w4x4y16_linear_state_dict(
     float_point: bool = False,
     subscale: torch.Tensor | None = None,
     nunchaku_flux2_smooth_key_compat: bool = False,
+    output_policy: OutputPolicy | None = None,
 ) -> dict[str, torch.Tensor]:
     if weight.ndim > 2:  # pointwise conv
         assert weight.numel() == weight.shape[0] * weight.shape[1]
@@ -68,18 +70,14 @@ def convert_to_nunchaku_w4x4y16_linear_state_dict(
         state_dict[subscale_key] = subscale
     if emit_bias_key:
         state_dict["bias"] = bias
-    # Nunchaku Flux2 loader renames ".smooth" -> ".smooth_factor" for legacy checkpoints. A naive
-    # replace() also matches the ".smooth" inside ".smooth_factor", corrupting keys already emitted
-    # as smooth_factor / smooth_factor_orig. Emit "smooth" / "smooth_orig" so post-rename keys match.
-    if nunchaku_flux2_smooth_key_compat:
-        state_dict["smooth_orig"] = smooth
-        state_dict["smooth"] = torch.ones_like(smooth) if smooth_fused else smooth.clone()
-    else:
-        state_dict["smooth_factor_orig"] = smooth
-        state_dict["smooth_factor"] = torch.ones_like(smooth) if smooth_fused else smooth.clone()
+    if output_policy is None:
+        export_spec = FLUX2_EXPORT_SPEC if nunchaku_flux2_smooth_key_compat else FLUX1_EXPORT_SPEC
+        output_policy = export_spec.output_policy
+    state_dict[output_policy.smooth_orig_key] = smooth
+    state_dict[output_policy.smooth_key] = torch.ones_like(smooth) if smooth_fused else smooth.clone()
     if lora is not None:
-        state_dict["proj_down"] = lora[0]
-        state_dict["proj_up"] = lora[1]
+        state_dict[output_policy.lora_down_key] = lora[0]
+        state_dict[output_policy.lora_up_key] = lora[1]
     return state_dict
 
 
@@ -208,28 +206,20 @@ def convert_to_nunchaku_transformer_block_state_dict(
                 print(f"  - Copying {block_name} biases of {candidate_local_names} as {converted_local_name}.bias")
                 converted[f"{converted_local_name}.bias"] = bias.clone().cpu()
             continue
-        if convert_map[converted_local_name] == "adanorm_single":
+        converter_kind = convert_map[converted_local_name]
+        adanorm_converters = {
+            "adanorm_single": convert_to_nunchaku_w4x16_adanorm_single_state_dict,
+            "adanorm_zero": convert_to_nunchaku_w4x16_adanorm_zero_state_dict,
+            "adanorm_mod": convert_to_nunchaku_w4x16_adanorm_mod_state_dict,
+        }
+        if converter_kind in adanorm_converters:
             print(f"  - Converting {block_name} weights of {candidate_local_names} to {converted_local_name}.")
             update_state_dict(
                 converted,
-                convert_to_nunchaku_w4x16_adanorm_single_state_dict(weight=weight, scale=scale, bias=bias),
+                adanorm_converters[converter_kind](weight=weight, scale=scale, bias=bias),
                 prefix=converted_local_name,
             )
-        elif convert_map[converted_local_name] == "adanorm_zero":
-            print(f"  - Converting {block_name} weights of {candidate_local_names} to {converted_local_name}.")
-            update_state_dict(
-                converted,
-                convert_to_nunchaku_w4x16_adanorm_zero_state_dict(weight=weight, scale=scale, bias=bias),
-                prefix=converted_local_name,
-            )
-        elif convert_map[converted_local_name] == "adanorm_mod":
-            print(f"  - Converting {block_name} weights of {candidate_local_names} to {converted_local_name}.")
-            update_state_dict(
-                converted,
-                convert_to_nunchaku_w4x16_adanorm_mod_state_dict(weight=weight, scale=scale, bias=bias),
-                prefix=converted_local_name,
-            )
-        elif convert_map[converted_local_name] == "linear":
+        elif converter_kind == "linear":
             smooth_fused = "out_proj" in converted_local_name and smooth_dict.get("proj.fuse_when_possible", True)
             # Try to find shift key - handle cases like "img_mlp.net.2.linear.weight" where shift is at "img_mlp.net.2.shift"
             shift_list = []
@@ -265,7 +255,7 @@ def convert_to_nunchaku_transformer_block_state_dict(
                 prefix=converted_local_name,
             )
         else:
-            raise NotImplementedError(f"Conversion of {convert_map[converted_local_name]} is not implemented.")
+            raise NotImplementedError(f"Conversion of {converter_kind} is not implemented.")
     return converted
 
 
@@ -991,22 +981,19 @@ if __name__ == "__main__":
     smooth_dict = torch.load(smooth_dict_path, map_location=map_location) if os.path.exists(smooth_dict_path) else {}
     branch_dict = torch.load(branch_dict_path, map_location=map_location) if os.path.exists(branch_dict_path) else {}
 
-    # Select conversion function based on model type
-    if model_type == "boogu":
-        convert_fn = convert_to_nunchaku_boogu_state_dicts
-        convert_extra = {}
-    elif model_type == "qwenimage":
-        convert_fn = convert_to_nunchaku_qwenimage_state_dicts
-        convert_extra: dict = {}
-    elif model_type == "wan2":
-        convert_fn = convert_to_nunchaku_wan2_state_dicts
-        convert_extra = {}
-    elif model_type == "flux2":
-        convert_fn = convert_to_nunchaku_flux_state_dicts
-        convert_extra = {"nunchaku_flux2_smooth_key_compat": not args.no_flux2_smooth_compat}
-    else:
-        convert_fn = convert_to_nunchaku_flux_state_dicts
-        convert_extra = {}
+    converters = {
+        "boogu": convert_to_nunchaku_boogu_state_dicts,
+        "qwenimage": convert_to_nunchaku_qwenimage_state_dicts,
+        "wan2": convert_to_nunchaku_wan2_state_dicts,
+        "flux2": convert_to_nunchaku_flux_state_dicts,
+        "flux": convert_to_nunchaku_flux_state_dicts,
+    }
+    convert_fn = converters[model_type]
+    convert_extra = (
+        {"nunchaku_flux2_smooth_key_compat": not args.no_flux2_smooth_compat}
+        if model_type == "flux2"
+        else {}
+    )
 
     converted_state_dict, other_state_dict = convert_fn(
         state_dict=state_dict,
