@@ -1,0 +1,198 @@
+# -*- coding: utf-8 -*-
+"""Apply serialized graph transformations to module ownership paths."""
+
+import typing as tp
+
+import torch
+import torch.nn as nn
+
+from deepcompressor.nn.patch.linear import (
+    ConcatLinear,
+    FusedQKVLinear,
+    FusedSwiGLUFeedForward,
+    ShiftedLinear,
+    SplitOutputLinear,
+)
+
+from .spec import GraphTrace, GraphTransform, GraphTransformSpec
+
+__all__ = ["apply_graph_transforms", "assert_transform_equivalent", "resolve_owner_path"]
+
+
+def _get_child(owner: tp.Any, name: str) -> tp.Any:
+    if isinstance(owner, (list, tuple, nn.ModuleList)) and name.isdigit():
+        return owner[int(name)]
+    if isinstance(owner, dict):
+        return owner[name]
+    return getattr(owner, name)
+
+
+def _set_child(owner: tp.Any, name: str, value: tp.Any) -> None:
+    if isinstance(owner, (list, nn.ModuleList)) and name.isdigit():
+        owner[int(name)] = value
+    elif isinstance(owner, dict):
+        owner[name] = value
+    else:
+        setattr(owner, name, value)
+
+
+def _delete_child(owner: tp.Any, name: str) -> None:
+    if isinstance(owner, dict):
+        del owner[name]
+    else:
+        delattr(owner, name)
+
+
+def resolve_owner_path(root: tp.Any, path: str) -> tp.Any:
+    value = root
+    for name in filter(None, path.split(".")):
+        value = _get_child(value, name)
+    return value
+
+
+def _resolve_parent(root: tp.Any, path: str) -> tuple[tp.Any, str]:
+    if not path:
+        raise ValueError("cannot replace the root module without an owner path")
+    parent_path, _, name = path.rpartition(".")
+    return resolve_owner_path(root, parent_path), name
+
+
+def _apply_fuse_qkv(model: nn.Module, transform: GraphTransform) -> None:
+    target_parent, target_name = _resolve_parent(model, transform.target)
+    if hasattr(target_parent, target_name):
+        existing = getattr(target_parent, target_name)
+        if isinstance(existing, FusedQKVLinear):
+            return
+        raise RuntimeError(f"graph transform target already exists: {transform.target}")
+    linears = [resolve_owner_path(model, path) for path in transform.sources]
+    if not all(isinstance(linear, nn.Linear) for linear in linears):
+        raise TypeError(f"fuse_qkv sources must be Linear modules: {transform.sources}")
+    _set_child(target_parent, target_name, FusedQKVLinear.from_linears(linears))
+    if transform.parameters.get("remove_sources", False):
+        for path in transform.sources:
+            source_parent, source_name = _resolve_parent(model, path)
+            _delete_child(source_parent, source_name)
+
+
+def _swiglu_down_path(transform: GraphTransform) -> str:
+    if "down" in transform.parameters:
+        return str(transform.parameters["down"])
+    first = transform.sources[0]
+    parent, _, name = first.rpartition(".")
+    names = {path.rpartition(".")[-1] for path in transform.sources}
+    if {"linear_1", "linear_3"}.issubset(names):
+        down_name = "linear_2"
+    elif {"gate_proj", "up_proj"}.issubset(names):
+        down_name = "down_proj"
+    elif {"w1", "w3"}.issubset(names):
+        down_name = "w2"
+    else:
+        raise ValueError(f"cannot infer SwiGLU down projection from {transform.sources}")
+    return f"{parent}.{down_name}" if parent else down_name
+
+
+def _apply_fuse_swiglu(model: nn.Module, transform: GraphTransform) -> None:
+    owner = resolve_owner_path(model, transform.target)
+    projections = [resolve_owner_path(model, path) for path in transform.sources]
+    down = resolve_owner_path(model, _swiglu_down_path(transform))
+    activation_name = str(transform.parameters.get("activation", "activation"))
+    activation = getattr(owner, activation_name, None)
+    if activation is None:
+        activation = getattr(owner, "act_fn", None)
+    if not all(isinstance(module, nn.Linear) for module in (*projections, down)) or activation is None:
+        raise TypeError(f"invalid SwiGLU transform at {transform.target}")
+    fused = FusedSwiGLUFeedForward(projections[0], down, projections[1], activation)
+    parent, name = _resolve_parent(model, transform.target)
+    _set_child(parent, name, fused)
+
+
+def _apply_transform(model: nn.Module, transform: GraphTransform) -> None:
+    if transform.kind == "fuse_qkv":
+        _apply_fuse_qkv(model, transform)
+        return
+    if transform.kind == "fuse_swiglu":
+        _apply_fuse_swiglu(model, transform)
+        return
+    parent, name = _resolve_parent(model, transform.target)
+    module = _get_child(parent, name)
+    if transform.kind == "split_input":
+        if isinstance(module, ConcatLinear):
+            return
+        if not isinstance(module, nn.Linear):
+            raise TypeError(f"split_input target must be Linear: {transform.target}")
+        replacement = ConcatLinear.from_linear(module, list(transform.parameters["widths"])[:-1])
+    elif transform.kind == "split_output":
+        if isinstance(module, SplitOutputLinear):
+            return
+        if not isinstance(module, nn.Linear):
+            raise TypeError(f"split_output target must be Linear: {transform.target}")
+        replacement = SplitOutputLinear.from_linear(module, list(transform.parameters["widths"])[:-1])
+    elif transform.kind == "shift_unsigned":
+        if isinstance(module, ShiftedLinear):
+            return
+        if not isinstance(module, nn.Linear):
+            raise TypeError(f"shift_unsigned target must be Linear: {transform.target}")
+        replacement = ShiftedLinear.from_linear(module, transform.parameters["shift"])
+    else:
+        raise ValueError(f"unknown graph transform kind: {transform.kind}")
+    _set_child(parent, name, replacement)
+
+
+def apply_graph_transforms(
+    model: nn.Module,
+    spec: GraphTransformSpec,
+    *,
+    trace: GraphTrace | None = None,
+    kinds: tp.Container[str] | None = None,
+) -> tuple[GraphTransform, ...]:
+    if trace is not None:
+        spec.validate_trace(trace)
+    applied = []
+    for transform in spec.transforms:
+        if kinds is not None and transform.kind not in kinds:
+            continue
+        _apply_transform(model, transform)
+        applied.append(transform)
+    return tuple(applied)
+
+
+def _assert_tree_close(actual: tp.Any, expected: tp.Any, *, rtol: float, atol: float) -> None:
+    if isinstance(actual, torch.Tensor):
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    elif isinstance(actual, dict):
+        if actual.keys() != expected.keys():
+            raise AssertionError(f"output keys differ: {actual.keys()} != {expected.keys()}")
+        for key in actual:
+            _assert_tree_close(actual[key], expected[key], rtol=rtol, atol=atol)
+    elif isinstance(actual, (list, tuple)):
+        if len(actual) != len(expected):
+            raise AssertionError(f"output lengths differ: {len(actual)} != {len(expected)}")
+        for actual_item, expected_item in zip(actual, expected, strict=True):
+            _assert_tree_close(actual_item, expected_item, rtol=rtol, atol=atol)
+    elif actual != expected:
+        raise AssertionError(f"outputs differ: {actual!r} != {expected!r}")
+
+
+def assert_transform_equivalent(
+    model: nn.Module,
+    spec: GraphTransformSpec,
+    *args: tp.Any,
+    trace: GraphTrace | None = None,
+    kinds: tp.Container[str] | None = None,
+    rtol: float = 1e-5,
+    atol: float = 1e-6,
+    **kwargs: tp.Any,
+) -> tuple[GraphTransform, ...]:
+    """Apply a spec in place and assert an equivalent forward on the same inputs."""
+    cpu_rng_state = torch.random.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    with torch.inference_mode():
+        expected = model(*args, **kwargs)
+    torch.random.set_rng_state(cpu_rng_state)
+    if cuda_rng_state is not None:
+        torch.cuda.set_rng_state_all(cuda_rng_state)
+    applied = apply_graph_transforms(model, spec, trace=trace, kinds=kinds)
+    with torch.inference_mode():
+        actual = model(*args, **kwargs)
+    _assert_tree_close(actual, expected, rtol=rtol, atol=atol)
+    return applied

@@ -57,6 +57,10 @@ class DiffusionPtqRunConfig:
             Directory path to save the model checkpoint.
         copy_on_save (`bool`, *optional*, defaults to `False`):
             Whether to copy the quantization cache on save.
+        graph_spec (`str`, *optional*, defaults to `""`):
+            Path to a validated graph transform specification.
+        refresh_graph_spec (`bool`, *optional*, defaults to `False`):
+            Whether to probe the current model and overwrite the graph transform specification.
     """
 
     cache: DiffusionPtqCacheConfig | None
@@ -72,6 +76,8 @@ class DiffusionPtqRunConfig:
     load_from: str = ""
     save_model: str = ""
     copy_on_save: bool = False
+    graph_spec: str = ""
+    refresh_graph_spec: bool = False
 
     def __post_init__(self):
         # region set text encoder quanatization scale default dtype

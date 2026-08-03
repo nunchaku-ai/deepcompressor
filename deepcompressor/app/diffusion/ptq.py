@@ -32,8 +32,38 @@ from deepcompressor.app.diffusion.quant import (
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
+from deepcompressor.graph.workflow import prepare_graph_transforms
+from deepcompressor.utils.common import tree_map
 
 __all__ = ["ptq"]
+
+
+def _apply_configured_graph_transforms(
+    model: torch.nn.Module,
+    config: DiffusionPtqRunConfig,
+) -> None:
+    if not (config.graph_spec or config.refresh_graph_spec):
+        return
+    dataset = config.quant.calib.build_dataset()
+    if not dataset:
+        raise RuntimeError("graph probing requires at least one calibration sample")
+    sample = dataset[0]
+    device = next(model.parameters()).device
+
+    def move_to_model_device(value):
+        return value.to(device=device) if isinstance(value, torch.Tensor) else value
+
+    input_args = tree_map(move_to_model_device, sample.get("input_args", ()))
+    input_kwargs = tree_map(move_to_model_device, sample.get("input_kwargs", {}))
+    spec_path = config.graph_spec or os.path.join("configs", "graph", f"{config.pipeline.name}.graph.yaml")
+    prepare_graph_transforms(
+        model,
+        *input_args,
+        spec_path=spec_path,
+        refresh=config.refresh_graph_spec,
+        probe_config={"pipeline": config.pipeline.name},
+        **input_kwargs,
+    )
 
 
 def ptq(  # noqa: C901
@@ -333,8 +363,14 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("=== Start Evaluating ===")
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
-    pipeline = config.pipeline.build(device=dist.device if dist.is_distributed else config.pipeline.device)
+    use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec)
+    pipeline = config.pipeline.build(
+        device=dist.device if dist.is_distributed else config.pipeline.device,
+        apply_patches=not use_graph_transform,
+    )
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
+        raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+        _apply_configured_graph_transforms(raw_model, config)
         model = DiffusionModelStruct.construct(pipeline)
         print(model.config)
         tools.logging.Formatter.indent_dec()

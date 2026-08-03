@@ -152,7 +152,11 @@ class DiffusionPipelineConfig:
             self.task = "image-to-image"
 
     def build(
-        self, *, dtype: str | torch.dtype | None = None, device: str | torch.device | None = None
+        self,
+        *,
+        dtype: str | torch.dtype | None = None,
+        device: str | torch.device | None = None,
+        apply_patches: bool = True,
     ) -> DiffusionPipeline:
         """Build the diffusion pipeline.
 
@@ -170,9 +174,24 @@ class DiffusionPipelineConfig:
             dtype = self.dtype
         if device is None:
             device = self.device
-        _factory = self._pipeline_factories.get(self.name, self._default_build)
-        return _factory(
-            name=self.name, path=self.path, dtype=dtype, device=device, shift_activations=self.shift_activations
+        _factory = self._pipeline_factories.get(self.name)
+        if _factory is not None:
+            if not apply_patches:
+                raise ValueError(f"Pipeline factory {self.name} does not support apply_patches=False")
+            return _factory(
+                name=self.name,
+                path=self.path,
+                dtype=dtype,
+                device=device,
+                shift_activations=self.shift_activations,
+            )
+        return self._default_build(
+            name=self.name,
+            path=self.path,
+            dtype=dtype,
+            device=device,
+            shift_activations=self.shift_activations,
+            apply_patches=apply_patches,
         )
 
     def extract_text_encoders(
@@ -374,7 +393,12 @@ class DiffusionPipelineConfig:
 
     @staticmethod
     def _default_build(
-        name: str, path: str, dtype: str | torch.dtype, device: str | torch.device, shift_activations: bool
+        name: str,
+        path: str,
+        dtype: str | torch.dtype,
+        device: str | torch.device,
+        shift_activations: bool,
+        apply_patches: bool = True,
     ) -> DiffusionPipeline:
         if not path:
             if name == "sdxl":
@@ -523,7 +547,7 @@ class DiffusionPipelineConfig:
         pipeline = pipeline.to(device)
         print(f"[pipeline] moved {name} to {device}", flush=True)
         model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
-        if name != "flux.1-kontext-dev":
+        if apply_patches and name != "flux.1-kontext-dev":
             print(f"[pipeline] patch fused linear for {name}", flush=True)
             replace_fused_linear_with_concat_linear(model)
             print(f"[pipeline] patch up block conv for {name}", flush=True)
