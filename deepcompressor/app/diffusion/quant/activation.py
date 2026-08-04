@@ -79,16 +79,14 @@ def quantize_diffusion_block_activations(  # noqa: C901
     used_modules: set[nn.Module] = set()
     for module_key, module_name, module, parent, field_name in layer.named_key_modules():
         modules, orig_struct_wgts = None, {}
-        # Special handling for WanAttention cross-attention
-        from ..nn.struct import WanAttentionStruct
-        is_wan_cross_attn = isinstance(parent, WanAttentionStruct) and parent.is_cross_attn()
+        has_split_kv_inputs = parent.has_separate_kv_group() and parent.is_cross_attn()
 
         if field_name in ("v_proj", "add_q_proj", "add_v_proj"):
-            # v_proj is handled with k_proj for WanAttention cross-attention
+            # v_proj is handled with k_proj for split-kv-input attention
             continue
         if field_name == "k_proj":
-            # For WanAttention cross-attention, k_proj needs special handling
-            if is_wan_cross_attn:
+            # For split-kv-input attention, k_proj needs special handling
+            if has_split_kv_inputs:
                 # Will be handled below
                 pass
             else:
@@ -106,8 +104,8 @@ def quantize_diffusion_block_activations(  # noqa: C901
                 if field_name == "q_proj":
                     assert isinstance(parent, DiffusionAttentionStruct)
                     assert module_name == parent.q_proj_name
-                    # For WanAttention cross-attention, Q is processed alone
-                    if is_wan_cross_attn:
+                    # For split-kv-input attention, Q is processed alone
+                    if has_split_kv_inputs:
                         modules, module_names = [parent.q_proj], [parent.q_proj_name]
                     else:
                         modules, module_names = parent.qkv_proj, parent.qkv_proj_names
@@ -115,8 +113,8 @@ def quantize_diffusion_block_activations(  # noqa: C901
                         modules.append(grandparent.ffn_struct.up_proj)
                         module_names.append(grandparent.ffn_struct.up_proj_name)
                 elif field_name == "k_proj":
-                    # WanAttention cross-attention: K/V share encoder_hidden_states input
-                    assert is_wan_cross_attn
+                    # split-kv-input attention: K/V share encoder_hidden_states input
+                    assert has_split_kv_inputs
                     assert isinstance(parent, DiffusionAttentionStruct)
                     assert module_name == parent.k_proj_name
                     modules, module_names = [parent.k_proj, parent.v_proj], [parent.k_proj_name, parent.v_proj_name]
@@ -144,14 +142,14 @@ def quantize_diffusion_block_activations(  # noqa: C901
                     }
                 if field_name == "q_proj":
                     assert module_name == parent.q_proj_name
-                    # For WanAttention cross-attention, Q is processed alone
-                    if is_wan_cross_attn:
+                    # For split-kv-input attention, Q is processed alone
+                    if has_split_kv_inputs:
                         modules, module_names = [parent.q_proj], [parent.q_proj_name]
                     else:
                         modules, module_names = parent.qkv_proj, parent.qkv_proj_names
                 elif field_name == "k_proj":
-                    # WanAttention cross-attention: K/V share encoder_hidden_states input
-                    assert is_wan_cross_attn
+                    # split-kv-input attention: K/V share encoder_hidden_states input
+                    assert has_split_kv_inputs
                     assert module_name == parent.k_proj_name
                     modules, module_names = [parent.k_proj, parent.v_proj], [parent.k_proj_name, parent.v_proj_name]
                 else:

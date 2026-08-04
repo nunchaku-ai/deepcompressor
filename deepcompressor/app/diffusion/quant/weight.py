@@ -14,7 +14,6 @@ from deepcompressor.nn.patch.lowrank import LowRankBranch
 from deepcompressor.utils import tools
 
 from ..nn.struct import (
-    BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
     DiffusionBlockStruct,
     DiffusionModelStruct,
@@ -81,10 +80,9 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                     else:
                         continue
                 elif parent.is_cross_attn():
-                    # For WanAttention cross-attention: Q uses hidden_states, K/V use encoder_hidden_states
+                    # For split-kv-input attention: Q uses hidden_states, K/V use encoder_hidden_states
                     # Q should be handled separately, K/V should be grouped together
-                    from ..nn.struct import WanAttentionStruct
-                    if isinstance(parent, WanAttentionStruct):
+                    if parent.has_separate_kv_group():
                         if field_name == "q_proj":
                             # Q proj handles hidden_states input, process alone
                             pass  # modules = [module], module_names = [module_name]
@@ -107,22 +105,22 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                 else:
                     assert parent.is_joint_attn()
                     if field_name == "q_proj":
-                        # For WanAttention cross-attention, qkv_proj is empty (different input sources)
+                        # For split-kv-input attention, qkv_proj is empty (different input sources)
                         # In this case, just process q_proj individually
                         if len(parent.qkv_proj) == 0:
-                            # WanAttention cross-attention: keep q_proj alone
+                            # split-kv-input attention: keep q_proj alone
                             pass  # modules and module_names already set to [module], [module_name]
                         else:
                             # Standard joint attention: group qkv together
                             modules, module_names = parent.qkv_proj, parent.qkv_proj_names
                     elif field_name == "add_k_proj" or field_name == "internal_add_k_proj":
-                        # Handle both standard add_k_proj and WanAttention's internal_add_k_proj
+                        # Handle both standard add_k_proj and the struct's internal_add_k_proj
                         modules, module_names = parent.add_qkv_proj, parent.add_qkv_proj_names
                     elif field_name == "k_proj":
-                        # For WanAttention cross-attention, k/v should be grouped together
-                        # Check if this is WanAttention with separate k/v handling
+                        # For split-kv-input attention, k/v should be grouped together
+                        # Check for separate k/v handling
                         if len(parent.qkv_proj) == 0 and parent.k_proj is not None and parent.v_proj is not None:
-                            # WanAttention cross-attention: group k and v together
+                            # split-kv-input attention: group k and v together
                             modules = [parent.k_proj, parent.v_proj]
                             module_names = [parent.k_proj_name, parent.v_proj_name]
                         else:
@@ -134,7 +132,7 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                         continue
         if field_name.endswith(("q_proj", "k_proj")):
             assert isinstance(parent, DiffusionAttentionStruct)
-            if isinstance(parent, BooguDoubleStreamAttentionStruct):
+            if parent.processor_owned_projections:
                 eval_module, eval_name, eval_kwargs = module, input_cache_name, None
             elif parent.parent.parallel and parent.idx == 0:
                 eval_module = parent.parent.module
@@ -145,7 +143,7 @@ def calibrate_diffusion_block_low_rank_branch(  # noqa: C901
                 eval_name = parent.name
                 eval_kwargs = parent.filter_kwargs(layer_kwargs)
             if (
-                not isinstance(parent, BooguDoubleStreamAttentionStruct)
+                not parent.processor_owned_projections
                 and parent.is_joint_attn()
                 and "add_" in field_name
             ):
@@ -244,7 +242,7 @@ def update_diffusion_block_weight_quantizer_state_dict(
         input_cache_name = _get_input_cache_name(module_name, parent, field_name)
         if field_name.endswith(("q_proj", "k_proj")):
             assert isinstance(parent, DiffusionAttentionStruct)
-            if isinstance(parent, BooguDoubleStreamAttentionStruct):
+            if parent.processor_owned_projections:
                 eval_module, eval_name, eval_kwargs = module, input_cache_name, None
             elif parent.parent.parallel and parent.idx == 0:
                 eval_module = parent.parent.module
@@ -255,7 +253,7 @@ def update_diffusion_block_weight_quantizer_state_dict(
                 eval_name = parent.name
                 eval_kwargs = parent.filter_kwargs(layer_kwargs)
             if (
-                not isinstance(parent, BooguDoubleStreamAttentionStruct)
+                not parent.processor_owned_projections
                 and parent.is_joint_attn()
                 and "add_" in field_name
             ):

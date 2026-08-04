@@ -11,6 +11,10 @@ eval:
   protocol: dmd{num_steps}-g{guidance_scale}
 quant:
   layers:
+  - {match: "role:resblock_shortcut", tier: w4a4, smooth: false, svd: false}
+  - {match: "role:resblock_time_proj", tier: w4a4, smooth: false, svd: false}
+  - {match: "role:down_sample", tier: w4a4, smooth: false, svd: false}
+  - {match: "role:up_sample", tier: w4a4, smooth: false, svd: false}
   - {match: "re:transformer_(add_)?norm", tier: bf16}
   - {match: "role:transformer_mod", tier: bf16}
   - {match: "role:transformer_proj_in", tier: w4a4, smooth: false, svd: false}

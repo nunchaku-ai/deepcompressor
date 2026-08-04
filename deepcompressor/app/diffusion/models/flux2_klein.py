@@ -1,9 +1,96 @@
 # -*- coding: utf-8 -*-
 """Flux2 Klein diffusion model plugin."""
 
-from deepcompressor.backend.nunchaku.specs import FLUX2_EXPORT_SPEC
+import dataclasses
+import typing as tp
+from dataclasses import dataclass, field
 
-from .base import DiffusionModelPlugin, model_plugin_registry
+import torch.nn as nn
+
+from deepcompressor.backend.nunchaku.specs import FLUX2_EXPORT_SPEC
+from deepcompressor.nn.struct.base import BaseModuleStruct
+from deepcompressor.utils.common import join_name
+
+from ..nn.struct import DiffusionModuleStruct, DualBlockDiTStruct
+from .base import (
+    AttentionStructLayout,
+    DiffusionModelPlugin,
+    FeedForwardStructLayout,
+    TransformerBlockStructLayout,
+    model_plugin_registry,
+)
+
+
+@dataclass(kw_only=True)
+class Flux2Struct(DualBlockDiTStruct):
+    """Flux2 Klein hoists the per-block modulation layers up to the model level."""
+
+    module: nn.Module = field(repr=False, kw_only=False)
+    modulation_modules: list[nn.Module] = field(repr=False, default_factory=list)
+    modulation_rnames: list[str] = field(repr=False, default_factory=list)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.modulation_names = [join_name(self.name, rn) for rn in self.modulation_rnames]
+        for idx, (mod_module, mod_rname) in enumerate(
+            zip(self.modulation_modules, self.modulation_rnames, strict=True)
+        ):
+            mod_name = self.modulation_names[idx]
+            self.pre_module_structs.setdefault(
+                mod_name,
+                DiffusionModuleStruct(
+                    module=mod_module,
+                    parent=self,
+                    fname="modulation",
+                    rname=mod_rname,
+                    rkey=self.time_embed_rkey,
+                    idx=idx,
+                ),
+            )
+
+    @staticmethod
+    def _default_construct(
+        module: tp.Any,
+        /,
+        parent: tp.Optional[BaseModuleStruct] = None,
+        fname: str = "",
+        rname: str = "",
+        rkey: str = "",
+        idx: int = 0,
+        **kwargs,
+    ) -> "Flux2Struct":
+        return Flux2Struct(
+            module=module,
+            parent=parent,
+            fname=fname,
+            idx=idx,
+            rname=rname,
+            rkey=rkey,
+            input_embed=module.x_embedder,
+            input_embed_rname="x_embedder",
+            time_embed=module.time_guidance_embed,
+            time_embed_rname="time_guidance_embed",
+            text_embed=module.context_embedder,
+            text_embed_rname="context_embedder",
+            transformer_blocks=module.transformer_blocks,
+            transformer_blocks_rname="transformer_blocks",
+            single_transformer_blocks=module.single_transformer_blocks,
+            single_transformer_blocks_rname="single_transformer_blocks",
+            norm_out=module.norm_out,
+            norm_out_rname="norm_out",
+            proj_out=module.proj_out,
+            proj_out_rname="proj_out",
+            modulation_modules=[
+                module.double_stream_modulation_img,
+                module.double_stream_modulation_txt,
+                module.single_stream_modulation,
+            ],
+            modulation_rnames=[
+                "double_stream_modulation_img",
+                "double_stream_modulation_txt",
+                "single_stream_modulation",
+            ],
+        )
 
 
 class Flux2KleinPlugin(DiffusionModelPlugin):
@@ -14,7 +101,6 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
         "flux2-klein-9b-distilled",
     )
     family = "flux2"
-    struct_kind = "flux2"
     automatic_graph_transforms = True
     export_spec = FLUX2_EXPORT_SPEC
 
@@ -75,6 +161,165 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
         )
 
         return (Flux2TransformerBlock, Flux2SingleTransformerBlock)
+
+    def attention_types(self):
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2Attention,
+            Flux2ParallelSelfAttention,
+        )
+
+        return (Flux2Attention, Flux2ParallelSelfAttention)
+
+    def feed_forward_types(self):
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2FeedForward,
+            Flux2SingleTransformerBlock,
+        )
+
+        return (Flux2FeedForward, Flux2SingleTransformerBlock)
+
+    def struct_classes(self):
+        return (Flux2Struct,)
+
+    def struct_factory(self, kind):
+        if kind == "model":
+            return Flux2Struct._default_construct
+        return None
+
+    def attention_layout(self, module, *, parent=None):
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2ParallelSelfAttention,
+            Flux2SingleTransformerBlock,
+        )
+
+        from deepcompressor.nn.patch.linear import ConcatLinear, SplitOutputLinear
+
+        if isinstance(module, Flux2ParallelSelfAttention):
+            # The single-stream block computes QKV and the MLP input in one split projection,
+            # and folds the attention output back through the first half of ``to_out``.
+            if not isinstance(module.to_qkv_mlp_proj, SplitOutputLinear):
+                raise TypeError("Flux2 parallel self-attention input projection must be a SplitOutputLinear")
+            linears = module.to_qkv_mlp_proj.linears
+            layout = AttentionStructLayout(
+                q_proj=linears[0],
+                q_proj_rname="to_qkv_mlp_proj.linears.0",
+                k_proj=linears[1],
+                k_proj_rname="to_qkv_mlp_proj.linears.1",
+                v_proj=linears[2],
+                v_proj_rname="to_qkv_mlp_proj.linears.2",
+                with_rope=True,
+            )
+        else:
+            layout = super().attention_layout(module, parent=parent)
+            if layout is None:
+                return None
+            layout = dataclasses.replace(layout, with_rope=True)
+        if layout.o_proj is not None:
+            return layout
+        if parent is None or not isinstance(parent.module, Flux2SingleTransformerBlock):
+            return layout
+        to_out = parent.module.attn.to_out
+        if not isinstance(to_out, ConcatLinear) or len(to_out.linears) != 2:
+            raise TypeError("Flux2 single-stream to_out must be a two-way ConcatLinear")
+        return dataclasses.replace(
+            layout, o_proj=to_out.linears[0], o_proj_rname=".attn.to_out.linears.0"
+        )
+
+    def transformer_block_layout(self, module):
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2SingleTransformerBlock,
+            Flux2TransformerBlock,
+        )
+
+        if isinstance(module, Flux2SingleTransformerBlock):
+            return TransformerBlockStructLayout(
+                parallel=True,
+                norm_type="layer_norm",
+                add_norm_type="layer_norm",
+                pre_attn_norms=(module.norm,),
+                pre_attn_norm_rnames=("norm",),
+                attns=(module.attn,),
+                attn_rnames=("attn",),
+                pre_attn_add_norms=(),
+                pre_attn_add_norm_rnames=(),
+                pre_ffn_norm=module.norm,
+                pre_ffn_norm_rname="norm",
+                ffn=module,
+                ffn_rname="",
+            )
+        if isinstance(module, Flux2TransformerBlock):
+            return TransformerBlockStructLayout(
+                parallel=False,
+                norm_type="layer_norm",
+                add_norm_type="layer_norm",
+                pre_attn_norms=(module.norm1,),
+                pre_attn_norm_rnames=("norm1",),
+                attns=(module.attn,),
+                attn_rnames=("attn",),
+                pre_attn_add_norms=(module.norm1_context,),
+                pre_attn_add_norm_rnames=("norm1_context",),
+                pre_ffn_norm=module.norm2,
+                pre_ffn_norm_rname="norm2",
+                ffn=module.ff,
+                ffn_rname="ff",
+                pre_add_ffn_norm=module.norm2_context,
+                pre_add_ffn_norm_rname="norm2_context",
+                add_ffn=module.ff_context,
+                add_ffn_rname="ff_context",
+            )
+        return None
+
+    def feed_forward_layout(self, module):
+        import torch.nn as nn
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2FeedForward,
+            Flux2SingleTransformerBlock,
+        )
+
+        from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear, SplitOutputLinear
+
+        if isinstance(module, Flux2FeedForward):
+            up_proj = module.linear_in
+            up_projs = tuple(up_proj.linears) if isinstance(up_proj, SplitOutputLinear) else (up_proj,)
+            up_rnames = (
+                tuple(f"linear_in.linears.{index}" for index in range(len(up_projs)))
+                if isinstance(up_proj, SplitOutputLinear)
+                else ("linear_in",)
+            )
+            return FeedForwardStructLayout(
+                module=module,
+                up_projs=up_projs,
+                up_proj_rnames=up_rnames,
+                down_proj=module.linear_out,
+                down_proj_rname="linear_out",
+                act_type="swish_glu",
+            )
+        if not isinstance(module, Flux2SingleTransformerBlock):
+            return super().feed_forward_layout(module)
+        psa = module.attn
+        if not isinstance(psa.to_qkv_mlp_proj, SplitOutputLinear) or len(psa.to_qkv_mlp_proj.linears) != 4:
+            raise TypeError("Flux2 single-stream input projection must be a four-way SplitOutputLinear")
+        if not isinstance(psa.to_out, ConcatLinear) or len(psa.to_out.linears) != 2:
+            raise TypeError("Flux2 single-stream output projection must be a two-way ConcatLinear")
+        layer_2 = psa.to_out.linears[1]
+        if isinstance(layer_2, ShiftedLinear):
+            down_proj = layer_2.linear
+            down_rname = "attn.to_out.linears.1.linear"
+            act_type = "swish_glu_shifted"
+        else:
+            down_proj = layer_2
+            down_rname = "attn.to_out.linears.1"
+            act_type = "swish_glu"
+        if not isinstance(down_proj, nn.Linear):
+            raise TypeError(f"Flux2 single-stream down projection must be Linear, got {type(down_proj)}")
+        return FeedForwardStructLayout(
+            module=nn.Sequential(psa.to_qkv_mlp_proj.linears[3], psa.mlp_act_fn, layer_2),
+            up_projs=(psa.to_qkv_mlp_proj.linears[3],),
+            up_proj_rnames=("attn.to_qkv_mlp_proj.linears.3",),
+            down_proj=down_proj,
+            down_proj_rname=down_rname,
+            act_type=act_type,
+        )
 
 
 model_plugin_registry.register(Flux2KleinPlugin)

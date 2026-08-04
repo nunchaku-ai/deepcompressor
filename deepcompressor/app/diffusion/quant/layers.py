@@ -67,6 +67,7 @@ class LayerQuantOverride:
 def _builtin_layer_overrides(body_tier: str = "w4a4") -> tuple[LayerQuantOverride, ...]:
     return (
         LayerQuantOverride(match="role:embed", tier="bf16"),
+        LayerQuantOverride(match="role:resblock_conv", tier="w4a4", smooth=False, svd=False),
         LayerQuantOverride(match="role:resblock_shortcut", tier="bf16"),
         LayerQuantOverride(match="role:resblock_time_proj", tier="bf16"),
         LayerQuantOverride(match="role:transformer_proj_in", tier="bf16"),

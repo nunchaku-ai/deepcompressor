@@ -1,12 +1,19 @@
 # -*- coding: utf-8 -*-
 """Flux.1 diffusion model plugin."""
 
+import dataclasses
 import os
 from pathlib import Path
 
 from deepcompressor.backend.nunchaku.specs import FLUX1_EXPORT_SPEC
 
-from .base import DiffusionModelPlugin, model_plugin_registry
+from .base import (
+    DiTModelStructLayout,
+    DiffusionModelPlugin,
+    FeedForwardStructLayout,
+    TransformerBlockStructLayout,
+    model_plugin_registry,
+)
 
 
 def _hf_cache_roots() -> list[Path]:
@@ -41,7 +48,6 @@ def resolve_local_hf_snapshot(model_id: str) -> Path | None:
 class FluxPlugin(DiffusionModelPlugin):
     names = ("flux.1-*",)
     family = "flux"
-    struct_kind = "flux"
     export_spec = FLUX1_EXPORT_SPEC
 
     _paths = {
@@ -150,6 +156,129 @@ class FluxPlugin(DiffusionModelPlugin):
         )
 
         return (FluxTransformerBlock, FluxSingleTransformerBlock)
+
+    def attention_types(self):
+        from diffusers.models.transformers.transformer_flux import FluxAttention
+
+        return (FluxAttention,)
+
+    def feed_forward_types(self):
+        from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
+
+        return (FluxSingleTransformerBlock,)
+
+    def dit_model_layout(self, module):
+        from diffusers.models import FluxTransformer2DModel
+
+        if not isinstance(module, FluxTransformer2DModel):
+            return None
+        return DiTModelStructLayout(
+            input_embed=module.x_embedder,
+            input_embed_rname="x_embedder",
+            time_embed=module.time_text_embed,
+            time_embed_rname="time_text_embed",
+            text_embed=module.context_embedder,
+            text_embed_rname="context_embedder",
+            transformer_blocks=module.transformer_blocks,
+            transformer_blocks_rname="transformer_blocks",
+            single_transformer_blocks=module.single_transformer_blocks,
+            single_transformer_blocks_rname="single_transformer_blocks",
+            norm_out=module.norm_out,
+            norm_out_rname="norm_out",
+            proj_out=module.proj_out,
+            proj_out_rname="proj_out",
+        )
+
+    def attention_layout(self, module, *, parent=None):
+        from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
+
+        from deepcompressor.nn.patch.linear import ConcatLinear
+
+        layout = super().attention_layout(module, parent=parent)
+        if layout is None:
+            return None
+        layout = dataclasses.replace(layout, with_rope=True)
+        if layout.o_proj is not None:
+            return layout
+        # The single-stream block folds attention output and MLP output into one projection.
+        if parent is None or not isinstance(parent.module, FluxSingleTransformerBlock):
+            return layout
+        proj_out = parent.module.proj_out
+        if not isinstance(proj_out, ConcatLinear) or len(proj_out.linears) != 2:
+            raise TypeError("Flux single-stream proj_out must be a two-way ConcatLinear")
+        return dataclasses.replace(
+            layout, o_proj=proj_out.linears[0], o_proj_rname=".proj_out.linears.0"
+        )
+
+    def transformer_block_layout(self, module):
+        from diffusers.models.transformers.transformer_flux import (
+            FluxSingleTransformerBlock,
+            FluxTransformerBlock,
+        )
+
+        if isinstance(module, FluxSingleTransformerBlock):
+            return TransformerBlockStructLayout(
+                parallel=True,
+                norm_type="ada_norm_zero_single",
+                add_norm_type="ada_norm_zero_single",
+                pre_attn_norms=(module.norm,),
+                pre_attn_norm_rnames=("norm",),
+                attns=(module.attn,),
+                attn_rnames=("attn",),
+                pre_attn_add_norms=(),
+                pre_attn_add_norm_rnames=(),
+                pre_ffn_norm=module.norm,
+                pre_ffn_norm_rname="norm",
+                ffn=module,
+                ffn_rname="",
+            )
+        if isinstance(module, FluxTransformerBlock):
+            return TransformerBlockStructLayout(
+                parallel=False,
+                norm_type="ada_norm_zero",
+                add_norm_type="ada_norm_zero",
+                pre_attn_norms=(module.norm1,),
+                pre_attn_norm_rnames=("norm1",),
+                attns=(module.attn,),
+                attn_rnames=("attn",),
+                pre_attn_add_norms=(module.norm1_context,),
+                pre_attn_add_norm_rnames=("norm1_context",),
+                pre_ffn_norm=module.norm2,
+                pre_ffn_norm_rname="norm2",
+                ffn=module.ff,
+                ffn_rname="ff",
+                pre_add_ffn_norm=module.norm2_context,
+                pre_add_ffn_norm_rname="norm2_context",
+                add_ffn=module.ff_context,
+                add_ffn_rname="ff_context",
+            )
+        return None
+
+    def feed_forward_layout(self, module):
+        import torch.nn as nn
+        from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
+
+        from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear
+
+        if not isinstance(module, FluxSingleTransformerBlock):
+            return super().feed_forward_layout(module)
+        if not isinstance(module.proj_out, ConcatLinear) or len(module.proj_out.linears) != 2:
+            raise TypeError("Flux single-stream proj_out must be a two-way ConcatLinear")
+        layer_2 = module.proj_out.linears[1]
+        if isinstance(layer_2, ShiftedLinear):
+            down_proj, down_rname, act_type = layer_2.linear, "proj_out.linears.1.linear", "gelu_shifted"
+        else:
+            down_proj, down_rname, act_type = layer_2, "proj_out.linears.1", "gelu"
+        if not isinstance(down_proj, nn.Linear):
+            raise TypeError(f"Flux single-stream down projection must be Linear, got {type(down_proj)}")
+        return FeedForwardStructLayout(
+            module=nn.Sequential(module.proj_mlp, module.act_mlp, layer_2),
+            up_projs=(module.proj_mlp,),
+            up_proj_rnames=("proj_mlp",),
+            down_proj=down_proj,
+            down_proj_rname=down_rname,
+            act_type=act_type,
+        )
 
 
 model_plugin_registry.register(FluxPlugin)

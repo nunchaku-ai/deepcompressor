@@ -16,7 +16,6 @@ from deepcompressor.utils.distributed import DistributedRuntime, get_distributed
 
 from ..dist import execute_task_shards
 from ..nn.struct import (
-    BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
     DiffusionBlockStruct,
     DiffusionModuleStruct,
@@ -78,9 +77,7 @@ def build_low_rank_branch_tasks(
                     else:
                         continue
                 elif parent.is_cross_attn():
-                    from ..nn.struct import WanAttentionStruct
-
-                    if isinstance(parent, WanAttentionStruct):
+                    if parent.has_separate_kv_group():
                         if field_name == "q_proj":
                             pass
                         elif field_name == "k_proj":
@@ -117,7 +114,7 @@ def build_low_rank_branch_tasks(
                         continue
         if field_name.endswith(("q_proj", "k_proj")):
             assert isinstance(parent, DiffusionAttentionStruct)
-            if isinstance(parent, BooguDoubleStreamAttentionStruct):
+            if parent.processor_owned_projections:
                 eval_module, eval_name, eval_kwargs = module, module_name, None
             elif parent.parent.parallel and parent.idx == 0:
                 eval_module = parent.parent.module
@@ -130,7 +127,7 @@ def build_low_rank_branch_tasks(
             if (
                 parent.is_joint_attn()
                 and "add_" in field_name
-                and not isinstance(parent, BooguDoubleStreamAttentionStruct)
+                and not parent.processor_owned_projections
             ):
                 eval_module = wrap_joint_attn(eval_module, indexes=1)
         else:

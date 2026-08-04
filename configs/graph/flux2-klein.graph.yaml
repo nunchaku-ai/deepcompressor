@@ -9,15 +9,17 @@ transforms:
   - transformer_blocks.0.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
-  target: transformer_blocks.0.attn.add_qkv_proj
+  target: transformer_blocks.0.attn.to_added_qkv
   sources:
   - transformer_blocks.0.attn.add_q_proj
   - transformer_blocks.0.attn.add_k_proj
   - transformer_blocks.0.attn.add_v_proj
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: transformer_blocks.1.attn.to_qkv
@@ -27,15 +29,17 @@ transforms:
   - transformer_blocks.1.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
-  target: transformer_blocks.1.attn.add_qkv_proj
+  target: transformer_blocks.1.attn.to_added_qkv
   sources:
   - transformer_blocks.1.attn.add_q_proj
   - transformer_blocks.1.attn.add_k_proj
   - transformer_blocks.1.attn.add_v_proj
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: transformer_blocks.2.attn.to_qkv
@@ -45,15 +49,17 @@ transforms:
   - transformer_blocks.2.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
-  target: transformer_blocks.2.attn.add_qkv_proj
+  target: transformer_blocks.2.attn.to_added_qkv
   sources:
   - transformer_blocks.2.attn.add_q_proj
   - transformer_blocks.2.attn.add_k_proj
   - transformer_blocks.2.attn.add_v_proj
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: transformer_blocks.3.attn.to_qkv
@@ -63,15 +69,17 @@ transforms:
   - transformer_blocks.3.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
-  target: transformer_blocks.3.attn.add_qkv_proj
+  target: transformer_blocks.3.attn.to_added_qkv
   sources:
   - transformer_blocks.3.attn.add_q_proj
   - transformer_blocks.3.attn.add_k_proj
   - transformer_blocks.3.attn.add_v_proj
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: transformer_blocks.4.attn.to_qkv
@@ -81,15 +89,17 @@ transforms:
   - transformer_blocks.4.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
-  target: transformer_blocks.4.attn.add_qkv_proj
+  target: transformer_blocks.4.attn.to_added_qkv
   sources:
   - transformer_blocks.4.attn.add_q_proj
   - transformer_blocks.4.attn.add_k_proj
   - transformer_blocks.4.attn.add_v_proj
   parameters:
     remove_sources: true
+    dispatch: native_fuse_projections
   reason: linear projections share the same runtime input tensor
 - kind: shift_unsigned
   target: time_guidance_embed.timestep_embedder.linear_2
@@ -667,17 +677,11 @@ transforms:
     - 9216
     dim: -1
   reason: linear input is produced by cat from distinct tensor sources
+skipped:
 - kind: split_output
-  target: norm_out.linear
   sources:
   - norm_out.linear
-  parameters:
-    widths:
-    - 3072
-    - 3072
-    dim: 1
-  reason: linear output is split into independently consumed tensor partitions
-skipped: []
+  reason: 'split axis/widths do not match Linear features: dim=1, widths=[3072, 3072]'
 probe:
   sample: datasets/torch.bfloat16/flux2-klein/fmeuler50-g4.0/qdiff/s128/caches/0006-00000-0.pt
   device: cuda

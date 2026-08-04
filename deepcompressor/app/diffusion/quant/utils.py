@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 
 from ..nn.struct import (
-    BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
     DiffusionFeedForwardStruct,
     DiffusionModelStruct,
@@ -55,12 +54,10 @@ def get_needs_inputs_fn(
                 if field_name.endswith("o_proj"):
                     needs_inputs_names.add(module_name)
                 elif field_name in ("q_proj", "k_proj", "v_proj"):
-                    if isinstance(parent, BooguDoubleStreamAttentionStruct):
+                    if parent.processor_owned_projections:
                         needs_inputs_names.add(parent.q_proj_name)
                         continue
-                    # For WanAttention cross-attention, Q/K/V have different input sources
-                    from ..nn.struct import WanAttentionStruct
-                    if isinstance(parent, WanAttentionStruct) and parent.is_cross_attn():
+                    if parent.has_separate_kv_group() and parent.is_cross_attn():
                         # Cross-attention: Q uses hidden_states, K/V use encoder_hidden_states
                         if field_name == "q_proj":
                             needs_inputs_names.add(parent.q_proj_name)  # Cache Q input

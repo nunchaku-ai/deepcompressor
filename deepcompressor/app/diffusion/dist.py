@@ -170,9 +170,8 @@ class DistributedPtqContext:
         smooth_task_parallel: bool = False,
         low_rank_task_parallel: bool = False,
     ) -> "DistributedPtqContext":
-        enabled = sample_sharding or smooth_task_parallel or low_rank_task_parallel
         return cls(
-            runtime=get_distributed_runtime(initialize=enabled),
+            runtime=get_distributed_runtime(initialize=True),
             sample_sharding=sample_sharding,
             smooth_task_parallel=smooth_task_parallel,
             low_rank_task_parallel=low_rank_task_parallel,

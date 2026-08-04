@@ -52,6 +52,8 @@ class _ProbeModel(nn.Module):
 
 
 class _FusableProcessor(_PlainProcessor):
+    _deepcompressor_qkv_dispatch = "target_presence"
+
     def project(self, inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if hasattr(self, "qkv"):
             return self.qkv.split_outputs(self.qkv(inputs))
@@ -66,6 +68,61 @@ class _FusableQKVModel(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         q, k, v = self.processor.project(inputs)
         return q + torch.cat((k, v), dim=-1)
+
+
+class _NativeFusableAttention(nn.Module):
+    fused_projections = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.to_q = nn.Linear(4, 4)
+        self.to_k = nn.Linear(4, 4)
+        self.to_v = nn.Linear(4, 4)
+        self.add_q_proj = nn.Linear(4, 4)
+        self.add_k_proj = nn.Linear(4, 4)
+        self.add_v_proj = nn.Linear(4, 4)
+
+    def fuse_projections(self, fuse: bool = True) -> None:
+        self.to_qkv = nn.Linear(4, 12)
+        with torch.no_grad():
+            self.to_qkv.weight.copy_(torch.cat((self.to_q.weight, self.to_k.weight, self.to_v.weight)))
+            self.to_qkv.bias.copy_(torch.cat((self.to_q.bias, self.to_k.bias, self.to_v.bias)))
+        self.to_added_qkv = nn.Linear(4, 12)
+        with torch.no_grad():
+            self.to_added_qkv.weight.copy_(
+                torch.cat((self.add_q_proj.weight, self.add_k_proj.weight, self.add_v_proj.weight))
+            )
+            self.to_added_qkv.bias.copy_(
+                torch.cat((self.add_q_proj.bias, self.add_k_proj.bias, self.add_v_proj.bias))
+            )
+        self.fused_projections = fuse
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        context = inputs.clone()
+        if self.fused_projections:
+            return sum(self.to_qkv(inputs).chunk(3, dim=-1)) + sum(
+                self.to_added_qkv(context).chunk(3, dim=-1)
+            )
+        return (
+            self.to_q(inputs)
+            + self.to_k(inputs)
+            + self.to_v(inputs)
+            + self.add_q_proj(context)
+            + self.add_k_proj(context)
+            + self.add_v_proj(context)
+        )
+
+
+class _SequenceConcatModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 6)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        joined = torch.cat((inputs, inputs), dim=1)
+        projected = self.proj(joined)
+        first, second = projected.split((2, 4), dim=-1)
+        return first.mean() + second.mean()
 
 
 class _SwiGLUActivation(nn.Module):
@@ -183,9 +240,10 @@ class GraphProbeTest(unittest.TestCase):
         trace = probe_module(model, inputs)
         spec = discover_graph_transforms(trace, model)
 
-        self.assertTrue({"fuse_qkv", "split_input", "split_output", "shift_unsigned"}.issubset(
+        self.assertTrue({"split_input", "split_output", "shift_unsigned"}.issubset(
             {transform.kind for transform in spec.transforms}
         ))
+        self.assertIn("owner does not declare fused-QKV dispatch", {item.reason for item in spec.skipped})
         assert_transform_equivalent(
             model,
             spec,
@@ -196,6 +254,16 @@ class GraphProbeTest(unittest.TestCase):
         self.assertIsInstance(model.cat_proj, ConcatLinear)
         self.assertIsInstance(model.split_proj, SplitOutputLinear)
         self.assertIsInstance(model.down, ShiftedLinear)
+        self.assertTrue(model.down.linear.unsigned)
+
+    def test_sequence_axis_concat_is_not_rewritten_as_linear_feature_partitions(self) -> None:
+        model = _SequenceConcatModel()
+        inputs = torch.randn(2, 3, 4)
+        trace = probe_module(model, inputs)
+        spec = discover_graph_transforms(trace, model)
+
+        self.assertNotIn("split_input", {transform.kind for transform in spec.transforms})
+        self.assertIn("split_input", {item.kind for item in spec.skipped})
 
     def test_split_output_flattens_same_scope_partitions_only(self) -> None:
         model = _NestedSplitModel()
@@ -235,9 +303,24 @@ class GraphProbeTest(unittest.TestCase):
         self.assertEqual([transform.kind for transform in spec.transforms], ["fuse_qkv"])
         assert_transform_equivalent(model, spec, inputs, trace=trace)
         self.assertTrue(hasattr(model.processor, "q"))
-        prune_graph_transform_sources(model, spec)
+        prune_graph_transform_sources(model, spec, verification_args=(inputs,))
         self.assertFalse(hasattr(model.processor, "q"))
         self.assertTrue(hasattr(model.processor, "qkv"))
+
+    def test_native_qkv_dispatch_survives_source_pruning(self) -> None:
+        model = _NativeFusableAttention()
+        inputs = torch.randn(2, 4)
+        trace = probe_module(model, inputs)
+        spec = discover_graph_transforms(trace, model)
+
+        transforms = [item for item in spec.transforms if item.kind == "fuse_qkv"]
+        self.assertEqual({item.target for item in transforms}, {"to_qkv", "to_added_qkv"})
+        self.assertTrue(all(item.parameters["dispatch"] == "native_fuse_projections" for item in transforms))
+        assert_transform_equivalent(model, spec, inputs, trace=trace)
+        prune_graph_transform_sources(model, spec, verification_args=(inputs,))
+        self.assertTrue(model.fused_projections)
+        self.assertFalse(hasattr(model, "to_q"))
+        self.assertFalse(hasattr(model, "add_q_proj"))
 
     def test_workflow_refreshes_then_validates_committed_spec(self) -> None:
         inputs = torch.randn(2, 4)

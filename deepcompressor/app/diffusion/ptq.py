@@ -34,7 +34,19 @@ from deepcompressor.graph.transform import prune_graph_transform_sources
 from deepcompressor.graph.workflow import prepare_graph_transforms
 from deepcompressor.utils.common import tree_map
 
-__all__ = ["apply_configured_graph_transforms", "ptq"]
+__all__ = ["apply_configured_graph_transforms", "prune_configured_graph_transform_sources", "ptq"]
+
+
+def _graph_transform_inputs(model: torch.nn.Module, sample: dict) -> tuple[tuple, dict]:
+    device = next(model.parameters()).device
+
+    def move_to_model_device(value):
+        return value.to(device=device) if isinstance(value, torch.Tensor) else value
+
+    return (
+        tree_map(move_to_model_device, sample.get("input_args", ())),
+        tree_map(move_to_model_device, sample.get("input_kwargs", {})),
+    )
 
 
 def apply_configured_graph_transforms(
@@ -49,13 +61,7 @@ def apply_configured_graph_transforms(
         return None
     if sample is None:
         sample = config.quant.calib.load_sample(map_location="cpu")
-    device = next(model.parameters()).device
-
-    def move_to_model_device(value):
-        return value.to(device=device) if isinstance(value, torch.Tensor) else value
-
-    input_args = tree_map(move_to_model_device, sample.get("input_args", ()))
-    input_kwargs = tree_map(move_to_model_device, sample.get("input_kwargs", {}))
+    input_args, input_kwargs = _graph_transform_inputs(model, sample)
     spec_path = (
         config.graph_spec
         or automatic_spec_path
@@ -68,6 +74,24 @@ def apply_configured_graph_transforms(
         refresh=config.refresh_graph_spec,
         probe_config={"pipeline": config.pipeline.name},
         **input_kwargs,
+    )
+
+
+def prune_configured_graph_transform_sources(
+    model: torch.nn.Module,
+    spec: GraphTransformSpec,
+    config: DiffusionPtqRunConfig,
+    *,
+    sample: dict | None = None,
+) -> tuple[str, ...]:
+    if sample is None:
+        sample = config.quant.calib.load_sample(map_location="cpu")
+    input_args, input_kwargs = _graph_transform_inputs(model, sample)
+    return prune_graph_transform_sources(
+        model,
+        spec,
+        verification_args=tuple(input_args),
+        verification_kwargs=input_kwargs,
     )
 
 
@@ -400,7 +424,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         )
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         if graph_spec is not None:
-            prune_graph_transform_sources(raw_model, graph_spec)
+            prune_configured_graph_transform_sources(raw_model, graph_spec, config)
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

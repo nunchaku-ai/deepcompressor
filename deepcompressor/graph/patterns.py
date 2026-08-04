@@ -54,6 +54,28 @@ def _fused_qkv_target(paths: tp.Sequence[str]) -> str:
     return f"{parent}.fused_qkv" if parent else "fused_qkv"
 
 
+def _qkv_dispatch(owner: tp.Any, paths: tp.Sequence[str]) -> tuple[str, str] | None:
+    """Resolve an explicit owner-side contract for a fused QKV projection."""
+    parent = paths[0].rsplit(".", 1)[0] if "." in paths[0] else ""
+    names = tuple(path.rsplit(".", 1)[-1] for path in paths)
+    if callable(getattr(owner, "fuse_projections", None)):
+        targets = {
+            ("to_q", "to_k", "to_v"): "to_qkv",
+            ("add_q_proj", "add_k_proj", "add_v_proj"): "to_added_qkv",
+        }
+        target = targets.get(names)
+        if target is None:
+            return None
+        return (f"{parent}.{target}" if parent else target), "native_fuse_projections"
+    if getattr(owner, "_deepcompressor_qkv_dispatch", None) == "target_presence":
+        return _fused_qkv_target(paths), "target_presence"
+    return None
+
+
+def _is_feature_axis(dim: int, shape: tp.Sequence[int]) -> bool:
+    return bool(shape) and dim % len(shape) == len(shape) - 1
+
+
 def _is_qkv_group(paths: tp.Sequence[str]) -> bool:
     names = [path.rsplit(".", 1)[-1].lower() for path in paths]
     joined = " ".join(names)
@@ -149,8 +171,19 @@ def discover_graph_transforms(
                 )
                 continue
         if kind == "fuse_qkv":
-            target = _fused_qkv_target(paths)
-            parameters = {"remove_sources": True}
+            if model is None:
+                skipped.append(SkippedTransform(kind=kind, sources=paths, reason="model owner is unavailable"))
+                continue
+            owner_path = paths[0].rpartition(".")[0]
+            owner = _resolve(model, owner_path)
+            dispatch = _qkv_dispatch(owner, paths)
+            if dispatch is None:
+                skipped.append(
+                    SkippedTransform(kind=kind, sources=paths, reason="owner does not declare fused-QKV dispatch")
+                )
+                continue
+            target, dispatch_kind = dispatch
+            parameters = {"remove_sources": True, "dispatch": dispatch_kind}
         else:
             target = _common_parent(paths)
             parameters = {"projection_paths": list(paths)}
@@ -172,14 +205,30 @@ def discover_graph_transforms(
             producer_id = tensors[call.inputs[0]].producer
             producer = operators.get(producer_id) if producer_id else None
             if producer is not None and "cat" in producer.op.lower() and producer.metadata.get("widths"):
+                input_tensor = tensors[call.inputs[0]]
+                widths = list(producer.metadata["widths"])
+                dim = int(producer.metadata.get("dim", -1))
+                module = _resolve(model, call.path) if model is not None else None
+                if not _is_feature_axis(dim, input_tensor.shape) or (
+                    module is not None and sum(widths) != module.in_features
+                ):
+                    skipped.append(
+                        SkippedTransform(
+                            kind="split_input",
+                            sources=(call.path,),
+                            reason=f"cat axis/widths do not match Linear features: dim={dim}, widths={widths}",
+                        )
+                    )
+                    continue
                 transforms.append(
                     GraphTransform(
                         kind="split_input",
                         target=call.path,
                         sources=(call.path,),
                         parameters={
-                            "widths": producer.metadata["widths"],
-                            "dim": producer.metadata.get("dim", -1),
+                            "widths": widths,
+                            "dim": dim,
+                            "rank": len(input_tensor.shape),
                         },
                         reason="linear input is produced by cat from distinct tensor sources",
                     )
@@ -212,12 +261,26 @@ def discover_graph_transforms(
         if split_consumers:
             consumer = split_consumers[0]
             output_widths = _split_output_widths(consumer, operators=operators, tensors=tensors)
+            output_tensor = tensors[call.outputs[0]]
+            dim = int(consumer.metadata.get("dim", -1))
+            module = _resolve(model, call.path) if model is not None else None
+            if not _is_feature_axis(dim, output_tensor.shape) or (
+                module is not None and sum(output_widths) != module.out_features
+            ):
+                skipped.append(
+                    SkippedTransform(
+                        kind="split_output",
+                        sources=(call.path,),
+                        reason=f"split axis/widths do not match Linear features: dim={dim}, widths={output_widths}",
+                    )
+                )
+                continue
             transforms.append(
                 GraphTransform(
                     kind="split_output",
                     target=call.path,
                     sources=(call.path,),
-                    parameters={"widths": output_widths, "dim": consumer.metadata.get("dim", -1)},
+                    parameters={"widths": output_widths, "dim": dim, "rank": len(output_tensor.shape)},
                     reason="linear output is split into independently consumed tensor partitions",
                 )
             )

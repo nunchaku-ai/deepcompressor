@@ -7,16 +7,110 @@ import importlib
 import importlib.util
 import os
 import typing as tp
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
 
 __all__ = [
+    "AttentionStructLayout",
     "DiffusionModelPlugin",
     "ModelPluginRegistry",
+    "DiTModelStructLayout",
+    "FeedForwardStructLayout",
+    "TransformerBlockStructLayout",
     "import_plugin",
     "model_plugin_registry",
 ]
+
+
+@dataclass(frozen=True)
+class AttentionStructLayout:
+    """Model-declared description of the projections inside one attention module.
+
+    ``o_proj`` may be left unset when the output projection lives outside the attention
+    module itself; the owning plugin is then responsible for filling it in.
+    """
+
+    q_proj: nn.Linear
+    q_proj_rname: str
+    k_proj: nn.Linear | None = None
+    k_proj_rname: str = ""
+    v_proj: nn.Linear | None = None
+    v_proj_rname: str = ""
+    o_proj: nn.Linear | None = None
+    o_proj_rname: str = ""
+    add_q_proj: nn.Linear | None = None
+    add_q_proj_rname: str = ""
+    add_k_proj: nn.Linear | None = None
+    add_k_proj_rname: str = ""
+    add_v_proj: nn.Linear | None = None
+    add_v_proj_rname: str = ""
+    add_o_proj: nn.Linear | None = None
+    add_o_proj_rname: str = ""
+    fused_qkv_proj: nn.Linear | None = None
+    fused_qkv_proj_rname: str = ""
+    fused_add_qkv_proj: nn.Linear | None = None
+    fused_add_qkv_proj_rname: str = ""
+    with_rope: bool = False
+    linear_attn: bool = False
+    struct_cls: type | None = None
+    extra_fields: tp.Mapping[str, tp.Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DiTModelStructLayout:
+    input_embed: nn.Module
+    input_embed_rname: str
+    time_embed: nn.Module
+    time_embed_rname: str
+    text_embed: nn.Module | None
+    text_embed_rname: str
+    transformer_blocks: nn.ModuleList
+    transformer_blocks_rname: str
+    norm_out: nn.Module | None
+    norm_out_rname: str
+    proj_out: nn.Module | None
+    proj_out_rname: str
+    text_norm: nn.Module | None = None
+    text_norm_rname: str = ""
+    single_transformer_blocks: nn.ModuleList | None = None
+    single_transformer_blocks_rname: str = ""
+
+
+@dataclass(frozen=True)
+class FeedForwardStructLayout:
+    module: nn.Module
+    up_projs: tuple[nn.Linear, ...]
+    up_proj_rnames: tuple[str, ...]
+    down_proj: nn.Linear
+    down_proj_rname: str
+    act_type: str
+
+
+@dataclass(frozen=True)
+class TransformerBlockStructLayout:
+    parallel: bool
+    norm_type: str
+    add_norm_type: str
+    pre_attn_norms: tuple[nn.Module | None, ...]
+    pre_attn_norm_rnames: tuple[str, ...]
+    attns: tuple[nn.Module, ...]
+    attn_rnames: tuple[str, ...]
+    pre_attn_add_norms: tuple[nn.Module | None, ...]
+    pre_attn_add_norm_rnames: tuple[str, ...]
+    pre_ffn_norm: nn.Module | None
+    pre_ffn_norm_rname: str
+    ffn: nn.Module | None
+    ffn_rname: str
+    pre_add_ffn_norm: nn.Module | None = None
+    pre_add_ffn_norm_rname: str = ""
+    add_ffn: nn.Module | None = None
+    add_ffn_rname: str = ""
+    mod: nn.Module | None = None
+    mod_rname: str = ""
+    add_mod: nn.Module | None = None
+    add_mod_rname: str = ""
 
 
 class DiffusionModelPlugin(abc.ABC):
@@ -26,7 +120,6 @@ class DiffusionModelPlugin(abc.ABC):
     family: tp.ClassVar[str]
     requires: tp.ClassVar[tuple[str, ...]] = ()
     export_spec: tp.ClassVar[tp.Any | None] = None
-    struct_kind: tp.ClassVar[str] = "dit"
     automatic_graph_transforms: tp.ClassVar[bool] = False
 
     def matches_name(self, name: str) -> bool:
@@ -137,7 +230,31 @@ class DiffusionModelPlugin(abc.ABC):
     def struct_overrides(self) -> tp.Any | None:
         return None
 
+    def struct_factory(self, kind: str) -> tp.Callable[..., tp.Any] | None:
+        """Return a lazy model-owned struct factory for a construction layer."""
+        return None
+
+    def transformer_block_layout(self, module: nn.Module) -> TransformerBlockStructLayout | None:
+        return None
+
+    def dit_model_layout(self, module: nn.Module) -> DiTModelStructLayout | None:
+        return None
+
+    def feed_forward_layout(self, module: nn.Module) -> FeedForwardStructLayout | None:
+        from .layouts import default_feed_forward_layout
+
+        return default_feed_forward_layout(module)
+
+    def attention_layout(self, module: nn.Module, *, parent: tp.Any = None) -> AttentionStructLayout | None:
+        from .layouts import default_attention_layout
+
+        return default_attention_layout(module, parent=parent)
+
     def default_layer_overrides(self) -> tuple[tp.Any, ...]:
+        return ()
+
+    def struct_classes(self) -> tuple[type, ...]:
+        """Model struct classes this plugin contributes to the global quantization key map."""
         return ()
 
     def model_types(self) -> tuple[type[nn.Module], ...]:
@@ -149,6 +266,12 @@ class DiffusionModelPlugin(abc.ABC):
     def block_types(self) -> tuple[type[nn.Module], ...]:
         return ()
 
+    def attention_types(self) -> tuple[type[nn.Module], ...]:
+        return ()
+
+    def feed_forward_types(self) -> tuple[type[nn.Module], ...]:
+        return ()
+
 
 class ModelPluginRegistry:
     """Ordered registry with exact duplicate protection and lazy builtin loading."""
@@ -156,6 +279,25 @@ class ModelPluginRegistry:
     def __init__(self) -> None:
         self._plugins: list[DiffusionModelPlugin] = []
         self._builtins_loaded = False
+        self._factories_bound = False
+
+    def bind_struct_factories(self) -> None:
+        """Populate the struct construction tables from every plugin's declared module types.
+
+        Deferred until a struct is actually built: resolving the types imports optional model
+        repositories, which must not happen just because a plugin was selected by name.
+        """
+        if self._factories_bound:
+            return
+        self._factories_bound = True
+        for plugin in self.plugins:
+            self._bind_one(plugin)
+
+    @staticmethod
+    def _bind_one(plugin: "DiffusionModelPlugin") -> None:
+        from ..nn.struct import register_plugin_struct_factories
+
+        register_plugin_struct_factories(plugin)
 
     def register(
         self,
@@ -171,6 +313,8 @@ class ModelPluginRegistry:
             if overwrite:
                 self._plugins = [registered for registered in self._plugins if name not in registered.names]
         self._plugins.append(instance)
+        if self._factories_bound:
+            self._bind_one(instance)
         return instance
 
     def load_builtins(self) -> None:
@@ -212,6 +356,10 @@ class ModelPluginRegistry:
     def find_pipeline(self, pipeline: tp.Any) -> DiffusionModelPlugin | None:
         self.load_builtins()
         return next((plugin for plugin in self._plugins if isinstance(pipeline, plugin.pipeline_types())), None)
+
+    def find_block(self, block: nn.Module) -> DiffusionModelPlugin | None:
+        self.load_builtins()
+        return next((plugin for plugin in self._plugins if isinstance(block, plugin.block_types())), None)
 
     @property
     def plugins(self) -> tuple[DiffusionModelPlugin, ...]:

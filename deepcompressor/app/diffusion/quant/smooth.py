@@ -19,13 +19,11 @@ from deepcompressor.utils.distributed import get_distributed_runtime
 from deepcompressor.utils.hooks import KeyedInputPackager
 
 from ..nn.struct import (
-    BooguDoubleStreamAttentionStruct,
     DiffusionAttentionStruct,
     DiffusionBlockStruct,
     DiffusionFeedForwardStruct,
     DiffusionModelStruct,
     DiffusionTransformerBlockStruct,
-    WanAttentionStruct,
 )
 from .config import DiffusionQuantConfig
 from .file_cache import clear_layer_cache, layer_cache_from_file_shards, layer_cache_to_file_shard, make_file_cache_dir
@@ -60,19 +58,16 @@ def smooth_diffusion_qkv_proj(
 ) -> dict[str, torch.Tensor]:
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
 
-    # Special handling for WanAttention cross-attention
-    if isinstance(attn, WanAttentionStruct) and not attn.is_self_attn():
-        # For WanAttention cross-attention, we need to smooth Q, K/V separately
-        # since they come from different input sources:
-        # - Q from hidden_states (video features)
-        # - K/V from encoder_hidden_states (text features)
+    if attn.has_separate_kv_group():
+        # Q reads the main hidden states while K/V read the encoder stream, so the three
+        # projections cannot share one smoothing scale.
 
         # Smooth Q projection separately
         module_key = attn.q_proj_key
         needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
         needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
         if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
-            logger.debug("- %s.q_proj (WanAttention cross-attn)", attn.name)
+            logger.debug("- %s.q_proj (split-kv-input attention)", attn.name)
             prevs = None
             if config.smooth.proj.fuse_when_possible and attn.parent.norm_type.startswith("layer_norm"):
                 if not hasattr(attn.parent.module, "pos_embed") or attn.parent.module.pos_embed is None:
@@ -103,7 +98,7 @@ def smooth_diffusion_qkv_proj(
         needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
         needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
         if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
-            logger.debug("- %s.kv_proj (WanAttention cross-attn)", attn.name)
+            logger.debug("- %s.kv_proj (split-kv-input attention)", attn.name)
             # K/V come from encoder_hidden_states, use k_proj's input cache
             cache_key = attn.k_proj_name
             config_wgts = config.wgts
@@ -128,7 +123,7 @@ def smooth_diffusion_qkv_proj(
 
         # add_K/add_V are handled by the existing add_qkv_proj logic below
     else:
-        # Standard qkv projection handling (for non-WanAttention or self-attention)
+        # Standard qkv projection handling (for shared-input attention or self-attention)
         module_key = attn.qkv_proj_key
         needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
         needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
@@ -143,7 +138,7 @@ def smooth_diffusion_qkv_proj(
             config_wgts = config.wgts
             if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
                 config_wgts = config.extra_wgts
-            is_boogu_double_stream = isinstance(attn, BooguDoubleStreamAttentionStruct)
+            standalone_projections = attn.processor_owned_projections
             smooth_cache[cache_key] = smooth_linear_modules(
                 prevs,
                 attn.qkv_proj,
@@ -152,18 +147,18 @@ def smooth_diffusion_qkv_proj(
                 weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
                 input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
                 inputs=block_cache[attn.q_proj_name].inputs if block_cache else None,
-                eval_inputs=block_cache[cache_key].inputs if block_cache and is_boogu_double_stream else (
+                eval_inputs=block_cache[cache_key].inputs if block_cache and standalone_projections else (
                     block_cache[attn.name].inputs if block_cache else None
                 ),
-                eval_module=attn.q_proj if is_boogu_double_stream else attn,
-                eval_kwargs=None if is_boogu_double_stream else attn.filter_kwargs(block_kwargs),
+                eval_module=attn.q_proj if standalone_projections else attn,
+                eval_kwargs=None if standalone_projections else attn.filter_kwargs(block_kwargs),
                 develop_dtype=config.develop_dtype,
             )
             if prevs is None:
                 # we need to register forward pre hook to smooth inputs
                 group_norm = getattr(attn.module, "group_norm", None)
                 spatial_norm = getattr(attn.module, "spatial_norm", None)
-                if is_boogu_double_stream:
+                if standalone_projections:
                     ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(attn.qkv_proj)
                 elif group_norm is None and spatial_norm is None:
                     ActivationSmoother(
@@ -193,7 +188,7 @@ def smooth_diffusion_qkv_proj(
         config_wgts = config.wgts
         if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
             config_wgts = config.extra_wgts
-        is_boogu_double_stream = isinstance(attn, BooguDoubleStreamAttentionStruct)
+        standalone_projections = attn.processor_owned_projections
         smooth_cache[cache_key] = smooth_linear_modules(
             prevs,
             attn.add_qkv_proj,
@@ -202,13 +197,13 @@ def smooth_diffusion_qkv_proj(
             weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
             input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
             inputs=block_cache[attn.add_k_proj_name].inputs if block_cache else None,
-            eval_inputs=block_cache[cache_key].inputs if block_cache and is_boogu_double_stream else (
+            eval_inputs=block_cache[cache_key].inputs if block_cache and standalone_projections else (
                 block_cache[attn.name].inputs if block_cache else None
             ),
-            eval_module=attn.add_k_proj if is_boogu_double_stream else (
+            eval_module=attn.add_k_proj if standalone_projections else (
                 wrap_joint_attn(attn, indexes=1) if attn.is_joint_attn() else attn
             ),
-            eval_kwargs=None if is_boogu_double_stream else attn.filter_kwargs(block_kwargs),
+            eval_kwargs=None if standalone_projections else attn.filter_kwargs(block_kwargs),
             develop_dtype=config.develop_dtype,
         )
         if prevs is None:
@@ -237,7 +232,7 @@ def smooth_diffusion_out_proj(  # noqa: C901
             module_keys.append(module_key)
     if not module_keys:
         return smooth_cache
-    if isinstance(attn, BooguDoubleStreamAttentionStruct):
+    if attn.processor_owned_projections:
         for module_key, cache_key, module in (
             (attn.out_proj_key, attn.o_proj_name, attn.o_proj),
             (attn.add_out_proj_key, attn.add_o_proj_name, attn.add_o_proj),

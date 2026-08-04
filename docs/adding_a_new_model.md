@@ -23,6 +23,11 @@ Use the optional hooks only for real model differences:
 - `prepare_calib_inputs()` for per-batch input conventions.
 - `automatic_graph_spec_path()` when graph specs differ by model variant or some variants must retain
   the compatibility patch path.
+- `dit_model_layout()`, `transformer_block_layout()`, and `feed_forward_layout()` for declarative
+  module ownership and relative names that differ from the existing layouts.
+- `struct_factory()` for an attention, feed-forward, block, or model topology that cannot be
+  represented by those layouts. Keep that constructor in the plugin; do not add a model type branch
+  to `nn/struct.py`.
 - `export_spec` for backend-specific serialization.
 
 Imports for optional external repositories must stay inside plugin methods. Add the module to the

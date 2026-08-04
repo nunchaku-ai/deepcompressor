@@ -13,8 +13,11 @@ from PIL import Image
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.models import model_plugin_registry
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
-from deepcompressor.app.diffusion.ptq import apply_configured_graph_transforms, ptq
-from deepcompressor.graph.transform import prune_graph_transform_sources
+from deepcompressor.app.diffusion.ptq import (
+    apply_configured_graph_transforms,
+    prune_configured_graph_transform_sources,
+    ptq,
+)
 
 
 DEFAULT_ARGV = [
@@ -141,7 +144,7 @@ def _load_fakequant_transformer(
     graph_spec = apply_configured_graph_transforms(model, config, automatic=True)
     model_struct = DiffusionModelStruct.construct(model)
     if graph_spec is not None:
-        prune_graph_transform_sources(model, graph_spec)
+        prune_configured_graph_transform_sources(model, graph_spec, config)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

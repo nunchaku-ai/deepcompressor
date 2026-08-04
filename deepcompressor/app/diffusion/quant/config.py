@@ -2,6 +2,7 @@
 """Quantization config."""
 
 import os
+import typing as tp
 from dataclasses import dataclass, field
 
 import torch
@@ -501,24 +502,19 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
             def disabled(field: str) -> list[str]:
                 return sorted(key for key, decision in decisions.items() if not getattr(decision, field))
 
-            self.wgts.skips = sorted(set(self.wgts.skips) | set(disabled("wgts")))
-            self.ipts.skips = sorted(set(self.ipts.skips) | set(disabled("ipts")))
-            self.opts.skips = sorted(set(self.opts.skips) | set(disabled("opts")))
+            def apply_rules(existing: list[str], resolved: tp.Iterable[str]) -> list[str]:
+                return sorted(set(resolved) if self.layers else set(existing) | set(resolved))
+
+            self.wgts.skips = apply_rules(self.wgts.skips, disabled("wgts"))
+            self.ipts.skips = apply_rules(self.ipts.skips, disabled("ipts"))
+            if self.enabled_opts:
+                self.opts.skips = apply_rules(self.opts.skips, disabled("opts"))
             if self.wgts.low_rank is not None:
-                self.wgts.low_rank.skips = sorted(
-                    set(self.wgts.low_rank.skips) | set(disabled("svd"))
-                )
+                self.wgts.low_rank.skips = apply_rules(self.wgts.low_rank.skips, disabled("svd"))
             if self.wgts.kernel_gptq is not None:
-                self.wgts.kernel_gptq.skips = sorted(
-                    set(self.wgts.kernel_gptq.skips) | set(disabled("gptq"))
-                )
+                self.wgts.kernel_gptq.skips = apply_rules(self.wgts.kernel_gptq.skips, disabled("gptq"))
             if self.smooth is not None and self.smooth.proj is not None:
-                self.smooth.proj.skips = sorted(
-                    set(self.smooth.proj.skips) | set(disabled("smooth"))
-                )
-            if self.extra_wgts is not None:
-                w4a16 = {key for key, decision in decisions.items() if decision.tier == "w4a16"}
-                self.extra_wgts.includes = sorted(set(self.extra_wgts.includes) | w4a16)
+                self.smooth.proj.skips = apply_rules(self.smooth.proj.skips, disabled("smooth"))
         wgts_skip_set, ipts_skip_set, opts_skip_set = set(), set(), set()
         if self.wgts is not None:
             wgts_skips = []

@@ -16,6 +16,10 @@ from deepcompressor.app.diffusion.pipeline.config import DiffusionPipelineConfig
 from deepcompressor.app.diffusion.models.boogu_calib import BooguPadInstructionHook
 
 
+class _DummyBlock(nn.Module):
+    pass
+
+
 class _DummyPlugin(DiffusionModelPlugin):
     names = ("unit-plugin-*",)
     family = "unit"
@@ -34,6 +38,12 @@ class _DummyPlugin(DiffusionModelPlugin):
     def model_types(self):
         return (nn.Linear,)
 
+    def block_types(self):
+        return (_DummyBlock,)
+
+    def struct_factory(self, kind):
+        return {"model": nn.Identity}.get(kind)
+
 
 class DiffusionPluginTest(unittest.TestCase):
     def test_registry_matches_patterns_and_rejects_duplicate_patterns(self) -> None:
@@ -42,6 +52,9 @@ class DiffusionPluginTest(unittest.TestCase):
 
         self.assertIs(registry.get("unit-plugin-model"), plugin)
         self.assertEqual(registry.model_types(), (nn.Linear,))
+        self.assertIs(registry.find_block(_DummyBlock()), plugin)
+        self.assertIs(plugin.struct_factory("model"), nn.Identity)
+        self.assertIsNone(plugin.struct_factory("attention"))
         with self.assertRaisesRegex(ValueError, "already registered"):
             registry.register(_DummyPlugin)
 

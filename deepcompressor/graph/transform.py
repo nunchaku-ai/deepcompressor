@@ -64,6 +64,30 @@ def _resolve_parent(root: tp.Any, path: str) -> tuple[tp.Any, str]:
 
 def _apply_fuse_qkv(model: nn.Module, transform: GraphTransform) -> None:
     target_parent, target_name = _resolve_parent(model, transform.target)
+    dispatch = transform.parameters.get("dispatch") or getattr(
+        target_parent, "_deepcompressor_qkv_dispatch", None
+    )
+    if dispatch == "native_fuse_projections" or (
+        dispatch is None and callable(getattr(target_parent, "fuse_projections", None))
+    ):
+        source_names = tuple(path.rsplit(".", 1)[-1] for path in transform.sources)
+        expected_targets = {
+            ("to_q", "to_k", "to_v"): "to_qkv",
+            ("add_q_proj", "add_k_proj", "add_v_proj"): "to_added_qkv",
+        }
+        expected_target = expected_targets.get(source_names)
+        if expected_target != target_name:
+            raise RuntimeError(
+                f"native fused-QKV target must be {expected_target!r}, got {transform.target!r}"
+            )
+        if not hasattr(target_parent, target_name):
+            target_parent.fuse_projections()
+        fused = getattr(target_parent, target_name, None)
+        if not isinstance(fused, nn.Linear) or not getattr(target_parent, "fused_projections", False):
+            raise RuntimeError(f"native fuse_projections did not activate {transform.target}")
+        return
+    if dispatch != "target_presence":
+        raise RuntimeError(f"fuse_qkv owner does not declare a dispatch contract: {transform.target}")
     if hasattr(target_parent, target_name):
         existing = getattr(target_parent, target_name)
         if isinstance(existing, FusedQKVLinear):
@@ -75,18 +99,45 @@ def _apply_fuse_qkv(model: nn.Module, transform: GraphTransform) -> None:
     _set_child(target_parent, target_name, FusedQKVLinear.from_linears(linears))
 
 
-def prune_graph_transform_sources(model: nn.Module, spec: GraphTransformSpec) -> tuple[str, ...]:
-    """Remove replaced source modules after downstream structs retain fused references."""
-    removed = []
+def prune_graph_transform_sources(
+    model: nn.Module,
+    spec: GraphTransformSpec,
+    *,
+    verification_args: tuple[tp.Any, ...] | None = None,
+    verification_kwargs: dict[str, tp.Any] | None = None,
+    rtol: float = 1e-5,
+    atol: float = 1e-6,
+) -> tuple[str, ...]:
+    """Remove fused sources and optionally prove the pruned model still runs equivalently."""
+    expected = None
+    cpu_rng_state = torch.random.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    if verification_args is not None:
+        with torch.inference_mode():
+            expected = model(*verification_args, **(verification_kwargs or {}))
+        torch.random.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_state)
+    removed: list[tuple[str, tp.Any, str, tp.Any]] = []
     for transform in spec.transforms:
         if transform.kind != "fuse_qkv" or not transform.parameters.get("remove_sources", False):
             continue
         for path in transform.sources:
             source_parent, source_name = _resolve_parent(model, path)
             if hasattr(source_parent, source_name):
+                source = _get_child(source_parent, source_name)
                 _delete_child(source_parent, source_name)
-                removed.append(path)
-    return tuple(removed)
+                removed.append((path, source_parent, source_name, source))
+    if expected is not None:
+        try:
+            with torch.inference_mode():
+                actual = model(*verification_args, **(verification_kwargs or {}))
+            _assert_tree_close(actual, expected, rtol=rtol, atol=atol)
+        except BaseException:
+            for _, parent, name, source in removed:
+                _set_child(parent, name, source)
+            raise
+    return tuple(path for path, _, _, _ in removed)
 
 
 def _swiglu_down_path(transform: GraphTransform) -> str:
@@ -137,19 +188,31 @@ def _apply_transform(model: nn.Module, transform: GraphTransform) -> None:
             return
         if not isinstance(module, nn.Linear):
             raise TypeError(f"split_input target must be Linear: {transform.target}")
-        replacement = ConcatLinear.from_linear(module, list(transform.parameters["widths"])[:-1])
+        widths = list(transform.parameters["widths"])
+        dim = int(transform.parameters.get("dim", -1))
+        rank = transform.parameters.get("rank")
+        if (dim != -1 and (rank is None or dim % int(rank) != int(rank) - 1)) or sum(widths) != module.in_features:
+            raise ValueError(f"split_input axis/widths do not match Linear features: {transform.target}")
+        replacement = ConcatLinear.from_linear(module, widths[:-1])
     elif transform.kind == "split_output":
         if isinstance(module, SplitOutputLinear):
             return
         if not isinstance(module, nn.Linear):
             raise TypeError(f"split_output target must be Linear: {transform.target}")
-        replacement = SplitOutputLinear.from_linear(module, list(transform.parameters["widths"])[:-1])
+        widths = list(transform.parameters["widths"])
+        dim = int(transform.parameters.get("dim", -1))
+        rank = transform.parameters.get("rank")
+        if (dim != -1 and (rank is None or dim % int(rank) != int(rank) - 1)) or sum(widths) != module.out_features:
+            raise ValueError(f"split_output axis/widths do not match Linear features: {transform.target}")
+        replacement = SplitOutputLinear.from_linear(module, widths[:-1])
     elif transform.kind == "shift_unsigned":
         if isinstance(module, ShiftedLinear):
+            module.linear.unsigned = bool(transform.parameters.get("unsigned", False))
             return
         if not isinstance(module, nn.Linear):
             raise TypeError(f"shift_unsigned target must be Linear: {transform.target}")
         replacement = ShiftedLinear.from_linear(module, transform.parameters["shift"])
+        replacement.linear.unsigned = bool(transform.parameters.get("unsigned", False))
     else:
         raise ValueError(f"unknown graph transform kind: {transform.kind}")
     _set_child(parent, name, replacement)

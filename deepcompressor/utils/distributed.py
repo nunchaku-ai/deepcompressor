@@ -98,12 +98,26 @@ class DistributedRuntime:
             return torch.device("cpu")
         return torch.device("cuda", self.local_rank) if self.is_distributed else torch.device("cuda")
 
+    def _require_collectives(self) -> bool:
+        if self.world_size == 1:
+            return False
+        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+            raise RuntimeError(
+                f"distributed runtime has world_size={self.world_size}, but the process group is not initialized"
+            )
+        actual_world_size = torch.distributed.get_world_size()
+        if actual_world_size != self.world_size:
+            raise RuntimeError(
+                f"distributed world-size mismatch: runtime={self.world_size}, process_group={actual_world_size}"
+            )
+        return True
+
     def barrier(self) -> None:
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
+        if self._require_collectives():
             torch.distributed.barrier(group=_get_object_collective_group())
 
     def broadcast_object(self, obj):
-        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        if not self._require_collectives():
             return obj
         values = [obj]
         torch.distributed.broadcast_object_list(values, src=0, group=_get_object_collective_group())
@@ -112,7 +126,7 @@ class DistributedRuntime:
     def all_gather_object(self, obj) -> list:
         obj = copy_collective_payload_to_cpu(obj)
         validate_collective_payload(obj)
-        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        if not self._require_collectives():
             return [obj]
         values = [None for _ in range(self.world_size)]
         torch.distributed.all_gather_object(values, obj, group=_get_object_collective_group())

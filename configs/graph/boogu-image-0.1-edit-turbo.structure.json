@@ -3,6 +3,18 @@
     "block_paths": [
       "context_refiner.0",
       "context_refiner.1",
+      "noise_refiner.0",
+      "noise_refiner.1",
+      "ref_image_refiner.0",
+      "ref_image_refiner.1",
+      "double_stream_layers.0",
+      "double_stream_layers.1",
+      "double_stream_layers.2",
+      "double_stream_layers.3",
+      "double_stream_layers.4",
+      "double_stream_layers.5",
+      "double_stream_layers.6",
+      "double_stream_layers.7",
       "single_stream_layers.0",
       "single_stream_layers.1",
       "single_stream_layers.2",
@@ -44,7 +56,10 @@
     "declared_block_types": [
       "BooguImageTransformerBlock",
       "BooguImageContextRefinerTransformerBlock",
-      "BooguImageSingleStreamTransformerBlock"
+      "BooguImageSingleStreamTransformerBlock",
+      "BooguImageNoiseRefinerTransformerBlock",
+      "BooguImageRefImgRefinerTransformerBlock",
+      "BooguImageDoubleStreamTransformerBlock"
     ],
     "model_type": "boogu.models.transformers.transformer_boogu.BooguImageTransformer2DModel",
     "module_order": [
@@ -557,7 +572,9 @@
     "prev_module_paths": [
       "time_caption_embed.timestep_embedder.linear_1",
       "time_caption_embed.timestep_embedder.linear_2",
-      "time_caption_embed.caption_embedder.1"
+      "time_caption_embed.caption_embedder.1",
+      "x_embedder",
+      "ref_image_patch_embedder"
     ],
     "roles": {
       "context_refiner.0.attn.to_k": "attn_qkv_proj",
@@ -1446,7 +1463,7 @@
     ]
   },
   "validation": {
-    "block_paths_match": false,
+    "block_paths_match": true,
     "declared_post_roles": [
       "output_embed"
     ],
@@ -1461,29 +1478,14 @@
       "output_embed"
     ],
     "inferred_prev_roles": [
-      "time_embed"
+      "time_embed",
+      "input_embed"
     ],
-    "matches": false,
-    "missing_block_paths": [
-      "noise_refiner.0",
-      "noise_refiner.1",
-      "ref_image_refiner.0",
-      "ref_image_refiner.1",
-      "double_stream_layers.0",
-      "double_stream_layers.1",
-      "double_stream_layers.2",
-      "double_stream_layers.3",
-      "double_stream_layers.4",
-      "double_stream_layers.5",
-      "double_stream_layers.6",
-      "double_stream_layers.7"
-    ],
+    "matches": true,
+    "missing_block_paths": [],
     "missing_post_paths": [],
-    "missing_prev_paths": [
-      "ref_image_patch_embedder",
-      "x_embedder"
-    ],
+    "missing_prev_paths": [],
     "post_paths_match": true,
-    "prev_paths_match": false
+    "prev_paths_match": true
   }
 }

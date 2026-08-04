@@ -69,14 +69,15 @@ class StructureValidationReport:
 
 
 def _declared_block_types(model: nn.Module) -> tuple[str, ...]:
-    names = getattr(model, "_repeated_blocks", None) or getattr(model, "_no_split_modules", None) or ()
-    if isinstance(names, str):
-        names = (names,)
-    return tuple(names)
-
-
-def _class_name(call: GraphModuleCall) -> str:
-    return call.module_type.rsplit(".", 1)[-1]
+    repeated = getattr(model, "_repeated_blocks", None) or ()
+    no_split = getattr(model, "_no_split_modules", None) or ()
+    if isinstance(repeated, str):
+        repeated = (repeated,)
+    if isinstance(no_split, str):
+        no_split = (no_split,)
+    # `_no_split_modules` also contains embeddings and other atomic helpers on some models.
+    block_no_split = (name for name in no_split if "Block" in name)
+    return tuple(dict.fromkeys((*repeated, *block_no_split)))
 
 
 def _is_leaf_call(call: GraphModuleCall) -> bool:
@@ -137,8 +138,16 @@ def _casting_warnings(model: nn.Module, roles: dict[str, str]) -> tuple[str, ...
 def derive_structure_evidence(model: nn.Module, trace: GraphTrace) -> StructureEvidence:
     """Apply the declaration -> execution -> tensor-sharing evidence cascade."""
     declared_types = _declared_block_types(model)
+    named_modules = dict(model.named_modules())
+
+    def is_declared_block(call: GraphModuleCall) -> bool:
+        module = named_modules.get(call.path)
+        return module is not None and any(
+            cls.__name__ in declared_types for cls in type(module).__mro__
+        )
+
     block_paths = tuple(
-        dict.fromkeys(call.path for call in trace.modules if _class_name(call) in declared_types)
+        dict.fromkeys(call.path for call in trace.modules if is_declared_block(call))
     )
     leaf_calls = [call for call in trace.modules if _is_leaf_call(call)]
     module_order = tuple(call.path for call in leaf_calls)
@@ -148,9 +157,21 @@ def derive_structure_evidence(model: nn.Module, trace: GraphTrace) -> StructureE
         if any(call.path == path or call.path.startswith(f"{path}.") for path in block_paths)
     ]
     if block_indexes:
-        first_block, last_block = min(block_indexes), max(block_indexes)
-        prev_paths = tuple(call.path for call in leaf_calls[:first_block])
-        post_paths = tuple(call.path for call in leaf_calls[last_block + 1 :])
+        last_block = max(block_indexes)
+
+        def belongs_to_block(call: GraphModuleCall) -> bool:
+            return any(call.path == path or call.path.startswith(f"{path}.") for path in block_paths)
+
+        prev_paths = tuple(
+            call.path
+            for index, call in enumerate(leaf_calls)
+            if index <= last_block and not belongs_to_block(call)
+        )
+        post_paths = tuple(
+            call.path
+            for index, call in enumerate(leaf_calls)
+            if index > last_block and not belongs_to_block(call)
+        )
     else:
         prev_paths, post_paths = (), ()
     shared = defaultdict(list)
@@ -314,7 +335,12 @@ def _main(argv: list[str] | None = None) -> int:
         struct = DiffusionModelStruct.construct(model if isinstance(pipeline, nn.Module) else pipeline)
         report = compare_structure_to_struct(model, evidence, struct, graph_spec=graph_spec)
         if graph_spec is not None:
-            prune_graph_transform_sources(model, graph_spec)
+            prune_graph_transform_sources(
+                model,
+                graph_spec,
+                verification_args=tuple(input_args),
+                verification_kwargs=input_kwargs,
+            )
         payload["validation"] = dataclasses.asdict(report)
         payload["validation"]["matches"] = report.matches
     except Exception as error:

@@ -49,6 +49,7 @@ clip = ">= 0.2.0"
 [tool.poetry.group.dev.dependencies]
 matplotlib = ">= 3.8.4"
 ipython = ">= 8.0.0"
+pytest = ">= 8.0.0"
 
 [build-system]
 requires = ["poetry-core"]

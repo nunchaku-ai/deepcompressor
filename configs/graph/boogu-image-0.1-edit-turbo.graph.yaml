@@ -9,6 +9,7 @@ transforms:
   - context_refiner.0.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: context_refiner.0.feed_forward
@@ -28,6 +29,7 @@ transforms:
   - context_refiner.1.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: context_refiner.1.feed_forward
@@ -47,6 +49,7 @@ transforms:
   - noise_refiner.0.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: noise_refiner.0.feed_forward
@@ -66,6 +69,7 @@ transforms:
   - noise_refiner.1.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: noise_refiner.1.feed_forward
@@ -85,6 +89,7 @@ transforms:
   - ref_image_refiner.0.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: ref_image_refiner.0.feed_forward
@@ -104,6 +109,7 @@ transforms:
   - ref_image_refiner.1.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: ref_image_refiner.1.feed_forward
@@ -123,6 +129,7 @@ transforms:
   - double_stream_layers.0.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.0.img_instruct_attn.processor.instruct_to_qkv
@@ -132,6 +139,7 @@ transforms:
   - double_stream_layers.0.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.0.img_self_attn.to_qkv
@@ -141,6 +149,7 @@ transforms:
   - double_stream_layers.0.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.0.img_feed_forward
@@ -170,6 +179,7 @@ transforms:
   - double_stream_layers.1.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.1.img_instruct_attn.processor.instruct_to_qkv
@@ -179,6 +189,7 @@ transforms:
   - double_stream_layers.1.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.1.img_self_attn.to_qkv
@@ -188,6 +199,7 @@ transforms:
   - double_stream_layers.1.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.1.img_feed_forward
@@ -217,6 +229,7 @@ transforms:
   - double_stream_layers.2.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.2.img_instruct_attn.processor.instruct_to_qkv
@@ -226,6 +239,7 @@ transforms:
   - double_stream_layers.2.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.2.img_self_attn.to_qkv
@@ -235,6 +249,7 @@ transforms:
   - double_stream_layers.2.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.2.img_feed_forward
@@ -264,6 +279,7 @@ transforms:
   - double_stream_layers.3.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.3.img_instruct_attn.processor.instruct_to_qkv
@@ -273,6 +289,7 @@ transforms:
   - double_stream_layers.3.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.3.img_self_attn.to_qkv
@@ -282,6 +299,7 @@ transforms:
   - double_stream_layers.3.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.3.img_feed_forward
@@ -311,6 +329,7 @@ transforms:
   - double_stream_layers.4.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.4.img_instruct_attn.processor.instruct_to_qkv
@@ -320,6 +339,7 @@ transforms:
   - double_stream_layers.4.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.4.img_self_attn.to_qkv
@@ -329,6 +349,7 @@ transforms:
   - double_stream_layers.4.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.4.img_feed_forward
@@ -358,6 +379,7 @@ transforms:
   - double_stream_layers.5.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.5.img_instruct_attn.processor.instruct_to_qkv
@@ -367,6 +389,7 @@ transforms:
   - double_stream_layers.5.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.5.img_self_attn.to_qkv
@@ -376,6 +399,7 @@ transforms:
   - double_stream_layers.5.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.5.img_feed_forward
@@ -405,6 +429,7 @@ transforms:
   - double_stream_layers.6.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.6.img_instruct_attn.processor.instruct_to_qkv
@@ -414,6 +439,7 @@ transforms:
   - double_stream_layers.6.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.6.img_self_attn.to_qkv
@@ -423,6 +449,7 @@ transforms:
   - double_stream_layers.6.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.6.img_feed_forward
@@ -452,6 +479,7 @@ transforms:
   - double_stream_layers.7.img_instruct_attn.processor.img_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.7.img_instruct_attn.processor.instruct_to_qkv
@@ -461,6 +489,7 @@ transforms:
   - double_stream_layers.7.img_instruct_attn.processor.instruct_to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_qkv
   target: double_stream_layers.7.img_self_attn.to_qkv
@@ -470,6 +499,7 @@ transforms:
   - double_stream_layers.7.img_self_attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: double_stream_layers.7.img_feed_forward
@@ -499,6 +529,7 @@ transforms:
   - single_stream_layers.0.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.0.feed_forward
@@ -518,6 +549,7 @@ transforms:
   - single_stream_layers.1.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.1.feed_forward
@@ -537,6 +569,7 @@ transforms:
   - single_stream_layers.2.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.2.feed_forward
@@ -556,6 +589,7 @@ transforms:
   - single_stream_layers.3.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.3.feed_forward
@@ -575,6 +609,7 @@ transforms:
   - single_stream_layers.4.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.4.feed_forward
@@ -594,6 +629,7 @@ transforms:
   - single_stream_layers.5.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.5.feed_forward
@@ -613,6 +649,7 @@ transforms:
   - single_stream_layers.6.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.6.feed_forward
@@ -632,6 +669,7 @@ transforms:
   - single_stream_layers.7.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.7.feed_forward
@@ -651,6 +689,7 @@ transforms:
   - single_stream_layers.8.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.8.feed_forward
@@ -670,6 +709,7 @@ transforms:
   - single_stream_layers.9.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.9.feed_forward
@@ -689,6 +729,7 @@ transforms:
   - single_stream_layers.10.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.10.feed_forward
@@ -708,6 +749,7 @@ transforms:
   - single_stream_layers.11.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.11.feed_forward
@@ -727,6 +769,7 @@ transforms:
   - single_stream_layers.12.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.12.feed_forward
@@ -746,6 +789,7 @@ transforms:
   - single_stream_layers.13.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.13.feed_forward
@@ -765,6 +809,7 @@ transforms:
   - single_stream_layers.14.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.14.feed_forward
@@ -784,6 +829,7 @@ transforms:
   - single_stream_layers.15.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.15.feed_forward
@@ -803,6 +849,7 @@ transforms:
   - single_stream_layers.16.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.16.feed_forward
@@ -822,6 +869,7 @@ transforms:
   - single_stream_layers.17.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.17.feed_forward
@@ -841,6 +889,7 @@ transforms:
   - single_stream_layers.18.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.18.feed_forward
@@ -860,6 +909,7 @@ transforms:
   - single_stream_layers.19.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.19.feed_forward
@@ -879,6 +929,7 @@ transforms:
   - single_stream_layers.20.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.20.feed_forward
@@ -898,6 +949,7 @@ transforms:
   - single_stream_layers.21.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.21.feed_forward
@@ -917,6 +969,7 @@ transforms:
   - single_stream_layers.22.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.22.feed_forward
@@ -936,6 +989,7 @@ transforms:
   - single_stream_layers.23.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.23.feed_forward
@@ -955,6 +1009,7 @@ transforms:
   - single_stream_layers.24.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.24.feed_forward
@@ -974,6 +1029,7 @@ transforms:
   - single_stream_layers.25.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.25.feed_forward
@@ -993,6 +1049,7 @@ transforms:
   - single_stream_layers.26.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.26.feed_forward
@@ -1012,6 +1069,7 @@ transforms:
   - single_stream_layers.27.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.27.feed_forward
@@ -1031,6 +1089,7 @@ transforms:
   - single_stream_layers.28.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.28.feed_forward
@@ -1050,6 +1109,7 @@ transforms:
   - single_stream_layers.29.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.29.feed_forward
@@ -1069,6 +1129,7 @@ transforms:
   - single_stream_layers.30.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.30.feed_forward
@@ -1088,6 +1149,7 @@ transforms:
   - single_stream_layers.31.attn.to_v
   parameters:
     remove_sources: true
+    dispatch: target_presence
   reason: linear projections share the same runtime input tensor
 - kind: fuse_swiglu
   target: single_stream_layers.31.feed_forward

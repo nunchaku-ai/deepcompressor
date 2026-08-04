@@ -15,20 +15,16 @@ from diffusers.models.attention_processor import Attention
 from diffusers.models.transformers.transformer_flux import (
     FluxAttention,
     FluxSingleTransformerBlock,
-    FluxTransformerBlock,
 )
-from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
 
 try:
     from diffusers.models.transformers.transformer_flux2 import (
         Flux2Attention,
         Flux2SingleTransformerBlock,
-        Flux2TransformerBlock,
     )
 except ImportError:
     Flux2Attention = None
     Flux2SingleTransformerBlock = None
-    Flux2TransformerBlock = None
 
 try:
     from diffusers.models.transformers.transformer_wan import WanAttention, WanTransformerBlock
@@ -52,6 +48,11 @@ from deepcompressor.utils.common import tree_collate
 
 from deepcompressor.app.diffusion.nn.struct import DiffusionBlockStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.dataset.base import DiffusionDataset
+from deepcompressor.app.diffusion.models import model_plugin_registry
+
+_CALIB_BLOCK_TYPES = tuple(
+    dict.fromkeys((JointTransformerBlock,) + model_plugin_registry.block_types())
+)
 
 __all__ = [
     "DiffusionCalibCacheLoaderConfig",
@@ -356,14 +357,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             assert len(args) == 0, f"Invalid args: {args}"
         else:
             hidden_states = args[0]
-        block_types = (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)
-        if Flux2TransformerBlock is not None:
-            block_types = block_types + (Flux2TransformerBlock,)
-        if Flux2SingleTransformerBlock is not None:
-            block_types = block_types + (Flux2SingleTransformerBlock,)
-        if WanTransformerBlock is not None:
-            block_types = block_types + (WanTransformerBlock,)
-        if isinstance(m, block_types):
+        if isinstance(m, _CALIB_BLOCK_TYPES):
             if "encoder_hidden_states" in kwargs:
                 encoder_hidden_states = kwargs.pop("encoder_hidden_states")
             else:
@@ -446,12 +440,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             return {0: outputs.detach().cpu()}
 
         # Blocks that may return (encoder_hidden_states, hidden_states) tuple or just hidden_states
-        block_types = (FluxTransformerBlock, JointTransformerBlock, FluxSingleTransformerBlock, QwenImageTransformerBlock)
-        if Flux2TransformerBlock is not None:
-            block_types = block_types + (Flux2TransformerBlock,)
-        if Flux2SingleTransformerBlock is not None:
-            block_types = block_types + (Flux2SingleTransformerBlock,)
-        if isinstance(m, block_types):
+        if isinstance(m, _CALIB_BLOCK_TYPES):
             if isinstance(outputs, torch.Tensor):
                 return {0: outputs.detach().cpu()}
             assert isinstance(outputs, tuple) and len(outputs) == 2

@@ -175,7 +175,6 @@ class SgfrPlugin(DiffusionModelPlugin):
     names = ("flux2-klein-9b-distilled-sgfr",)
     family = "flux2"
     requires = ("peft", "safetensors")
-    struct_kind = "flux2"
 
     def build_device(self, cfg):
         return "cpu"
@@ -279,6 +278,23 @@ class SgfrPlugin(DiffusionModelPlugin):
         )
 
         return (Flux2TransformerBlock, Flux2SingleTransformerBlock)
+
+    def attention_types(self):
+        from .flux2_klein import Flux2KleinPlugin
+
+        return Flux2KleinPlugin().attention_types()
+
+    def feed_forward_types(self):
+        from .flux2_klein import Flux2KleinPlugin
+
+        return Flux2KleinPlugin().feed_forward_types()
+
+    def struct_factory(self, kind):
+        if kind == "model":
+            from .flux2_klein import Flux2Struct
+
+            return Flux2Struct._default_construct
+        return None
 
 
 model_plugin_registry.register(SgfrPlugin)

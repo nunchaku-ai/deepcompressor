@@ -102,6 +102,24 @@ class DiffusionDistributedSafetyTest(unittest.TestCase):
         context = DistributedPtqContext(runtime=DistributedRuntime())
         self.assertEqual(context.rank_zero_decide(lambda: "load"), "load")
 
+    def test_context_always_initializes_torchrun_process_group(self) -> None:
+        runtime = DistributedRuntime()
+        with mock.patch("deepcompressor.app.diffusion.dist.get_distributed_runtime", return_value=runtime) as create:
+            context = DistributedPtqContext.create()
+
+        create.assert_called_once_with(initialize=True)
+        self.assertIs(context.runtime, runtime)
+
+    def test_multi_rank_collectives_fail_if_process_group_is_missing(self) -> None:
+        runtime = DistributedRuntime(rank=1, local_rank=1, world_size=2)
+        with mock.patch("torch.distributed.is_initialized", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "process group is not initialized"):
+                runtime.broadcast_object(None)
+            with self.assertRaisesRegex(RuntimeError, "process group is not initialized"):
+                runtime.all_gather_object("fingerprint")
+            with self.assertRaisesRegex(RuntimeError, "process group is not initialized"):
+                runtime.barrier()
+
 
 class DiffusionTaskShardingTest(unittest.TestCase):
     def test_greedy_assignment_balances_unequal_tasks(self) -> None:

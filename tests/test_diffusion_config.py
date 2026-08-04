@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 
+import dataclasses
+import json
+import tempfile
 import unittest
 from itertools import product
-import tempfile
 from pathlib import Path
 
 import torch
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.dataset.calib import DiffusionCalibCacheLoaderConfig
+from deepcompressor.app.diffusion.eval import config as eval_config_module
 from deepcompressor.app.diffusion.eval.config import DiffusionEvalConfig
 from deepcompressor.app.diffusion.pipeline.config import LoRAConfig
-from deepcompressor.app.diffusion.dataset.calib import DiffusionCalibCacheLoaderConfig
 from deepcompressor.app.diffusion.selectors import expand_selector_args
 
 
@@ -39,6 +42,21 @@ class DiffusionConfigTest(unittest.TestCase):
             "extra": tuple(quant.extra_wgts.includes) if quant.extra_wgts else (),
         }
 
+    @staticmethod
+    def _phase0_skip_snapshot(quant):
+        return {
+            "wgts": list(quant.wgts.skips) if quant.wgts else [],
+            "wgts_calib_range": list(quant.wgts.calib_range.skips) if quant.wgts and quant.wgts.calib_range else [],
+            "gptq": list(quant.wgts.kernel_gptq.skips) if quant.wgts and quant.wgts.kernel_gptq else [],
+            "low_rank": list(quant.wgts.low_rank.skips) if quant.wgts and quant.wgts.low_rank else [],
+            "ipts": list(quant.ipts.skips) if quant.ipts else [],
+            "ipts_calib_range": list(quant.ipts.calib_range.skips) if quant.ipts and quant.ipts.calib_range else [],
+            "opts": list(quant.opts.skips) if quant.opts else [],
+            "opts_calib_range": list(quant.opts.calib_range.skips) if quant.opts and quant.opts.calib_range else [],
+            "smooth": list(quant.smooth.proj.skips) if quant.smooth and quant.smooth.proj else [],
+            "extra_wgts": list(quant.extra_wgts.includes) if quant.extra_wgts else [],
+        }
+
     def test_unset_calibration_batches_inherit_dataset_batch_size(self) -> None:
         config = _parse_model("pixart-sigma")
         targets = [
@@ -51,6 +69,9 @@ class DiffusionConfigTest(unittest.TestCase):
         ]
 
         self.assertTrue(all(target.sample_batch_size == 256 for target in targets if target is not None))
+
+    def test_image_metrics_entrypoint_is_imported(self) -> None:
+        self.assertTrue(callable(eval_config_module.compute_image_metrics))
 
     def test_single_calibration_sample_load_does_not_build_full_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as dirpath:
@@ -142,18 +163,17 @@ class DiffusionConfigTest(unittest.TestCase):
                 self.assertEqual(quant.enabled_smooth, recipe.startswith("w4a4"))
                 self.assertEqual(quant.wgts.enabled_low_rank, recipe == "w4a4-svd-gptq")
                 self.assertEqual(quant.wgts.enabled_gptq, recipe != "bf16")
-                self.assertTrue(quant.generate_default_dirname())
+                if quant_format == "nvfp4" and recipe == "w4a16-gptq":
+                    self.assertEqual(str(quant.wgts.dtype), "sfp4_e2m1_all")
+                    extra_includes = quant.extra_wgts.includes if quant.extra_wgts is not None else []
+                    self.assertTrue(all("norm" in key for key in extra_includes))
 
-    def test_svd_gptq_selector_preserves_legacy_skip_and_directory_identity(self) -> None:
+    def test_svd_gptq_selector_matches_phase0_baseline(self) -> None:
+        baseline_path = Path(__file__).resolve().parents[1] / "reports/refactor/phase0-baseline-990f217.json"
+        snapshots = json.loads(baseline_path.read_text(encoding="utf-8"))["config_snapshots"]
         models = ("flux.1-dev", "qwenimage", "flux2-klein", "boogu-image-edit-turbo")
         for model, quant_format in product(models, ("int4", "nvfp4")):
             with self.subTest(model=model, format=quant_format):
-                legacy_args = [
-                    f"examples/diffusion/configs/model/{model}.yaml",
-                    f"examples/diffusion/configs/svdquant/{quant_format}.yaml",
-                    "examples/diffusion/configs/svdquant/gptq.yaml",
-                ]
-                legacy, _ = DiffusionPtqRunConfig.get_parser().parse_args(legacy_args)
                 selected, _ = DiffusionPtqRunConfig.get_parser().parse_args(
                     expand_selector_args(
                         [
@@ -168,12 +188,10 @@ class DiffusionConfigTest(unittest.TestCase):
                         ]
                     )
                 )
-
-                self.assertEqual(self._skip_snapshot(selected.quant), self._skip_snapshot(legacy.quant))
-                self.assertEqual(
-                    selected.quant.generate_default_dirname(), legacy.quant.generate_default_dirname()
-                )
-                self.assertEqual(selected.cache.path, legacy.cache.path)
+                expected = snapshots[f"{model}/{quant_format}"]
+                self.assertEqual(self._phase0_skip_snapshot(selected.quant), expected["skips"])
+                self.assertEqual(selected.quant.generate_default_dirname(), expected["default_dirname"])
+                self.assertEqual(dataclasses.asdict(selected.cache.path), expected["cache_paths"])
 
 
 if __name__ == "__main__":

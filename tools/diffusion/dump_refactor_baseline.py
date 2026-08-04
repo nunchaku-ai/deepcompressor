@@ -50,12 +50,20 @@ def _boundary_declarations() -> dict[str, dict[str, str]]:
         "norm_out_rkey",
         "proj_out_rkey",
     )
-    result = {}
-    for name in ("UNetStruct", "DiTStruct", "FluxStruct", "Flux2Struct", "BooguStruct"):
+    from deepcompressor.app.diffusion.models import model_plugin_registry
+
+    candidates = {}
+    for name in ("UNetStruct", "DiTStruct", "DualBlockDiTStruct"):
         struct = getattr(structs, name, None)
         if struct is not None:
-            result[name] = {field: getattr(struct, field) for field in fields if hasattr(struct, field)}
-    return result
+            candidates[name] = struct
+    for plugin in model_plugin_registry.plugins:
+        for struct in plugin.struct_classes():
+            candidates.setdefault(struct.__name__, struct)
+    return {
+        name: {field: getattr(struct, field) for field in fields if hasattr(struct, field)}
+        for name, struct in candidates.items()
+    }
 
 
 def _atomic_json_dump(value: object, path: Path) -> None:
