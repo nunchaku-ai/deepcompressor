@@ -93,6 +93,17 @@ Sharding requires every calibration sample to reach a block with the same auxili
 arguments, which is not true for datasets that mix resolutions or sequence lengths. Such a dataset
 fails with an explicit error rather than letting ranks drift apart.
 
+Three further axes spread the search itself rather than the forward pass, and each is a plain
+boolean: `quant.smooth.task_parallel` splits the smoothing candidates,
+`quant.wgts.low_rank.task_parallel` splits the SVD branches, and
+`quant.wgts.kernel_gptq.task_parallel` gives each key module of a block to a different rank. The
+GPTQ axis is exact rather than approximate: a block's key modules are independent under GPTQ because
+each builds its Hessian from its own cached input, and the whole block's inputs were captured in one
+forward before any module was quantized. Every rank ends up holding all of the new weights, so the
+next block's calibration forward runs through the same weights it would have on one GPU. Turning any
+of these on does not change cache paths, so a run can switch between one and many GPUs and still
+reuse what it already computed.
+
 ## 6. Required checks
 
 - Plugin selection, optional dependency failure, and CPU-deferred build behavior.

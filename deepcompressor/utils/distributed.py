@@ -15,6 +15,8 @@ __all__ = [
     "validate_collective_payload",
 ]
 
+_TENSOR_DEVICE_BY_BACKEND = {"nccl": "cuda"}
+
 _OBJECT_COLLECTIVE_GROUP = None
 _OBJECT_COLLECTIVE_WORLD = None
 
@@ -31,6 +33,15 @@ def _get_object_collective_group():
         _OBJECT_COLLECTIVE_GROUP = torch.distributed.new_group(backend="gloo")
         _OBJECT_COLLECTIVE_WORLD = world
     return _OBJECT_COLLECTIVE_GROUP
+
+
+def _get_tensor_collective_group(tensor: torch.Tensor):
+    """Route a tensor collective away from the default group when the device does not match."""
+    backend = str(torch.distributed.get_backend()).lower()
+    required_device = _TENSOR_DEVICE_BY_BACKEND.get(backend)
+    if required_device is None or tensor.device.type == required_device:
+        return None
+    return _get_object_collective_group()
 
 
 def copy_collective_payload_to_cpu(value: tp.Any) -> tp.Any:
@@ -122,6 +133,19 @@ class DistributedRuntime:
         values = [obj]
         torch.distributed.broadcast_object_list(values, src=0, group=_get_object_collective_group())
         return values[0]
+
+    def broadcast_tensor_(self, tensor: torch.Tensor, src: int) -> torch.Tensor:
+        """Broadcast a tensor in place from ``src`` onto every rank.
+
+        Unlike the object collectives this keeps device tensors on the device, so it is the
+        cheap way to republish a result that every rank must hold identically.
+        """
+        if not self._require_collectives():
+            return tensor
+        if not tensor.is_contiguous():
+            raise ValueError("broadcast payload must be contiguous")
+        torch.distributed.broadcast(tensor, src=src, group=_get_tensor_collective_group(tensor))
+        return tensor
 
     def all_gather_object(self, obj) -> list:
         obj = copy_collective_payload_to_cpu(obj)

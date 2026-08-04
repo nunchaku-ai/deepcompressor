@@ -161,6 +161,7 @@ class DistributedPtqContext:
     sample_sharding: bool = False
     smooth_task_parallel: bool = False
     low_rank_task_parallel: bool = False
+    gptq_task_parallel: bool = False
 
     @classmethod
     def create(
@@ -169,12 +170,14 @@ class DistributedPtqContext:
         sample_sharding: bool = False,
         smooth_task_parallel: bool = False,
         low_rank_task_parallel: bool = False,
+        gptq_task_parallel: bool = False,
     ) -> "DistributedPtqContext":
         return cls(
             runtime=get_distributed_runtime(initialize=True),
             sample_sharding=sample_sharding,
             smooth_task_parallel=smooth_task_parallel,
             low_rank_task_parallel=low_rank_task_parallel,
+            gptq_task_parallel=gptq_task_parallel,
         )
 
     @property

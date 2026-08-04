@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Sample-sharded layer activation iteration for diffusion PTQ."""
+"""Parallel axes for diffusion PTQ calibration."""
 
 import gc
 import hashlib
@@ -25,7 +25,7 @@ from .file_cache import (
     make_file_cache_dir,
 )
 
-__all__ = ["iter_layer_activations", "sample_sharding_enabled"]
+__all__ = ["gptq_task_parallel_enabled", "iter_layer_activations", "sample_sharding_enabled"]
 
 _LayerYield = tuple[
     str,
@@ -33,13 +33,27 @@ _LayerYield = tuple[
 ]
 
 
-def sample_sharding_enabled(config: DiffusionQuantConfig, dist: DistributedRuntime) -> bool:
-    """Report whether calibration samples should be split across ranks."""
+def _collectives_ready(dist: DistributedRuntime | None) -> bool:
     return bool(
-        config.calib.sample_sharding
+        dist is not None
         and dist.is_distributed
         and torch.distributed.is_available()
         and torch.distributed.is_initialized()
+    )
+
+
+def sample_sharding_enabled(config: DiffusionQuantConfig, dist: DistributedRuntime | None) -> bool:
+    """Report whether calibration samples should be split across ranks."""
+    return bool(config.calib.sample_sharding and _collectives_ready(dist))
+
+
+def gptq_task_parallel_enabled(config: DiffusionQuantConfig, dist: DistributedRuntime | None) -> bool:
+    """Report whether a block's key modules should be quantized one rank each."""
+    return bool(
+        config.enabled_wgts
+        and config.wgts.enabled_gptq
+        and config.wgts.kernel_gptq.task_parallel
+        and _collectives_ready(dist)
     )
 
 

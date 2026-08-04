@@ -170,7 +170,7 @@ class DiffusionTaskShardingTest(unittest.TestCase):
                 args=(2, rendezvous, dirpath),
                 nprocs=2,
                 join=True,
-                start_method="fork",
+                start_method="spawn",
             )
             rank_results = [torch.load(Path(dirpath) / f"result-{rank}.pt", weights_only=True) for rank in range(2)]
 

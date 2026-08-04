@@ -8,10 +8,12 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from deepcompressor.app.diffusion.dist import greedy_task_assignments
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.data.zero import ZeroPointDomain
 from deepcompressor.nn.patch.lowrank import LowRankBranch
 from deepcompressor.utils import tools
+from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
 
 from ..nn.struct import (
     DiffusionAttentionStruct,
@@ -22,7 +24,7 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
-from .sharding import iter_layer_activations
+from .sharding import gptq_task_parallel_enabled, iter_layer_activations
 from .utils import get_needs_inputs_fn, wrap_joint_attn
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
@@ -289,6 +291,146 @@ def update_diffusion_block_weight_quantizer_state_dict(
     tools.logging.Formatter.indent_dec()
 
 
+def _quantize_key_module_weight(
+    task: tuple,
+    config: DiffusionQuantConfig,
+    quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
+    layer_cache: dict[str, IOTensorsCache],
+    return_with_quant: bool,
+):
+    """Quantize one key module's weight without touching the module."""
+    logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
+    module_key, module_name, module, parent, field_name = task
+    logger.debug("- Quantizing %s.weight", module_name)
+    config_wgts = config.wgts
+    if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
+        config_wgts = config.extra_wgts
+    logger.debug("  + quant_dtype: %s", str(config_wgts.dtype))
+    logger.debug("  + group_shape: %s", str(config_wgts.group_shapes))
+    logger.debug("  + scale_dtype: %s", str(config_wgts.scale_dtypes))
+    quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key)
+    quantizer.load_state_dict(quantizer_state_dict[module_name], device=module.weight.device)
+    return quantizer.quantize(
+        module.weight.data,
+        inputs=layer_cache[
+            _get_input_cache_name(module_name, parent, field_name)
+        ].inputs.front() if layer_cache else None,
+        return_with_dequant=True,
+        return_with_quant=return_with_quant,
+    )
+
+
+def _apply_quantized_weight(
+    task: tuple,
+    config: DiffusionQuantConfig,
+    qweight: torch.Tensor,
+) -> None:
+    """Install a quantized weight, keeping the compensating low-rank branch if configured."""
+    module_key, module_name, module, _, _ = task
+    if (
+        config.wgts.enabled_low_rank
+        and config.wgts.low_rank.is_enabled_for(module_key)
+        and config.wgts.low_rank.compensate
+        and config.wgts.low_rank.num_iters <= 1
+    ):
+        logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
+        logger.debug("- Adding compensate low-rank branch to %s (side)", module_name)
+        LowRankBranch(
+            in_features=module.weight.shape[1],
+            out_features=module.weight.shape[0],
+            rank=config.wgts.low_rank.rank,
+            weight=module.weight.data - qweight,
+        ).as_hook().register(module)
+    module.weight.data = qweight
+
+
+def _collect_scale_state_dict(
+    param_name: str,
+    config: DiffusionQuantConfig,
+    result,
+) -> dict[str, torch.Tensor | float | None]:
+    scale_state_dict = dict(result.scale.state_dict(f"{param_name}.scale"))
+    zero_name = "scaled_zero" if config.wgts.zero_point is ZeroPointDomain.PostScale else "zero"
+    if isinstance(result.zero, torch.Tensor):
+        scale_state_dict[f"{param_name}.{zero_name}"] = result.zero.to("cpu")
+    else:
+        scale_state_dict[f"{param_name}.{zero_name}"] = result.zero
+    return scale_state_dict
+
+
+def _quantize_block_weights_across_ranks(
+    name: str,
+    tasks: list[tuple],
+    config: DiffusionQuantConfig,
+    quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
+    layer_cache: dict[str, IOTensorsCache],
+    return_with_scale_state_dict: bool,
+    dist: DistributedRuntime,
+) -> dict[str, torch.Tensor | float | None]:
+    """Quantize a block's key modules one rank each, then republish every result.
+
+    The key modules of a block are independent under GPTQ: each builds its Hessian from
+    its own cached input, and the whole block's inputs were captured in a single forward
+    before any of them was quantized. Splitting them over ranks therefore reproduces the
+    serial result exactly, provided every rank ends up holding all of the new weights --
+    the next block's calibration forward runs through them.
+    """
+    # A mismatched module list or a weight sitting on a different device type would make the ranks
+    # pick different broadcasts and hang, so disagreement has to surface as an error.
+    layout = [(task[1], task[2].weight.device.type) for task in tasks]
+    peers = dist.all_gather_object((layout, return_with_scale_state_dict))
+    for rank, (peer_layout, _) in enumerate(peers):
+        if peer_layout != layout:
+            raise RuntimeError(
+                f"Rank {dist.rank} and rank {rank} disagree on the key modules of block {name} "
+                f"({len(layout)} vs {len(peer_layout)} modules); GPTQ task parallelism requires an "
+                "identical module list on identical device types on every rank."
+            )
+    if not tasks:
+        return {}
+    # Not every rank saves the model, but each scale is produced by whichever rank owns the module,
+    # so if anyone wants the scales then everyone has to compute them.
+    collect_scales = any(wants_scales for _, wants_scales in peers)
+
+    owners = greedy_task_assignments([task[2].weight.numel() for task in tasks], dist.world_size)
+    owner_by_index = {index: assignment.rank for assignment in owners for index in assignment.indexes}
+    local_results = {
+        index: _quantize_key_module_weight(tasks[index], config, quantizer_state_dict, layer_cache, collect_scales)
+        for index in owners[dist.rank].indexes
+    }
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    local_scales: dict[str, torch.Tensor | float | None] = {}
+    for index, task in enumerate(tasks):
+        module = task[2]
+        result = local_results.pop(index, None)
+        if result is None:
+            qweight = torch.empty_like(module.weight.data, memory_format=torch.contiguous_format)
+        else:
+            qweight = result.data.contiguous()
+            if qweight.shape != module.weight.shape or qweight.dtype != module.weight.dtype:
+                raise RuntimeError(
+                    f"Quantized weight for {task[1]} is {tuple(qweight.shape)} {qweight.dtype}, "
+                    f"but the module holds {tuple(module.weight.shape)} {module.weight.dtype}; "
+                    "task parallelism cannot republish it."
+                )
+            if collect_scales:
+                local_scales.update(_collect_scale_state_dict(f"{task[1]}.weight", config, result))
+            del result
+        dist.broadcast_tensor_(qweight, src=owner_by_index[index])
+        _apply_quantized_weight(task, config, qweight)
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    if not collect_scales:
+        return {}
+    scale_state_dict: dict[str, torch.Tensor | float | None] = {}
+    for shard in dist.all_gather_object(local_scales):
+        scale_state_dict.update(shard)
+    return scale_state_dict if return_with_scale_state_dict else {}
+
+
 @torch.inference_mode()
 def quantize_diffusion_block_weights(
     layer: DiffusionModuleStruct | DiffusionBlockStruct,
@@ -296,6 +438,7 @@ def quantize_diffusion_block_weights(
     quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
     layer_cache: dict[str, IOTensorsCache] = None,
     return_with_scale_state_dict: bool = False,
+    dist: DistributedRuntime | None = None,
 ) -> dict[str, torch.Tensor | float | None]:
     """Quantize the weights of a block of a diffusion model.
 
@@ -310,8 +453,8 @@ def quantize_diffusion_block_weights(
             The cache of the layer.
         return_with_scale_state_dict (`bool`, *optional*, defaults to `False`):
             Whether to return the scale state dict.
-        branch_only (`bool`, *optional*, defaults to `False`):
-            Whether to stop after restoring or calibrating low-rank branches.
+        dist (`DistributedRuntime`, *optional*, defaults to `None`):
+            The distributed runtime used when GPTQ task parallelism is enabled.
 
     Returns:
         `dict[str, torch.Tensor | float | None]`:
@@ -320,56 +463,28 @@ def quantize_diffusion_block_weights(
     logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
     logger.debug("- Quantizing weights: block %s", layer.name)
     layer_cache = layer_cache or {}
-
-    scale_state_dict: dict[str, torch.Tensor | float | None] = {}
+    tasks = [task for task in layer.named_key_modules() if task[1] in quantizer_state_dict]
 
     tools.logging.Formatter.indent_inc()
-    for module_key, module_name, module, parent, field_name in layer.named_key_modules():
-        if module_name in quantizer_state_dict:
-            param_name = f"{module_name}.weight"
-            logger.debug("- Quantizing %s", param_name)
-            config_wgts = config.wgts
-            if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-                config_wgts = config.extra_wgts
-            logger.debug("  + quant_dtype: %s", str(config_wgts.dtype))
-            logger.debug("  + group_shape: %s", str(config_wgts.group_shapes))
-            logger.debug("  + scale_dtype: %s", str(config_wgts.scale_dtypes))
-            quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key)
-            quantizer.load_state_dict(quantizer_state_dict[module_name], device=module.weight.device)
-            result = quantizer.quantize(
-                module.weight.data,
-                inputs=layer_cache[
-                    _get_input_cache_name(module_name, parent, field_name)
-                ].inputs.front() if layer_cache else None,
-                return_with_dequant=True,
-                return_with_quant=return_with_scale_state_dict,
+    try:
+        if gptq_task_parallel_enabled(config, dist):
+            return _quantize_block_weights_across_ranks(
+                layer.name, tasks, config, quantizer_state_dict, layer_cache, return_with_scale_state_dict, dist
             )
-            if (
-                config.wgts.enabled_low_rank
-                and config.wgts.low_rank.is_enabled_for(module_key)
-                and config.wgts.low_rank.compensate
-                and config.wgts.low_rank.num_iters <= 1
-            ):
-                logger.debug("- Adding compensate low-rank branch to %s (side)", module_name)
-                LowRankBranch(
-                    in_features=module.weight.shape[1],
-                    out_features=module.weight.shape[0],
-                    rank=config.wgts.low_rank.rank,
-                    weight=module.weight.data - result.data,
-                ).as_hook().register(module)
-            module.weight.data = result.data
+        scale_state_dict: dict[str, torch.Tensor | float | None] = {}
+        for task in tasks:
+            result = _quantize_key_module_weight(
+                task, config, quantizer_state_dict, layer_cache, return_with_scale_state_dict
+            )
             if return_with_scale_state_dict:
-                scale_state_dict.update(result.scale.state_dict(f"{param_name}.scale"))
-                zero_name = "scaled_zero" if config.wgts.zero_point is ZeroPointDomain.PostScale else "zero"
-                if isinstance(result.zero, torch.Tensor):
-                    scale_state_dict[f"{param_name}.{zero_name}"] = result.zero.to("cpu")
-                else:
-                    scale_state_dict[f"{param_name}.{zero_name}"] = result.zero
+                scale_state_dict.update(_collect_scale_state_dict(f"{task[1]}.weight", config, result))
+            _apply_quantized_weight(task, config, result.data)
             del result
             gc.collect()
             torch.cuda.empty_cache()
-    tools.logging.Formatter.indent_dec()
-    return scale_state_dict
+        return scale_state_dict
+    finally:
+        tools.logging.Formatter.indent_dec()
 
 
 @torch.inference_mode()
@@ -380,6 +495,7 @@ def quantize_diffusion_weights(
     branch_state_dict: dict[str, dict[str, torch.Tensor]] | None = None,
     return_with_scale_state_dict: bool = False,
     branch_only: bool = False,
+    dist: DistributedRuntime | None = None,
 ) -> tuple[
     dict[str, dict[str, torch.Tensor | float | None]],
     dict[str, dict[str, torch.Tensor]],
@@ -398,6 +514,8 @@ def quantize_diffusion_weights(
             The state dict of the low-rank branches.
         return_with_scale_state_dict (`bool`, *optional*, defaults to `False`):
             Whether to return the scale state dict.
+        dist (`DistributedRuntime`, *optional*, defaults to `None`):
+            The distributed runtime used when GPTQ task parallelism is enabled.
 
     Returns:
         `tuple[
@@ -411,6 +529,7 @@ def quantize_diffusion_weights(
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
+    dist = dist or get_distributed_runtime(initialize=False)
     quantizer_state_dict = quantizer_state_dict or {}
     branch_state_dict = branch_state_dict or {}
 
@@ -517,6 +636,7 @@ def quantize_diffusion_weights(
             layer_cache=layer_cache,
             quantizer_state_dict=quantizer_state_dict,
             return_with_scale_state_dict=return_with_scale_state_dict,
+            dist=dist,
         )
         scale_state_dict.update(layer_scale_state_dict)
     return quantizer_state_dict, branch_state_dict, scale_state_dict

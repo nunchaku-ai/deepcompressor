@@ -34,10 +34,12 @@ class DiffusionGPTQConfig(SkipBasedConfig, QuantGptqConfig):
             The number of tries for the inverse.
         hessian_block_size (`int`, *optional*, defaults to `-1`):
             The block size when calculing the Hessian.
+        task_parallel (`bool`, *optional*, defaults to `False`):
+            Whether to spread the key modules of a block over the available ranks.
         skips: list[str] = field(default_factory=list)
     """
 
-    pass
+    task_parallel: bool = False
 
 
 @configclass

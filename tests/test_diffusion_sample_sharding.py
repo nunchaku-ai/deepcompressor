@@ -116,7 +116,7 @@ def _orig_weights_worker(rank: int, world_size: int, rendezvous: str, output_dir
 def _spawn(worker, output_dir: str, *args) -> list[dict]:
     rendezvous = (Path(output_dir) / f"rendezvous-{worker.__name__}").as_posix()
     torch.multiprocessing.start_processes(
-        worker, args=(2, rendezvous, output_dir, *args), nprocs=2, join=True, start_method="fork"
+        worker, args=(2, rendezvous, output_dir, *args), nprocs=2, join=True, start_method="spawn"
     )
     return [torch.load(Path(output_dir) / f"result-{rank}.pt", weights_only=False) for rank in range(2)]
 
