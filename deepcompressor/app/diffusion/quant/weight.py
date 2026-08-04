@@ -22,6 +22,7 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
+from .sharding import iter_layer_activations
 from .utils import get_needs_inputs_fn, wrap_joint_attn
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
@@ -429,11 +430,13 @@ def quantize_diffusion_weights(
                     )
             else:
                 for _, (layer, layer_cache, layer_kwargs) in tqdm(
-                    config.calib.build_loader().iter_layer_activations(
+                    iter_layer_activations(
                         model,
+                        config,
                         needs_inputs_fn=get_needs_inputs_fn(model, config),
                         skip_pre_modules=True,
                         skip_post_modules=True,
+                        cache_prefix="lowrank",
                     ),
                     desc="calibrating low-rank branches",
                     leave=False,
@@ -457,11 +460,13 @@ def quantize_diffusion_weights(
     with tools.logging.redirect_tqdm():
         if not quantizer_state_dict:
             if config.wgts.needs_calib_data:
-                iterable = config.calib.build_loader().iter_layer_activations(
+                iterable = iter_layer_activations(
                     model,
+                    config,
                     needs_inputs_fn=get_needs_inputs_fn(model, config),
                     skip_pre_modules=skip_pre_modules,
                     skip_post_modules=skip_post_modules,
+                    cache_prefix="wgts-range",
                 )
             else:
                 iterable = map(  # noqa: C417
@@ -486,11 +491,13 @@ def quantize_diffusion_weights(
                 )
     scale_state_dict: dict[str, torch.Tensor | float | None] = {}
     if config.wgts.enabled_gptq:
-        iterable = config.calib.build_loader().iter_layer_activations(
+        iterable = iter_layer_activations(
             model,
+            config,
             needs_inputs_fn=get_needs_inputs_fn(model, config),
             skip_pre_modules=skip_pre_modules,
             skip_post_modules=skip_post_modules,
+            cache_prefix="gptq",
         )
     else:
         iterable = map(  # noqa: C417

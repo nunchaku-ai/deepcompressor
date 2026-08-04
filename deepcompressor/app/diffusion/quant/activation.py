@@ -23,6 +23,7 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .memory import get_orig_weight, release_layer_orig_weights
 from .quantizer import DiffusionActivationQuantizer
+from .sharding import iter_layer_activations
 from .utils import get_needs_inputs_fn, get_needs_outputs_fn
 
 __all__ = ["quantize_diffusion_activations"]
@@ -255,12 +256,14 @@ def quantize_diffusion_activations(
     if not quantizer_state_dict and config.needs_acts_quantizer_cache:
         with tools.logging.redirect_tqdm():
             for _, (layer, layer_cache, layer_kwargs) in tqdm(
-                config.calib.build_loader().iter_layer_activations(
+                iter_layer_activations(
                     model,
+                    config,
                     needs_inputs_fn=get_needs_inputs_fn(model, config=config),
                     needs_outputs_fn=get_needs_outputs_fn(model, config=config),
                     skip_pre_modules=skip_pre_modules,
                     skip_post_modules=skip_post_modules,
+                    cache_prefix="acts",
                 ),
                 desc="quantizing activations",
                 leave=False,

@@ -238,7 +238,7 @@ def ptq(  # noqa: C901
         elif cache and cache.path.acts and dist.path_exists(cache.path.acts):
             orig_state_dict = None
         else:
-            orig_state_dict = collect_activation_orig_weights(model)
+            orig_state_dict = collect_activation_orig_weights(model, dist=dist)
     else:
         orig_state_dict = None
     # endregion

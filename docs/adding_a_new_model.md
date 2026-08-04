@@ -80,7 +80,20 @@ If the model is exported to Nunchaku, add a `ModelExportSpec` under
 `deepcompressor/backend/nunchaku/specs/` and assign it to the plugin. Keep legacy output key names in
 an `OutputPolicy`, not in global string replacements.
 
-## 5. Required checks
+## 5. Run on multiple GPUs
+
+`quant.calib.sample_sharding` splits the calibration forward pass across ranks for all four
+calibration stages: smoothing, low-rank branches, weight range search, and activation ranges. Each
+rank spills its slice of a block's activations to a file shard and maps every rank's shard back, so
+the search still sees the full sample set while host memory stays near one copy. Point
+`DEEPCOMPRESSOR_FILE_CACHE_ROOT` at a disk that can hold one block's activations for the whole
+world; the per-stage `DEEPCOMPRESSOR_<STAGE>_FILE_CACHE_DIR` variables override it individually.
+
+Sharding requires every calibration sample to reach a block with the same auxiliary forward
+arguments, which is not true for datasets that mix resolutions or sequence lengths. Such a dataset
+fails with an explicit error rather than letting ranks drift apart.
+
+## 6. Required checks
 
 - Plugin selection, optional dependency failure, and CPU-deferred build behavior.
 - Graph pattern coverage and transform equivalence on representative inputs.
