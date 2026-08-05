@@ -167,6 +167,19 @@ class FluxPlugin(DiffusionModelPlugin):
 
         return (FluxSingleTransformerBlock,)
 
+    def split_fused_projections(self, module):
+        from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
+
+        from deepcompressor.nn.patch.linear import ConcatLinear
+
+        if not isinstance(module, FluxSingleTransformerBlock):
+            return False
+        # A single-stream block concatenates the attention output with the MLP output and reads
+        # both through one projection, so the projection is split along its input.
+        proj_out = module.proj_out
+        module.proj_out = ConcatLinear.from_linear(proj_out, [proj_out.out_features])
+        return True
+
     def dit_model_layout(self, module):
         from diffusers.models import FluxTransformer2DModel
 

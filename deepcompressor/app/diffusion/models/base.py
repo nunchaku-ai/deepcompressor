@@ -202,6 +202,15 @@ class DiffusionModelPlugin(abc.ABC):
     def post_build(self, model: nn.Module, cfg: tp.Any) -> None:
         """Apply model-level changes shared by PTQ and calibration collection."""
 
+    def split_fused_projections(self, module: nn.Module) -> bool:
+        """Split one of this model's fused projections, and report whether anything changed.
+
+        A projection that produces several unrelated results - queries, keys, values and a gate
+        in one matrix - has to become several projections before quantization, which measures
+        error and fits scales per projection. The replacement computes the same function.
+        """
+        return False
+
     def build_calib_dataset(self, cfg: tp.Any) -> tp.Any | None:
         return None
 
@@ -280,6 +289,7 @@ class ModelPluginRegistry:
         self._plugins: list[DiffusionModelPlugin] = []
         self._builtins_loaded = False
         self._factories_bound = False
+        self._owned_types: tuple[tuple[DiffusionModelPlugin, tuple[type, ...]], ...] | None = None
 
     def bind_struct_factories(self) -> None:
         """Populate the struct construction tables from every plugin's declared module types.
@@ -313,6 +323,7 @@ class ModelPluginRegistry:
             if overwrite:
                 self._plugins = [registered for registered in self._plugins if name not in registered.names]
         self._plugins.append(instance)
+        self._owned_types = None
         if self._factories_bound:
             self._bind_one(instance)
         return instance
@@ -360,6 +371,29 @@ class ModelPluginRegistry:
     def find_block(self, block: nn.Module) -> DiffusionModelPlugin | None:
         self.load_builtins()
         return next((plugin for plugin in self._plugins if isinstance(block, plugin.block_types())), None)
+
+    def find_owner(self, module: nn.Module) -> DiffusionModelPlugin | None:
+        """Return the plugin that declares this module's type, out of blocks, attentions and FFNs.
+
+        Plugins that share a model's modules answer for the same types, so the earliest
+        registration wins and every module is handled once.
+        """
+        return next((plugin for plugin, types in self._owners() if isinstance(module, types)), None)
+
+    def _owners(self) -> tuple[tuple[DiffusionModelPlugin, tuple[type, ...]], ...]:
+        if self._owned_types is None:
+            owners = []
+            for plugin in self.plugins:
+                types: list[type] = []
+                for method in ("block_types", "attention_types", "feed_forward_types"):
+                    try:
+                        types.extend(getattr(plugin, method)())
+                    except ImportError:
+                        continue
+                if types:
+                    owners.append((plugin, tuple(dict.fromkeys(types))))
+            self._owned_types = tuple(owners)
+        return self._owned_types
 
     @property
     def plugins(self) -> tuple[DiffusionModelPlugin, ...]:

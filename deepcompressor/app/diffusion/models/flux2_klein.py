@@ -178,6 +178,22 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
 
         return (Flux2FeedForward, Flux2SingleTransformerBlock)
 
+    def split_fused_projections(self, module):
+        from diffusers.models.transformers.transformer_flux2 import Flux2ParallelSelfAttention
+
+        from deepcompressor.nn.patch.linear import ConcatLinear, SplitOutputLinear
+
+        if not isinstance(module, Flux2ParallelSelfAttention):
+            return False
+        # A parallel block runs attention and the MLP off one projection, whose output holds
+        # queries, keys, values and the MLP's gate and up parts end to end.
+        inner_dim, fused = module.inner_dim, module.to_qkv_mlp_proj
+        mlp_gate_up = fused.out_features - 3 * inner_dim
+        module.to_qkv_mlp_proj = SplitOutputLinear.from_linear(fused, [inner_dim, inner_dim, inner_dim, mlp_gate_up])
+        # Its output projection likewise reads the attention output and the MLP output together.
+        module.to_out = ConcatLinear.from_linear(module.to_out, [inner_dim])
+        return True
+
     def struct_classes(self):
         return (Flux2Struct,)
 

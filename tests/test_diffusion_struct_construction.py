@@ -208,6 +208,9 @@ class StructVocabularyTest(unittest.TestCase):
             with self.subTest(module=name):
                 self._assert_model_agnostic(f"deepcompressor/app/diffusion/quant/{name}")
 
+    def test_graph_patches_are_model_agnostic(self) -> None:
+        self._assert_model_agnostic("deepcompressor/app/diffusion/nn/patch.py")
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

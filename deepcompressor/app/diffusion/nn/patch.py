@@ -1,42 +1,14 @@
 import torch.nn as nn
-from diffusers.models.attention_processor import Attention
-from diffusers.models.transformers.transformer_flux import FluxAttention, FluxSingleTransformerBlock
-
-try:
-    from diffusers.models.transformers.transformer_flux2 import (
-        Flux2Attention,
-        Flux2FeedForward,
-        Flux2ParallelSelfAttention,
-        Flux2SingleTransformerBlock,
-        Flux2TransformerBlock,
-    )
-except ImportError:
-    Flux2Attention = None
-    Flux2FeedForward = None
-    Flux2ParallelSelfAttention = None
-    Flux2SingleTransformerBlock = None
-    Flux2TransformerBlock = None
-
-try:
-    from diffusers.models.transformers.transformer_wan import WanAttention
-except ImportError:
-    WanAttention = None
 
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import (
-    ConcatLinear,
-    ShiftedLinear,
-    SplitOutputLinear,
-)
+from deepcompressor.nn.patch.linear import ShiftedLinear
 from deepcompressor.utils import patch, tools
 
-from .attention import DiffusionAttentionProcessor
 from .struct import DiffusionFeedForwardStruct, DiffusionModelStruct, DiffusionResnetStruct, UNetStruct
 
 __all__ = [
     "replace_up_block_conv_with_concat_conv",
     "replace_fused_linear_with_concat_linear",
-    "replace_attn_processor",
     "shift_input_activations",
 ]
 
@@ -79,29 +51,16 @@ def replace_up_block_conv_with_concat_conv(model: nn.Module) -> None:
 
 
 def replace_fused_linear_with_concat_linear(model: nn.Module) -> None:
-    """Replace fused Linear in FluxSingleTransformerBlock / Flux2 blocks with ConcatLinear."""
+    """Split the fused projections the model's plugin declares, so each part quantizes on its own."""
+    from ..models import model_plugin_registry
+
     logger = tools.logging.getLogger(__name__)
-    logger.info("Replacing fused Linear with ConcatLinear.")
+    logger.info("Splitting fused projections.")
     tools.logging.Formatter.indent_inc()
     for name, module in model.named_modules():
-        if isinstance(module, FluxSingleTransformerBlock):
-            logger.info(f"+ Replacing fused Linear in {name} with ConcatLinear.")
-            tools.logging.Formatter.indent_inc()
-            logger.info(f"- in_features = {module.proj_out.out_features}/{module.proj_out.in_features}")
-            logger.info(f"- out_features = {module.proj_out.out_features}")
-            tools.logging.Formatter.indent_dec()
-            module.proj_out = ConcatLinear.from_linear(module.proj_out, [module.proj_out.out_features])
-        elif Flux2ParallelSelfAttention is not None and isinstance(module, Flux2ParallelSelfAttention):
-            inner_dim = module.inner_dim
-            fused = module.to_qkv_mlp_proj
-            total_out = fused.out_features
-            mlp_gate_up = total_out - 3 * inner_dim
-            logger.info(f"+ Splitting fused to_qkv_mlp_proj in {name} (inner={inner_dim}, mlp_gate_up={mlp_gate_up}).")
-            module.to_qkv_mlp_proj = SplitOutputLinear.from_linear(
-                fused, [inner_dim, inner_dim, inner_dim, mlp_gate_up]
-            )
-            logger.info(f"+ Splitting fused to_out in {name} ({module.to_out.in_features} -> {module.to_out.out_features}).")
-            module.to_out = ConcatLinear.from_linear(module.to_out, [inner_dim])
+        plugin = model_plugin_registry.find_owner(module)
+        if plugin is not None and plugin.split_fused_projections(module):
+            logger.info(f"+ Split the fused projections in {name}.")
     tools.logging.Formatter.indent_dec()
 
 
@@ -140,19 +99,3 @@ def shift_input_activations(model: nn.Module) -> None:
             tools.logging.Formatter.indent_dec()
     tools.logging.Formatter.indent_dec()
 
-
-def replace_attn_processor(model: nn.Module) -> None:
-    """Replace Attention processor with DiffusionAttentionProcessor."""
-    logger = tools.logging.getLogger(__name__)
-    logger.info("Replacing Attention processors.")
-    tools.logging.Formatter.indent_inc()
-    attn_types = (Attention, FluxAttention)
-    if Flux2Attention is not None:
-        attn_types = attn_types + (Flux2Attention,)
-    if WanAttention is not None:
-        attn_types = attn_types + (WanAttention,)
-    for name, module in model.named_modules():
-        if isinstance(module, attn_types):
-            logger.info(f"+ Replacing {name} processor with DiffusionAttentionProcessor.")
-            module.set_processor(DiffusionAttentionProcessor(module.processor))
-    tools.logging.Formatter.indent_dec()
