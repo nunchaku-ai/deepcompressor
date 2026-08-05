@@ -38,6 +38,32 @@ def _fusable_norm(norm: nn.Module | None) -> nn.Module | None:
     return norm if isinstance(norm.weight, torch.Tensor) else None
 
 
+def _can_absorb_out_scale(v_proj: nn.Module, o_proj: nn.Module) -> bool:
+    """Whether an output projection's scale can be folded into this value projection.
+
+    Folding means dividing the value projection's output rows, so the rows have to line up with
+    the output projection's input channels. A projection that also produces queries and keys does
+    not line up, and neither does one that packs several heads' values for a wider output.
+    """
+    if not isinstance(getattr(v_proj, "weight", None), torch.Tensor):
+        return False
+    return v_proj.weight.shape[0] == o_proj.weight.shape[1]
+
+
+def _needs_smoothing(config: DiffusionQuantConfig, module_key: str) -> bool:
+    """Whether a module key is quantized at all, and asked to be smoothed."""
+    needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
+    needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
+    return needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key)
+
+
+def _weight_config(config: DiffusionQuantConfig, module_key: str):
+    """The weight configuration a module key is quantized under."""
+    if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
+        return config.extra_wgts
+    return config.wgts
+
+
 @torch.inference_mode()
 def smooth_diffusion_attention(
     attn: DiffusionAttentionStruct,
@@ -219,7 +245,7 @@ def smooth_diffusion_qkv_proj(
 
 
 @torch.inference_mode()
-def smooth_diffusion_out_proj(  # noqa: C901
+def smooth_diffusion_out_proj(
     attn: DiffusionAttentionStruct,
     config: DiffusionQuantConfig,
     smooth_cache: dict[str, torch.Tensor],
@@ -227,124 +253,97 @@ def smooth_diffusion_out_proj(  # noqa: C901
     block_kwargs: dict[str, tp.Any] | None = None,
 ) -> dict[str, torch.Tensor]:
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
-    module_keys = []
     # The last block of a joint model may drop the additional stream's output projection, having no
     # use for the stream it produces.
     has_add_out = attn.is_joint_attn() and attn.add_o_proj is not None
-    for module_key in (attn.out_proj_key, attn.add_out_proj_key) if has_add_out else (attn.out_proj_key,):
-        needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
-        needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
-        if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
-            module_keys.append(module_key)
-    if not module_keys:
+    streams = [(attn.out_proj_key, attn.o_proj_name, attn.o_proj)]
+    if has_add_out:
+        streams.append((attn.add_out_proj_key, attn.add_o_proj_name, attn.add_o_proj))
+    enabled = [stream for stream in streams if _needs_smoothing(config, stream[0])]
+    if not enabled:
         return smooth_cache
-    if attn.processor_owned_projections:
-        for module_key, cache_key, module in (
-            (attn.out_proj_key, attn.o_proj_name, attn.o_proj),
-            (attn.add_out_proj_key, attn.add_o_proj_name, attn.add_o_proj),
-        ):
-            if module_key not in module_keys:
-                continue
-            logger.debug("- %s", cache_key)
-            config_wgts = config.wgts
-            if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-                config_wgts = config.extra_wgts
-            smooth_cache[cache_key] = smooth_linear_modules(
-                None,
-                module,
-                scale=smooth_cache.get(cache_key),
-                config=config.smooth.proj,
-                weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
-                input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
-                inputs=block_cache[cache_key].inputs if block_cache else None,
-                eval_inputs=block_cache[cache_key].inputs if block_cache else None,
-                eval_module=module,
-                develop_dtype=config.develop_dtype,
-            )
-            ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(module)
-            module.in_smooth_cache_key = cache_key
-        return smooth_cache
+    # Attention mixes the streams, so every output position combines the values of all of them. A
+    # scale folded into the value projections therefore scales every stream, and every output
+    # projection has to answer with that one scale.
+    values = [v_proj for v_proj in (attn.v_proj, attn.add_v_proj) if v_proj is not None]
+    fuse_smooth = not attn.config.linear_attn and config.smooth.proj.fuse_when_possible
+    # When the processor owns the projections it is free to reshape the values on the way to the
+    # output projection, so a scale divided out here is not one the output projection sees.
+    fuse_smooth = fuse_smooth and not attn.processor_owned_projections
+    fuse_smooth = fuse_smooth and bool(values)
+    fuse_smooth = fuse_smooth and all(_can_absorb_out_scale(v_proj, attn.o_proj) for v_proj in values)
+    if fuse_smooth:
+        return _smooth_out_proj_into_values(
+            attn, config, smooth_cache, streams, enabled, values, block_cache, block_kwargs
+        )
+    for module_key, cache_key, module in enabled:
+        logger.debug("- %s", cache_key)
+        smooth_cache[cache_key] = smooth_linear_modules(
+            None,
+            module,
+            scale=smooth_cache.get(cache_key, None),
+            config=config.smooth.proj,
+            weight_quantizer=Quantizer(
+                _weight_config(config, module_key), key=module_key, low_rank=config.wgts.low_rank
+            ),
+            input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
+            inputs=block_cache[cache_key].inputs if block_cache else None,
+            eval_inputs=block_cache[cache_key].inputs if block_cache else None,
+            eval_module=module,
+            develop_dtype=config.develop_dtype,
+        )
+        ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(module)
+        module.in_smooth_cache_key = cache_key
+    return smooth_cache
+
+
+@torch.inference_mode()
+def _smooth_out_proj_into_values(
+    attn: DiffusionAttentionStruct,
+    config: DiffusionQuantConfig,
+    smooth_cache: dict[str, torch.Tensor],
+    streams: list[tuple[str, str, nn.Linear]],
+    enabled: list[tuple[str, str, nn.Linear]],
+    values: list[nn.Linear],
+    block_cache: dict[str, IOTensorsCache] | None,
+    block_kwargs: dict[str, tp.Any] | None,
+) -> dict[str, torch.Tensor]:
+    """Smooth every output projection with the one scale the value projections carry for them."""
+    logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
+    logger.debug("- %s.out_proj (folded into the value projections)", attn.name)
+    module_key, cache_key, joint = enabled[0][0], attn.o_proj_name, len(enabled) > 1
+    # One scale over several weights would otherwise be searched against one low-rank branch
+    # spanning them all, which is not how the branch is built outside of this search.
     exclusive = False
     if config.enabled_wgts and config.wgts.enabled_low_rank:
         exclusive = config.wgts.low_rank.exclusive
         config.wgts.low_rank.exclusive = True
-    fuse_smooth = not attn.config.linear_attn and config.smooth.proj.fuse_when_possible
-    prevs = [attn.v_proj, attn.add_v_proj] if fuse_smooth else None
-    if len(module_keys) == 1 and module_keys[0] == attn.out_proj_key:
-        logger.debug("- %s.out_proj", attn.name)
-        module_key = attn.out_proj_key
-        cache_key = attn.o_proj_name
-        config_wgts = config.wgts
-        if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-            config_wgts = config.extra_wgts
-        smooth_cache[cache_key] = smooth_linear_modules(
-            prevs,
-            attn.o_proj,
-            scale=smooth_cache.get(cache_key, None),
-            config=config.smooth.proj,
-            weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
-            input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
-            inputs=block_cache[attn.o_proj_name].inputs if block_cache else None,
-            eval_inputs=block_cache[attn.o_proj_name].inputs if block_cache else None,
-            eval_module=attn.o_proj,
-            extra_modules=[attn.add_o_proj] if has_add_out else None,
-            develop_dtype=config.develop_dtype,
-        )
-    elif len(module_keys) == 1 and module_keys[0] == attn.add_out_proj_key:
-        assert has_add_out
-        logger.debug("- %s.add_out_proj", attn.name)
-        module_key = attn.add_out_proj_key
-        cache_key = attn.add_o_proj_name
-        config_wgts = config.wgts
-        if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-            config_wgts = config.extra_wgts
-        smooth_cache[cache_key] = smooth_linear_modules(
-            prevs,
-            attn.add_o_proj,
-            scale=smooth_cache.get(cache_key, None),
-            config=config.smooth.proj,
-            weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
-            input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
-            inputs=block_cache[attn.add_o_proj_name].inputs if block_cache else None,
-            eval_inputs=block_cache[attn.add_o_proj_name].inputs if block_cache else None,
-            eval_module=attn.add_o_proj,
-            extra_modules=[attn.o_proj],
-            develop_dtype=config.develop_dtype,
-        )
-    else:
-        assert has_add_out
-        logger.debug("- %s.out_proj + %s.add_out_proj", attn.name, attn.name)
-        module_key = attn.out_proj_key
-        cache_key = attn.o_proj_name
-        config_wgts = config.wgts
-        if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-            config_wgts = config.extra_wgts
-        smooth_cache[cache_key] = smooth_linear_modules(
-            prevs,
-            [attn.o_proj, attn.add_o_proj],
-            scale=smooth_cache.get(cache_key, None),
-            config=config.smooth.proj,
-            weight_quantizer=Quantizer(config_wgts, key=module_key, low_rank=config.wgts.low_rank),
-            input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
-            inputs=block_cache[attn.o_proj_name].inputs if block_cache else None,
-            eval_inputs=block_cache[attn.name].inputs if block_cache else None,
-            eval_module=wrap_joint_attn(attn, indexes=(0, 1)),
-            eval_kwargs=attn.filter_kwargs(block_kwargs),
-            develop_dtype=config.develop_dtype,
-        )
+    disabled = [stream[2] for stream in streams if stream not in enabled]
+    scale = smooth_linear_modules(
+        values,
+        [stream[2] for stream in enabled],
+        scale=smooth_cache.get(cache_key, None),
+        config=config.smooth.proj,
+        weight_quantizer=Quantizer(_weight_config(config, module_key), key=module_key, low_rank=config.wgts.low_rank),
+        input_quantizer=Quantizer(config.ipts, channels_dim=-1, key=module_key),
+        inputs=block_cache[enabled[0][1]].inputs if block_cache else None,
+        eval_inputs=(block_cache[attn.name if joint else enabled[0][1]].inputs if block_cache else None),
+        eval_module=wrap_joint_attn(attn, indexes=(0, 1)) if joint else enabled[0][2],
+        eval_kwargs=attn.filter_kwargs(block_kwargs) if joint else None,
+        # A stream that is not being smoothed still reads the scaled values, so its weight has to
+        # answer with the scale even though it does not shape it.
+        extra_modules=disabled or None,
+        develop_dtype=config.develop_dtype,
+    )
     if config.enabled_wgts and config.wgts.enabled_low_rank:
         config.wgts.low_rank.exclusive = exclusive
-    if fuse_smooth:
-        for prev in prevs:
-            if prev is not None:
-                prev.out_smooth_cache_key = cache_key
-    else:
-        for o_proj in [attn.o_proj, attn.add_o_proj]:
-            if o_proj is not None:
-                ActivationSmoother(smooth_cache[cache_key], channels_dim=-1).as_hook().register(o_proj)
-    attn.o_proj.in_smooth_cache_key = cache_key
-    if attn.add_o_proj is not None:
-        attn.add_o_proj.in_smooth_cache_key = cache_key
+    for _, stream_cache_key, module in streams:
+        # Every stream records the shared scale under its own name, so that whoever reads a module's
+        # scale later - the exporter, the LoRA fuser - never has to know which stream shaped it.
+        smooth_cache[stream_cache_key] = scale
+        module.in_smooth_cache_key = stream_cache_key
+    for v_proj in values:
+        v_proj.out_smooth_cache_key = cache_key
     return smooth_cache
 
 

@@ -42,7 +42,7 @@ QWENIMAGE_EXPORT_SPEC = ModelExportSpec(
                 LayerSpec(
                     "attn.to_add_out",
                     ("attn.to_add_out",),
-                    smooth_name="attn.to_out.0",
+                    smooth_name="attn.to_add_out",
                     branch_name="attn.to_add_out",
                 ),
                 LayerSpec(

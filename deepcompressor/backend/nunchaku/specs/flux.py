@@ -31,7 +31,7 @@ _FLUX_DOUBLE = BlockVariantSpec(
         LayerSpec(
             "out_proj_context",
             ("attn.to_add_out",),
-            smooth_name="attn.to_out.0",
+            smooth_name="attn.to_add_out",
             branch_name="attn.to_add_out",
         ),
         LayerSpec(
@@ -109,7 +109,7 @@ _KLEIN_DOUBLE = BlockVariantSpec(
         LayerSpec(
             "out_proj_context",
             ("attn.to_add_out",),
-            smooth_name="attn.to_out.0",
+            smooth_name="attn.to_add_out",
             branch_name="attn.to_add_out",
         ),
         LayerSpec("mlp_fc1", ("ff.linear_in",), smooth_name="ff.linear_in", branch_name="ff.linear_in"),
