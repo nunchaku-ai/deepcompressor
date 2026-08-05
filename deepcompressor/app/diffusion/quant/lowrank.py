@@ -24,7 +24,7 @@ from .config import DiffusionQuantConfig
 from .file_cache import make_file_cache_dir, remove_file_cache_dir
 from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
-from .utils import wrap_joint_attn
+from .utils import get_input_cache_name, wrap_joint_attn
 
 __all__ = [
     "LowRankBranchTask",
@@ -41,9 +41,11 @@ __all__ = [
 class LowRankBranchTask:
     module_key: str
     module_name: str
+    input_cache_name: str
     module_names: list[str]
     modules: list[nn.Linear | nn.Conv2d]
     eval_name: str
+    eval_cache_name: str
     eval_module: nn.Module
     eval_kwargs: dict[str, tp.Any] | None
     channels_dim: int
@@ -156,9 +158,11 @@ def build_low_rank_branch_tasks(
             LowRankBranchTask(
                 module_key=module_key,
                 module_name=module_name,
+                input_cache_name=get_input_cache_name(module_name, parent, field_name),
                 module_names=module_names,
                 modules=modules,
                 eval_name=eval_name,
+                eval_cache_name=get_input_cache_name(eval_name, parent, field_name),
                 eval_module=eval_module,
                 eval_kwargs=eval_kwargs,
                 channels_dim=channels_dim,
@@ -179,8 +183,8 @@ def calibrate_low_rank_branch_task(
     return quantizer.calibrate_low_rank(
         input_quantizer=DiffusionActivationQuantizer(config.ipts, key=task.module_key, channels_dim=task.channels_dim),
         modules=task.modules,
-        inputs=layer_cache[task.module_name].inputs if layer_cache else None,
-        eval_inputs=layer_cache[task.eval_name].inputs if layer_cache else None,
+        inputs=layer_cache[task.input_cache_name].inputs if layer_cache else None,
+        eval_inputs=layer_cache[task.eval_cache_name].inputs if layer_cache else None,
         eval_module=task.eval_module,
         eval_kwargs=task.eval_kwargs,
     ).state_dict()

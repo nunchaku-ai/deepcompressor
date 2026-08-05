@@ -25,14 +25,14 @@ from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 from .sharding import gptq_task_parallel_enabled, iter_layer_activations
-from .utils import get_needs_inputs_fn, wrap_joint_attn
+from .utils import get_input_cache_name, get_needs_inputs_fn, wrap_joint_attn
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
 
 
 def _get_input_cache_name(module_name: str, parent: DiffusionModuleStruct, field_name: str) -> str:
     """Return the cached module name for projections that share an input."""
-    return module_name
+    return get_input_cache_name(module_name, parent, field_name)
 
 
 @torch.inference_mode()

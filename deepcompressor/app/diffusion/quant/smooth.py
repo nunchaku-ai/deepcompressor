@@ -345,7 +345,7 @@ def smooth_diffusion_up_proj(
     smooth_cache: dict[str, torch.Tensor],
     block_cache: dict[str, IOTensorsCache] | None = None,
 ) -> dict[str, torch.Tensor]:
-    assert len(ffn.up_projs) == 1
+    assert len(ffn.up_projs) >= 1
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
     # ffn up projection
     module_key = ffn.up_proj_key
@@ -371,11 +371,14 @@ def smooth_diffusion_up_proj(
             input_quantizer=Quantizer(config.ipts, channels_dim=channels_dim, key=module_key),
             inputs=block_cache[ffn.up_proj_name].inputs if block_cache else None,
             eval_inputs=block_cache[ffn.up_proj_name].inputs if block_cache else None,
-            eval_module=ffn.up_proj,
+            # A split fused projection has several Linear children sharing one
+            # input.  Evaluating only the first child ignores the other weights;
+            # replay the FFN so the output-error objective observes every split.
+            eval_module=ffn.up_proj if len(ffn.up_projs) == 1 else ffn.module,
             develop_dtype=config.develop_dtype,
         )
         if prevs is None:
-            ActivationSmoother(smooth_cache[cache_key], channels_dim=channels_dim).as_hook().register(ffn.up_proj)
+            ActivationSmoother(smooth_cache[cache_key], channels_dim=channels_dim).as_hook().register(ffn.up_projs)
         for proj in ffn.up_projs:
             proj.in_smooth_cache_key = cache_key
     return smooth_cache
@@ -427,7 +430,7 @@ def smooth_diffusion_parallel_qkv_up_proj(
     block_kwargs: dict[str, tp.Any] | None = None,
 ) -> dict[str, torch.Tensor]:
     assert block.parallel
-    assert len(block.ffn_struct.up_projs) == 1
+    assert len(block.ffn_struct.up_projs) >= 1
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
     # region qkv proj + up proj
     attn, ffn = block.attn_structs[0], block.ffn_struct

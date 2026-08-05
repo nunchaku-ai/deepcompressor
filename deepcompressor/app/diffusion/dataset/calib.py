@@ -532,6 +532,12 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             layer_kwargs.pop("encoder_hidden_states", None)
             layer_kwargs.pop("temb", None)
             layer_kwargs.pop("temb_mod", None)
+            # Flux2 dual-stream blocks receive the per-sample modulation as two
+            # separate kwargs.  They are activation inputs, not shared block
+            # metadata, and none of the sequential-block calibration paths replay
+            # the enclosing block with them.
+            layer_kwargs.pop("temb_mod_img", None)
+            layer_kwargs.pop("temb_mod_txt", None)
             layer_struct = layer_structs[layer_idx]
             if isinstance(layer_struct, DiffusionBlockStruct):
                 assert layer_struct.name == layer_name

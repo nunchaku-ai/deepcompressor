@@ -10,7 +10,24 @@ from ..nn.struct import (
 )
 from .config import DiffusionQuantConfig
 
-__all__ = ["get_needs_inputs_fn", "get_needs_outputs_fn", "wrap_joint_attn"]
+__all__ = ["get_input_cache_name", "get_needs_inputs_fn", "get_needs_outputs_fn", "wrap_joint_attn"]
+
+
+def get_input_cache_name(module_name: str, parent: nn.Module, field_name: str) -> str:
+    """Return the cached input owner for projections that share an input."""
+    if not isinstance(parent, DiffusionFeedForwardStruct):
+        return module_name
+    if field_name == "up_proj":
+        module_names = parent.up_proj_names
+    elif field_name == "down_proj":
+        module_names = parent.down_proj_names
+    else:
+        return module_name
+    try:
+        module_index = module_names.index(module_name)
+    except ValueError:
+        return module_name
+    return module_names[module_index % parent.config.num_experts]
 
 
 def wrap_joint_attn(attn: nn.Module, /, *, indexes: int | tuple[int, ...] = 1) -> tp.Callable:

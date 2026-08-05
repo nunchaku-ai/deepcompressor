@@ -80,7 +80,11 @@ def quantize_diffusion_block_activations(  # noqa: C901
     used_modules: set[nn.Module] = set()
     for module_key, module_name, module, parent, field_name in layer.named_key_modules():
         modules, orig_struct_wgts = None, {}
-        has_split_kv_inputs = parent.has_separate_kv_group() and parent.is_cross_attn()
+        has_split_kv_inputs = (
+            isinstance(parent, DiffusionAttentionStruct)
+            and parent.has_separate_kv_group()
+            and parent.is_cross_attn()
+        )
 
         if field_name in ("v_proj", "add_q_proj", "add_v_proj"):
             # v_proj is handled with k_proj for split-kv-input attention

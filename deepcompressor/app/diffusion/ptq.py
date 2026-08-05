@@ -37,6 +37,20 @@ from deepcompressor.utils.common import tree_map
 __all__ = ["apply_configured_graph_transforms", "prune_configured_graph_transform_sources", "ptq"]
 
 
+def _link_cache_file(source: str, destination: str, destination_dir: str) -> None:
+    """Create a relative cache symlink, accepting an existing link to the same file."""
+    target = os.path.relpath(source, destination_dir)
+    try:
+        os.symlink(target, destination)
+    except FileExistsError:
+        try:
+            same_file = os.path.samefile(source, destination)
+        except OSError:
+            same_file = False
+        if not same_file:
+            raise
+
+
 def _graph_transform_inputs(model: torch.nn.Module, sample: dict) -> tuple[tuple, dict]:
     device = next(model.parameters()).device
 
@@ -222,7 +236,7 @@ def ptq(  # noqa: C901
         if save_path:
             if not copy_on_save and load_from:
                 logger.info(f"- Linking smooth scales to {save_path.smooth}")
-                os.symlink(os.path.relpath(load_from, save_dirpath), save_path.smooth)
+                _link_cache_file(load_from, save_path.smooth, save_dirpath)
             else:
                 logger.info(f"- Saving smooth scales to {save_path.smooth}")
                 atomic_torch_save(smooth_cache, save_path.smooth)
@@ -300,13 +314,13 @@ def ptq(  # noqa: C901
         if save_path:
             if not copy_on_save and quantizer_load_from:
                 logger.info(f"- Linking weight settings to {save_path.wgts}")
-                os.symlink(os.path.relpath(quantizer_load_from, save_dirpath), save_path.wgts)
+                _link_cache_file(quantizer_load_from, save_path.wgts, save_dirpath)
             else:
                 logger.info(f"- Saving weight settings to {save_path.wgts}")
                 atomic_torch_save(quantizer_state_dict, save_path.wgts)
             if not copy_on_save and branch_load_from:
                 logger.info(f"- Linking branch settings to {save_path.branch}")
-                os.symlink(os.path.relpath(branch_load_from, save_dirpath), save_path.branch)
+                _link_cache_file(branch_load_from, save_path.branch, save_dirpath)
             else:
                 logger.info(f"- Saving branch settings to {save_path.branch}")
                 atomic_torch_save(branch_state_dict, save_path.branch)
@@ -344,7 +358,7 @@ def ptq(  # noqa: C901
             if save_dirpath:
                 if not copy_on_save and load_from:
                     logger.info(f"- Linking activation quantizer settings to {save_path.acts}")
-                    os.symlink(os.path.relpath(load_from, save_dirpath), save_path.acts)
+                    _link_cache_file(load_from, save_path.acts, save_dirpath)
                 else:
                     logger.info(f"- Saving activation quantizer settings to {save_path.acts}")
                     atomic_torch_save(quantizer_state_dict, save_path.acts)
@@ -533,5 +547,12 @@ if __name__ == "__main__":
         tools.logging.error(traceback.format_exc())
         tools.logging.shutdown()
         traceback.print_exc()
-        config.output.unlock(error=True)
+        # All torchrun workers share the same output lock.  Only rank 0 owns it;
+        # allowing every rank to rename the directory races and can mask the
+        # original failure with FileNotFoundError.
+        if int(os.environ.get("RANK", "0")) == 0:
+            config.output.unlock(error=True)
         raise e
+    finally:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
