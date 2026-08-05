@@ -402,16 +402,12 @@ def smooth_diffusion_down_proj(
 ) -> dict[str, torch.Tensor]:
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
     # ffn down projection
-    module_key = ffn.down_proj_key.upper()
-    needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
-    needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
-    if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
+    module_key = ffn.down_proj_key
+    if _needs_smoothing(config, module_key):
         logger.debug("- %s.down_proj", ffn.name)
         cache_key = ffn.down_proj_name
         config_ipts = config.unsigned_ipts if getattr(ffn.down_proj, "unsigned", False) else config.ipts
-        config_wgts = config.wgts
-        if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-            config_wgts = config.extra_wgts
+        config_wgts = _weight_config(config, module_key)
         channels_dim = -1 if isinstance(ffn.down_proj, nn.Linear) else 1
         smooth_cache[cache_key] = smooth_linear_modules(
             None,
