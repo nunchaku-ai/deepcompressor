@@ -15,16 +15,12 @@ from deepcompressor.utils import tools
 from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
 
 from ..dist import execute_task_shards
-from ..nn.struct import (
-    DiffusionAttentionStruct,
-    DiffusionBlockStruct,
-    DiffusionModuleStruct,
-)
+from ..nn.grouping import iter_projection_groups
+from ..nn.struct import DiffusionBlockStruct, DiffusionModuleStruct
 from .config import DiffusionQuantConfig
 from .file_cache import make_file_cache_dir, remove_file_cache_dir
 from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
-from .utils import get_input_cache_name, wrap_joint_attn
 
 __all__ = [
     "LowRankBranchTask",
@@ -64,110 +60,45 @@ def build_low_rank_branch_tasks(
     config: DiffusionQuantConfig,
     layer_kwargs: dict[str, tp.Any] | None = None,
 ) -> list[LowRankBranchTask]:
-    """Build low-rank branch tasks using the existing grouping semantics."""
-    layer_kwargs = layer_kwargs or {}
+    """Build one low-rank branch task per group of projections that share an input.
+
+    The branch keeps a single ``a`` matrix per group, so the members must read the same
+    tensor. Groups are not united across the children of a parallel block: one branch spanning
+    an attention and a feed-forward would change the shape of the exported branches.
+    """
+    exclusive = config.wgts.low_rank.exclusive
     tasks: list[LowRankBranchTask] = []
-
-    for module_key, module_name, module, parent, field_name in layer.named_key_modules():
-        modules, module_names = [module], [module_name]
-        if not config.wgts.low_rank.exclusive:
-            if field_name.endswith(("q_proj", "k_proj", "v_proj")):
-                assert isinstance(parent, DiffusionAttentionStruct)
-                if parent.is_self_attn():
-                    if field_name == "q_proj":
-                        modules, module_names = parent.qkv_proj, parent.qkv_proj_names
-                    else:
-                        continue
-                elif parent.is_cross_attn():
-                    if parent.has_separate_kv_group():
-                        if field_name == "q_proj":
-                            pass
-                        elif field_name == "k_proj":
-                            modules = [parent.k_proj, parent.v_proj]
-                            module_names = [parent.k_proj_name, parent.v_proj_name]
-                        elif field_name == "v_proj":
-                            continue
-                        else:
-                            continue
-                    else:
-                        if field_name == "add_k_proj":
-                            modules.append(parent.add_v_proj)
-                            module_names.append(parent.add_v_proj_name)
-                        elif field_name != "q_proj":
-                            continue
-                else:
-                    assert parent.is_joint_attn()
-                    if field_name == "q_proj":
-                        if len(parent.qkv_proj) == 0:
-                            pass
-                        else:
-                            modules, module_names = parent.qkv_proj, parent.qkv_proj_names
-                    elif field_name == "add_k_proj" or field_name == "internal_add_k_proj":
-                        modules, module_names = parent.add_qkv_proj, parent.add_qkv_proj_names
-                    elif field_name == "k_proj":
-                        if len(parent.qkv_proj) == 0 and parent.k_proj is not None and parent.v_proj is not None:
-                            modules = [parent.k_proj, parent.v_proj]
-                            module_names = [parent.k_proj_name, parent.v_proj_name]
-                        else:
-                            continue
-                    elif field_name == "v_proj":
-                        continue
-                    else:
-                        continue
-        if field_name.endswith(("q_proj", "k_proj")):
-            assert isinstance(parent, DiffusionAttentionStruct)
-            if parent.processor_owned_projections:
-                eval_module, eval_name, eval_kwargs = module, module_name, None
-            elif parent.parent.parallel and parent.idx == 0:
-                eval_module = parent.parent.module
-                eval_name = parent.parent.name
-                eval_kwargs = layer_kwargs
+    for group in iter_projection_groups(layer, layer_kwargs=layer_kwargs):
+        for candidate in [group.take(index) for index in range(len(group))] if exclusive else [group]:
+            module_key, module_name = candidate.key, candidate.name
+            config_wgts = config.wgts
+            if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
+                config_wgts = config.extra_wgts
+            quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key)
+            if not (quantizer.is_enabled() and quantizer.is_enabled_low_rank()):
+                continue
+            modules = list(candidate.modules)
+            if _is_linear_like(modules[0]):
+                assert all(_is_linear_like(module) for module in modules)
+                # The branch is fitted on the underlying weights; the shift is an input transform.
+                modules = [_unwrap_linear(module) for module in modules]
             else:
-                eval_module = parent.module
-                eval_name = parent.name
-                eval_kwargs = parent.filter_kwargs(layer_kwargs)
-            if (
-                parent.is_joint_attn()
-                and "add_" in field_name
-                and not parent.processor_owned_projections
-            ):
-                eval_module = wrap_joint_attn(eval_module, indexes=1)
-        else:
-            eval_module, eval_name, eval_kwargs = module, module_name, None
-
-        if _is_linear_like(modules[0]):
-            assert all(_is_linear_like(m) for m in modules)
-            modules = [_unwrap_linear(m) for m in modules]
-            module = _unwrap_linear(module)
-            channels_dim = -1
-        else:
-            assert all(isinstance(m, nn.Conv2d) for m in modules)
-            channels_dim = 1
-
-        config_wgts = config.wgts
-        if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
-            config_wgts = config.extra_wgts
-        quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key)
-        if not (quantizer.is_enabled() and quantizer.is_enabled_low_rank()):
-            continue
-        if isinstance(module, nn.Conv2d):
-            assert module.weight.shape[2:].numel()
-        else:
-            assert isinstance(module, nn.Linear)
-        tasks.append(
-            LowRankBranchTask(
-                module_key=module_key,
-                module_name=module_name,
-                input_cache_name=get_input_cache_name(module_name, parent, field_name),
-                module_names=module_names,
-                modules=modules,
-                eval_name=eval_name,
-                eval_cache_name=get_input_cache_name(eval_name, parent, field_name),
-                eval_module=eval_module,
-                eval_kwargs=eval_kwargs,
-                channels_dim=channels_dim,
+                assert all(isinstance(module, nn.Conv2d) for module in modules)
+                assert modules[0].weight.shape[2:].numel()
+            tasks.append(
+                LowRankBranchTask(
+                    module_key=module_key,
+                    module_name=module_name,
+                    input_cache_name=candidate.input_cache_name,
+                    module_names=list(candidate.module_names),
+                    modules=modules,
+                    eval_name=candidate.eval_name,
+                    eval_cache_name=candidate.eval_cache_name,
+                    eval_module=candidate.eval_module,
+                    eval_kwargs=candidate.eval_kwargs,
+                    channels_dim=candidate.channels_dim,
+                )
             )
-        )
     return tasks
 
 

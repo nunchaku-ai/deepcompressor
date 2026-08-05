@@ -86,7 +86,7 @@ def _quantize_block(
     owned: list[str] = []
 
     def counting_quantize(task, *args, **kwargs):
-        owned.append(task[1])
+        owned.append(task.name)
         return original(task, *args, **kwargs)
 
     weight_module._quantize_key_module_weight = counting_quantize

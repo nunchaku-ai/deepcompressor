@@ -46,6 +46,7 @@ from deepcompressor.dataset.cache import BaseCalibCacheLoader
 from deepcompressor.dataset.config import BaseDataLoaderConfig
 from deepcompressor.utils.common import tree_collate
 
+from deepcompressor.app.diffusion.nn.grouping import iter_projection_groups, unite_shared_inputs
 from deepcompressor.app.diffusion.nn.struct import DiffusionBlockStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.dataset.base import DiffusionDataset
 from deepcompressor.app.diffusion.models import model_plugin_registry
@@ -542,35 +543,12 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             if isinstance(layer_struct, DiffusionBlockStruct):
                 assert layer_struct.name == layer_name
                 assert layer is layer_struct.module
-                for transformer_block_struct in layer_struct.iter_transformer_block_structs():
-                    for attn_struct in transformer_block_struct.iter_attention_structs():
-                        if attn_struct.q_proj_name in layer_cache:
-                            if not attn_struct.is_cross_attn():
-                                # Self-attention: Q/K/V share hidden_states input
-                                cache = layer_cache[attn_struct.q_proj_name]
-                                layer_cache[attn_struct.k_proj_name] = cache
-                                layer_cache[attn_struct.v_proj_name] = cache
-                        # For WanAttention cross-attention, K/V use k_proj_name cache
-                        if attn_struct.k_proj_name in layer_cache and attn_struct.is_cross_attn():
-                            # Cross-attention (WanAttention): K/V share encoder_hidden_states input
-                            cache = layer_cache[attn_struct.k_proj_name]
-                            layer_cache[attn_struct.v_proj_name] = cache
-                        if attn_struct.add_k_proj_name in layer_cache:
-                            assert not attn_struct.is_self_attn()
-                            cache = layer_cache[attn_struct.add_k_proj_name]
-                            layer_cache[attn_struct.add_v_proj_name] = cache
-                            if attn_struct.is_joint_attn():
-                                layer_cache[attn_struct.add_q_proj_name] = cache
-                    ffn_struct = transformer_block_struct.ffn_struct
-                    num_experts = ffn_struct.config.num_experts
-                    if ffn_struct is not None and num_experts > 1:
-                        for expert_idx in range(num_experts):
-                            if ffn_struct.up_proj_names[expert_idx] in layer_cache:
-                                cache = layer_cache[ffn_struct.up_proj_names[expert_idx]]
-                                for up_proj_name in ffn_struct.up_proj_names[expert_idx::num_experts]:
-                                    layer_cache[up_proj_name] = cache
-                            if ffn_struct.down_proj_names[expert_idx] in layer_cache:
-                                cache = layer_cache[ffn_struct.down_proj_names[expert_idx]]
-                                for down_proj_name in ffn_struct.down_proj_names[expert_idx::num_experts]:
-                                    layer_cache[down_proj_name] = cache
+                # Only one module of each group that shares an input was hooked, so publish its
+                # cache under every member's name as well.
+                for group in unite_shared_inputs(iter_projection_groups(layer_struct)):
+                    cache = layer_cache.get(group.input_cache_name, None)
+                    if cache is None:
+                        continue
+                    for module_name in group.module_names:
+                        layer_cache.setdefault(module_name, cache)
             yield layer_name, (layer_struct, layer_cache, layer_kwargs)

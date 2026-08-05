@@ -15,6 +15,11 @@ class DiffusionActivationTest(unittest.TestCase):
     def test_feed_forward_parent_does_not_use_attention_kv_contract(self) -> None:
         module = nn.Linear(4, 3)
         parent = object.__new__(DiffusionFeedForwardStruct)
+        parent.up_proj_names = ["block.ff.linear_in"]
+        parent.down_proj_names = ["block.ff.linear_out"]
+        parent.up_projs = [nn.Linear(4, 4)]
+        parent.config = types.SimpleNamespace(num_experts=1)
+        parent.parent = None
         layer = types.SimpleNamespace(
             name="block",
             named_key_modules=lambda: [

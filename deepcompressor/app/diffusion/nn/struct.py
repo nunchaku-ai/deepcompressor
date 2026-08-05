@@ -292,6 +292,57 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         """Whether the key/value projections consume a different input than the query."""
         return False
 
+    def input_group_id(self, module_name: str, field_name: str) -> tp.Hashable:
+        """Return an id shared by the projections that read the same input tensor.
+
+        Attention has at most four inputs: the query stream, the key/value stream when it is
+        separate, the additional stream of a joint or cross attention, and the attention output
+        that feeds the output projections.
+        """
+        if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")):
+            return "add_qkv"
+        if field_name.endswith("add_o_proj"):
+            return "add_o"
+        if field_name.endswith("o_proj"):
+            return "o"
+        if field_name.endswith(("q_proj", "k_proj", "v_proj")):
+            if self.has_separate_kv_group() and not self.is_self_attn():
+                return "q" if field_name.endswith("q_proj") else "kv"
+            return "qkv"
+        raise RuntimeError(f"{type(self).__name__} yielded a field with no grouping rule: {field_name}")
+
+    def input_group_anchor(self, field_name: str) -> str | None:
+        """Return the field that names the group a field belongs to."""
+        # The additional stream has always been anchored at its key projection, including when
+        # the three projections are fused into one.
+        return "add_k_proj" if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")) else None
+
+    def eval_target(
+        self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
+    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any]:
+        """Return the module to replay, its name, its keyword arguments and the structs it covers.
+
+        Query and key projections are replayed through the attention, because their outputs go
+        through the rotary embedding and the softmax before they can be compared. The value and
+        output projections are linear in their own output, so replaying them alone suffices.
+        """
+        if not field_name.endswith(("q_proj", "k_proj")):
+            return module, module_name, None, None
+        if self.processor_owned_projections:
+            # The projections live on the processor, so running the attention would not run them.
+            return module, module_name, None, None
+        if self.parent is not None and self.parent.parallel and self.idx == 0:
+            eval_module, eval_name, scope = self.parent.module, self.parent.name, self.parent
+            eval_kwargs = layer_kwargs
+        else:
+            eval_module, eval_name, scope = self.module, self.name, self
+            eval_kwargs = self.filter_kwargs(layer_kwargs)
+        if self.is_joint_attn() and "add_" in field_name:
+            from ..quant.utils import wrap_joint_attn
+
+            eval_module = wrap_joint_attn(eval_module, indexes=1)
+        return eval_module, eval_name, eval_kwargs, scope
+
     def filter_kwargs(self, kwargs: dict) -> dict:
         """Filter layer kwargs to attn kwargs."""
         if isinstance(self.parent.module, BasicTransformerBlock):
@@ -511,6 +562,36 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
 
     # endregion
 
+    def input_group_id(self, module_name: str, field_name: str) -> tp.Hashable:
+        """Return an id shared by the projections that read the same input tensor.
+
+        A fused projection that was split into several linears keeps one input, and each
+        expert of a mixture reads the input its gate routed to it.
+        """
+        if field_name == "up_proj":
+            module_names = self.up_proj_names
+        elif field_name == "down_proj":
+            module_names = self.down_proj_names
+        else:
+            raise RuntimeError(f"{type(self).__name__} yielded a field with no grouping rule: {field_name}")
+        try:
+            index = module_names.index(module_name)
+        except ValueError as error:
+            raise RuntimeError(f"{module_name} is not one of the {field_name} modules of {self.name}") from error
+        return (field_name, index % self.config.num_experts)
+
+    def eval_target(
+        self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
+    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any]:
+        """Return the module to replay, its name, its keyword arguments and the structs it covers.
+
+        A split projection has several linears behind one input, so replaying a single split
+        would ignore the other weights; the whole feed-forward is replayed instead.
+        """
+        if field_name == "up_proj" and len(self.up_projs) > self.config.num_experts:
+            return self.module, self.name, None, self
+        return module, module_name, None, None
+
     def __post_init__(self) -> None:
         assert len(self.up_projs) >= 1
         assert len(self.down_projs) == 1
@@ -688,6 +769,27 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
                 yield from self.pre_add_ffn_norm_struct.named_key_modules()
         if self.add_ffn_struct is not None:
             yield from self.add_ffn_struct.named_key_modules()
+
+    def merge_input_group(self, group_id: tp.Hashable, parent: BaseModuleStruct, field_name: str) -> tp.Hashable:
+        """Merge the groups of children that a parallel block feeds from one tensor.
+
+        A parallel block runs its attention and its feed-forward off the same normalized
+        hidden states, so the QKV projections and the feed-forward up projections read one
+        tensor even though they belong to different child structs.
+        """
+        if not self.parallel or not self.attn_structs:
+            return group_id
+        if parent is self.attn_structs[0]:
+            if group_id[1] == "qkv":
+                return (id(self), "parallel_in")
+            if group_id[1] == "add_qkv":
+                return (id(self), "parallel_add_in")
+        elif group_id[1] == ("up_proj", 0):
+            if parent is self.ffn_struct:
+                return (id(self), "parallel_in")
+            if parent is self.add_ffn_struct:
+                return (id(self), "parallel_add_in")
+        return group_id
 
     @staticmethod
     def _default_construct(

@@ -8,20 +8,23 @@ import torch.nn as nn
 
 from deepcompressor.app.diffusion.nn.struct import DiffusionFeedForwardStruct
 from deepcompressor.app.diffusion.quant.lowrank import LowRankBranchTask, calibrate_low_rank_branch_task
-from deepcompressor.app.diffusion.quant.utils import get_input_cache_name
 from deepcompressor.data.cache import IOTensorsCache, TensorCache
 
 
 class DiffusionLowRankTest(unittest.TestCase):
-    def test_split_up_projections_share_the_first_input_cache(self) -> None:
+    def test_split_up_projections_belong_to_one_input_group(self) -> None:
         ffn = object.__new__(DiffusionFeedForwardStruct)
         ffn.up_proj_names = ["block.ff.linear_in.linears.0", "block.ff.linear_in.linears.1"]
         ffn.down_proj_names = ["block.ff.linear_out"]
         ffn.config = types.SimpleNamespace(num_experts=1)
 
         self.assertEqual(
-            get_input_cache_name("block.ff.linear_in.linears.1", ffn, "up_proj"),
-            "block.ff.linear_in.linears.0",
+            ffn.input_group_id("block.ff.linear_in.linears.1", "up_proj"),
+            ffn.input_group_id("block.ff.linear_in.linears.0", "up_proj"),
+        )
+        self.assertNotEqual(
+            ffn.input_group_id("block.ff.linear_out", "down_proj"),
+            ffn.input_group_id("block.ff.linear_in.linears.0", "up_proj"),
         )
 
     def test_low_rank_task_uses_explicit_input_cache_name(self) -> None:
