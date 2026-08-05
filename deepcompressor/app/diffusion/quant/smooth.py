@@ -27,6 +27,17 @@ from .utils import get_needs_inputs_fn, wrap_joint_attn
 __all__ = ["smooth_diffusion"]
 
 
+def _fusable_norm(norm: nn.Module | None) -> nn.Module | None:
+    """Return the norm a smoothing scale can be folded into, or `None` if it cannot hold one.
+
+    A norm without an affine weight - as used by every block that takes its scale and shift from
+    a modulation layer - has nothing to fold the scale into, so the scale has to stay a hook.
+    """
+    if not isinstance(norm, nn.LayerNorm):
+        return None
+    return norm if isinstance(norm.weight, torch.Tensor) else None
+
+
 @torch.inference_mode()
 def smooth_diffusion_attention(
     attn: DiffusionAttentionStruct,
@@ -66,8 +77,7 @@ def smooth_diffusion_qkv_proj(
             prevs = None
             if config.smooth.proj.fuse_when_possible and attn.parent.norm_type.startswith("layer_norm"):
                 if not hasattr(attn.parent.module, "pos_embed") or attn.parent.module.pos_embed is None:
-                    prevs = attn.parent.pre_attn_norms[attn.idx]
-                    assert isinstance(prevs, nn.LayerNorm)
+                    prevs = _fusable_norm(attn.parent.pre_attn_norms[attn.idx])
             cache_key = attn.q_proj_name
             config_wgts = config.wgts
             if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
@@ -127,8 +137,7 @@ def smooth_diffusion_qkv_proj(
             prevs = None
             if config.smooth.proj.fuse_when_possible and attn.parent.norm_type.startswith("layer_norm"):
                 if not hasattr(attn.parent.module, "pos_embed") or attn.parent.module.pos_embed is None:
-                    prevs = attn.parent.pre_attn_norms[attn.idx]
-                    assert isinstance(prevs, nn.LayerNorm)
+                    prevs = _fusable_norm(attn.parent.pre_attn_norms[attn.idx])
             cache_key = attn.q_proj_name
             config_wgts = config.wgts
             if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
@@ -176,9 +185,8 @@ def smooth_diffusion_qkv_proj(
     if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
         logger.debug("- %s add_qkv_proj", attn.name)
         prevs = None
-        pre_attn_add_norm = attn.parent.pre_attn_add_norms[attn.idx]
-        if isinstance(pre_attn_add_norm, nn.LayerNorm) and config.smooth.proj.fuse_when_possible:
-            prevs = pre_attn_add_norm
+        if config.smooth.proj.fuse_when_possible:
+            prevs = _fusable_norm(attn.parent.pre_attn_add_norms[attn.idx])
         cache_key = attn.add_k_proj_name
         config_wgts = config.wgts
         if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
@@ -220,7 +228,10 @@ def smooth_diffusion_out_proj(  # noqa: C901
 ) -> dict[str, torch.Tensor]:
     logger = tools.logging.getLogger(f"{__name__}.SmoothQuant")
     module_keys = []
-    for module_key in (attn.out_proj_key, attn.add_out_proj_key) if attn.is_joint_attn() else (attn.out_proj_key,):
+    # The last block of a joint model may drop the additional stream's output projection, having no
+    # use for the stream it produces.
+    has_add_out = attn.is_joint_attn() and attn.add_o_proj is not None
+    for module_key in (attn.out_proj_key, attn.add_out_proj_key) if has_add_out else (attn.out_proj_key,):
         needs_quant = config.enabled_wgts and config.wgts.is_enabled_for(module_key)
         needs_quant = needs_quant or (config.enabled_ipts and config.ipts.is_enabled_for(module_key))
         if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
@@ -276,11 +287,11 @@ def smooth_diffusion_out_proj(  # noqa: C901
             inputs=block_cache[attn.o_proj_name].inputs if block_cache else None,
             eval_inputs=block_cache[attn.o_proj_name].inputs if block_cache else None,
             eval_module=attn.o_proj,
-            extra_modules=[attn.add_o_proj] if attn.is_joint_attn() else None,
+            extra_modules=[attn.add_o_proj] if has_add_out else None,
             develop_dtype=config.develop_dtype,
         )
     elif len(module_keys) == 1 and module_keys[0] == attn.add_out_proj_key:
-        assert attn.is_joint_attn()
+        assert has_add_out
         logger.debug("- %s.add_out_proj", attn.name)
         module_key = attn.add_out_proj_key
         cache_key = attn.add_o_proj_name
@@ -301,7 +312,7 @@ def smooth_diffusion_out_proj(  # noqa: C901
             develop_dtype=config.develop_dtype,
         )
     else:
-        assert attn.is_joint_attn()
+        assert has_add_out
         logger.debug("- %s.out_proj + %s.add_out_proj", attn.name, attn.name)
         module_key = attn.out_proj_key
         cache_key = attn.o_proj_name
@@ -354,9 +365,8 @@ def smooth_diffusion_up_proj(
     if needs_quant and config.smooth.enabled_proj and config.smooth.proj.is_enabled_for(module_key):
         logger.debug("- %s.up_proj", ffn.name)
         prevs = None
-        if config.smooth.proj.fuse_when_possible and isinstance(pre_ffn_norm, nn.LayerNorm):
-            if ffn.parent.norm_type in ["ada_norm", "layer_norm"]:
-                prevs = pre_ffn_norm
+        if config.smooth.proj.fuse_when_possible and ffn.parent.norm_type in ["ada_norm", "layer_norm"]:
+            prevs = _fusable_norm(pre_ffn_norm)
         cache_key = ffn.up_proj_name
         channels_dim = -1 if isinstance(ffn.down_proj, nn.Linear) else 1
         config_wgts = config.wgts
