@@ -73,6 +73,12 @@ class ProjectionGroup:
     order of a shared low-rank branch and therefore of the exported checkpoint. Which member
     the group is named after is a separate, purely cosmetic choice that the struct makes.
     """
+    spans: tuple[int, ...] = ()
+    """How many members each group united into this one contributed.
+
+    A transform fitted across the members - a shared low-rank branch - has to stop at these
+    boundaries: the united groups read one tensor, but each keeps a transform of its own.
+    """
     parent: tp.Any = field(repr=False, default=None)
 
     @property
@@ -133,6 +139,7 @@ class ProjectionGroup:
             field_names=(self.field_names[index],),
             member_evals=(self.member_evals[index],),
             anchor=0,
+            spans=(1,),
         )
 
     def __len__(self) -> int:
@@ -241,6 +248,7 @@ def iter_projection_groups(
                 input_cache_name=input_cache_name,
                 channels_dim=_channels_dim(modules, anchor[1]),
                 anchor=anchors[group_id],
+                spans=(len(entries),),
                 parent=parent,
             )
         )
@@ -270,5 +278,6 @@ def unite_shared_inputs(groups: tp.Sequence[ProjectionGroup]) -> list[Projection
             field_names=head.field_names + group.field_names,
             member_evals=head.member_evals + group.member_evals,
             channels_dim=_channels_dim(modules, head.name),
+            spans=head.spans + group.spans,
         )
     return [united[input_id] for input_id in order]

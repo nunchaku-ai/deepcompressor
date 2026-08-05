@@ -317,6 +317,60 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         # the three projections are fused into one.
         return "add_k_proj" if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")) else None
 
+    def scale_absorbers(self, field_name: str) -> list[nn.Module]:
+        """Return the modules that write this field's input, and can hold a scale for it.
+
+        Dividing a smoothing scale out of whatever writes an input is what makes the scale free
+        at inference time. Only a module whose output is its weight times something can do it,
+        which the caller checks; this answers which modules stand in front of the input.
+        """
+        if field_name.endswith("o_proj"):
+            if self.processor_owned_projections:
+                # The processor owns the path from the values to the output projection and is free
+                # to reshape it, so a scale divided out of the values need not arrive unchanged.
+                return []
+            if self.config.linear_attn:
+                # Linear attention divides by a normalizer it appends to the values as a constant
+                # row, which no scale divided out of the value projections can reach.
+                return []
+            # Attention mixes the streams, so the values of every stream carry the one scale that
+            # every output projection answers with.
+            return [v_proj for v_proj in (self.v_proj, self.add_v_proj) if v_proj is not None]
+        if self.parent is None:
+            return []
+        if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")):
+            return self._pre_norm_absorbers(self.parent.pre_attn_add_norms, self.parent.add_norm_type)
+        if self.has_separate_kv_group() and field_name.endswith(("k_proj", "v_proj")):
+            # The key/value stream arrives from outside the block, with no norm of ours in front.
+            return []
+        return self._pre_norm_absorbers(self.parent.pre_attn_norms, self.parent.norm_type)
+
+    def _pre_norm_absorbers(self, norms: list[nn.Module | None], norm_type: str) -> list[nn.Module]:
+        if self.idx >= len(norms) or norms[self.idx] is None:
+            return []
+        if not norm_type.startswith("layer_norm"):
+            # A modulated norm shifts by an amount that comes from the modulation layer, out of
+            # reach of the norm's own weight, so scaling that weight would not scale the shift.
+            return []
+        if getattr(self.parent.module, "pos_embed", None) is not None:
+            # The block adds a positional embedding between the norm and the projections.
+            return []
+        return [norms[self.idx]]
+
+    def shared_eval_target(
+        self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]
+    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any] | None:
+        """Return what to replay when one scale covers several of my inputs.
+
+        A scale divided out of the values reaches every output projection, so the search that
+        picks it has to see every stream's output rather than only the first one's.
+        """
+        if not self.is_joint_attn() or not all(name.endswith("o_proj") for name in field_names):
+            return None
+        from ..quant.utils import wrap_joint_attn
+
+        return wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
+
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
     ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any]:
@@ -591,6 +645,20 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
         if field_name == "up_proj" and len(self.up_projs) > self.config.num_experts:
             return self.module, self.name, None, self
         return module, module_name, None, None
+
+    def scale_absorbers(self, field_name: str) -> list[nn.Module]:
+        """Return the modules that write this field's input, and can hold a scale for it."""
+        if field_name != "up_proj" or self.parent is None:
+            # Between the projections sits an activation function, which a scale does not survive.
+            return []
+        if self is self.parent.add_ffn_struct:
+            norm, norm_type = self.parent.pre_add_ffn_norm, self.parent.add_norm_type
+        else:
+            norm, norm_type = self.parent.pre_ffn_norm, self.parent.norm_type
+        if norm is None or norm_type not in ("ada_norm", "layer_norm"):
+            # A modulated norm shifts by an amount the norm's own weight cannot reach.
+            return []
+        return [norm]
 
     def __post_init__(self) -> None:
         assert len(self.up_projs) >= 1
