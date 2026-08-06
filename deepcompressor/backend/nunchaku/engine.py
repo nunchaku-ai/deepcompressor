@@ -9,7 +9,6 @@ import torch
 import tqdm
 
 from deepcompressor.backend.nunchaku.specs import (
-    EXPORT_SPECS,
     LEGACY_KEYS,
     BlockVariantSpec,
     ModelExportSpec,
@@ -439,36 +438,50 @@ def convert_to_nunchaku_model_state_dicts(
     return converted, other
 
 
-_MODEL_TYPE_PATTERNS = tuple(
-    (model_type, spec.model_name_patterns) for model_type, spec in EXPORT_SPECS.items()
-)
+def _claim_strength(spec: ModelExportSpec, normalized_name: str) -> int:
+    """How specifically a specification claims a checkpoint name, or zero if it does not."""
+    matched = [
+        pattern for pattern in spec.model_name_patterns if fnmatch.fnmatchcase(normalized_name, pattern)
+    ]
+    return max((len(pattern) for pattern in matched), default=0)
 
 
-def _detect_model_type(model_name: str) -> str:
-    """Name the export specification a checkpoint should be converted by.
+def _select_export_spec(model_name: str) -> ModelExportSpec:
+    """Find the export specification for a checkpoint, given only the name it was saved under.
+
+    The candidates are whatever the model plugins declare, so a model becomes exportable by
+    saying so in its own plugin and the converter keeps no list to be added to.
+
+    A checkpoint directory is named by whoever trained it, so specifications claim names by
+    loose pattern and several will often match one name - ``flux2-klein`` is matched by
+    FLUX.1's ``*flux*`` as much as by FLUX.2's ``*klein*``. The most specific claim wins,
+    which is what makes a family's patterns safe to write without knowing every other
+    family's. Equally specific claims are a genuine ambiguity and are reported rather than
+    settled by registration order.
 
     Args:
-        model_name: The model name string.
+        model_name: The name the checkpoint was saved under.
 
     Returns:
-        The key into ``EXPORT_SPECS`` of the first specification the name matches.
+        The specification to convert the checkpoint by.
 
     Raises:
-        ValueError: If the model type cannot be detected.
+        ValueError: If no model claims the name, or if two claim it equally.
     """
+    from deepcompressor.app.diffusion.models import model_plugin_registry
+
+    specs = model_plugin_registry.export_specs()
     normalized = model_name.lower().replace("-", "").replace("_", "")
-    model_type = next(
-        (
-            model_type
-            for model_type, patterns in _MODEL_TYPE_PATTERNS
-            if any(fnmatch.fnmatchcase(normalized, pattern) for pattern in patterns)
-        ),
-        None,
-    )
-    if model_type is None:
-        supported = ", ".join(model_type for model_type, _ in _MODEL_TYPE_PATTERNS)
+    claims = {id(spec): (_claim_strength(spec, normalized), spec) for spec in specs}
+    strongest = max((strength for strength, _ in claims.values()), default=0)
+    if strongest == 0:
+        supported = ", ".join(sorted({spec.name for spec in specs}))
         raise ValueError(f"Cannot detect model type from model name {model_name!r}; supported types: {supported}")
-    return model_type
+    chosen = {spec.name: spec for strength, spec in claims.values() if strength == strongest}
+    if len(chosen) > 1:
+        contenders = ", ".join(sorted(chosen))
+        raise ValueError(f"Model name {model_name!r} is claimed just as specifically by {contenders}")
+    return next(iter(chosen.values()))
 
 
 def _unrenamed_output_policy(spec: ModelExportSpec) -> OutputPolicy:
@@ -504,8 +517,8 @@ def main() -> None:
     if not args.output_root:
         args.output_root = args.quant_path
     model_name = args.model_name
-    model_type = _detect_model_type(model_name)
-    print(f"Detected model type: {model_type}")
+    spec = _select_export_spec(model_name)
+    print(f"Detected model type: {spec.name}")
 
     state_dict_path = os.path.join(args.quant_path, "model.pt")
     scale_dict_path = os.path.join(args.quant_path, "scale.pt")
@@ -517,7 +530,6 @@ def main() -> None:
     smooth_dict = torch.load(smooth_dict_path, map_location=map_location) if os.path.exists(smooth_dict_path) else {}
     branch_dict = torch.load(branch_dict_path, map_location=map_location) if os.path.exists(branch_dict_path) else {}
 
-    spec = EXPORT_SPECS[model_type]
     converted_state_dict, other_state_dict = convert_to_nunchaku_model_state_dicts(
         spec,
         state_dict=state_dict,

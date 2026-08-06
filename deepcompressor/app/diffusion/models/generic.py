@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn as nn
 
+from deepcompressor.backend.nunchaku.specs import WAN2_EXPORT_SPEC
 from deepcompressor.nn.struct.base import BaseModuleStruct
 from deepcompressor.utils.common import join_name
 
@@ -228,6 +229,7 @@ class WanAttentionStruct(DiffusionAttentionStruct):
 class GenericDiTPlugin(DiffusionModelPlugin):
     names = ("pixart-sigma", "sana-*", "wan2-i2v")
     family = "dit"
+    export_spec = WAN2_EXPORT_SPEC
 
     _paths = {
         "pixart-sigma": "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",

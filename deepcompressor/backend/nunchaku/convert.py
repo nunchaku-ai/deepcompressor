@@ -29,8 +29,8 @@ from .specs import (
 )
 
 _block_variant_maps = _engine._block_variant_maps
-_detect_model_type = _engine._detect_model_type
 _get_block_variant = _engine._get_block_variant
+_select_export_spec = _engine._select_export_spec
 
 
 def _block_output_policy(nunchaku_flux2_smooth_key_compat: bool | None) -> OutputPolicy:

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import dataclasses
 import unittest
 from unittest import mock
 
@@ -8,8 +9,8 @@ import torch
 from deepcompressor.backend.nunchaku import convert, engine
 from deepcompressor.backend.nunchaku.convert import (
     _block_variant_maps,
-    _detect_model_type,
     _get_block_variant,
+    _select_export_spec,
     convert_to_nunchaku_w4x4y16_linear_state_dict,
 )
 from deepcompressor.backend.nunchaku.specs import (
@@ -137,12 +138,35 @@ class NunchakuExportSpecTest(unittest.TestCase):
         self.assertEqual(qwen_maps["local_name_map"]["img_mlp.net.2"], "img_mlp.net.2.linear")
         self.assertEqual(qwen_maps["local_name_map"]["txt_mlp.net.2"], "txt_mlp.net.2.linear")
 
-    def test_model_type_detection_uses_ordered_patterns(self) -> None:
-        self.assertEqual(_detect_model_type("svdquant_klein_nvfp4"), "flux2")
-        self.assertEqual(_detect_model_type("FLUX.1-dev"), "flux")
-        self.assertEqual(_detect_model_type("Qwen-Image"), "qwenimage")
+    def test_a_checkpoint_name_selects_the_model_that_claims_it_most_specifically(self) -> None:
+        self.assertIs(_select_export_spec("svdquant_klein_nvfp4"), FLUX2_EXPORT_SPEC)
+        self.assertIs(_select_export_spec("FLUX.1-dev"), FLUX1_EXPORT_SPEC)
+        self.assertIs(_select_export_spec("Qwen-Image"), QWENIMAGE_EXPORT_SPEC)
+        self.assertIs(_select_export_spec("Wan2.2-I2V-A14B"), WAN2_EXPORT_SPEC)
+        self.assertIs(_select_export_spec("boogu-image-edit-turbo"), BOOGU_EXPORT_SPEC)
         with self.assertRaisesRegex(ValueError, "supported types"):
-            _detect_model_type("unknown-model")
+            _select_export_spec("unknown-model")
+
+    def test_a_name_two_families_both_claim_goes_to_the_more_specific_one(self) -> None:
+        """FLUX.2 checkpoints answer to FLUX.1's ``*flux*`` too, and must not be routed there."""
+        self.assertIs(_select_export_spec("flux2-dev"), FLUX2_EXPORT_SPEC)
+        self.assertIs(_select_export_spec("FLUX.1-Kontext-dev"), FLUX1_EXPORT_SPEC)
+
+    def test_only_the_models_that_declare_a_specification_can_be_exported(self) -> None:
+        """The converter keeps no list of its own; a plugin declaring a spec is what enrolls it."""
+        from deepcompressor.app.diffusion.models import model_plugin_registry
+
+        declared = {spec.name for spec in model_plugin_registry.export_specs()}
+        self.assertEqual(declared, {"flux.1", "flux2", "qwenimage", "wan2", "boogu"})
+
+    def test_two_models_claiming_a_name_equally_is_reported_not_guessed(self) -> None:
+        rival = dataclasses.replace(FLUX2_EXPORT_SPEC, name="rival", model_name_patterns=("*klein*",))
+        with mock.patch(
+            "deepcompressor.app.diffusion.models.model_plugin_registry.export_specs",
+            return_value=(FLUX2_EXPORT_SPEC, rival),
+        ):
+            with self.assertRaisesRegex(ValueError, "claimed just as specifically by flux2, rival"):
+                _select_export_spec("svdquant_klein_nvfp4")
 
     def test_flux2_klein_variants_are_selected_from_declared_sentinels(self) -> None:
         double_state = {

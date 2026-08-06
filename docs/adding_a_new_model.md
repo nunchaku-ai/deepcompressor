@@ -33,7 +33,10 @@ Use the optional hooks only for real model differences:
 - `struct_factory()` for an attention, feed-forward, block, or model topology that cannot be
   represented by those layouts. Keep that constructor in the plugin; do not add a model type branch
   to `nn/struct.py`.
-- `export_spec` for backend-specific serialization.
+- `export_spec` for backend-specific serialization, or `export_specs()` if one plugin stands in for
+  several models that serialize differently.
+- `default_task()` when a variant takes a control image, a mask or a source image and its name is the
+  only clue that it does.
 
 Imports for optional external repositories must stay inside plugin methods. Add the module to the
 builtin module list in `models/base.py`; importing the registry itself must not require model weights.
@@ -81,9 +84,20 @@ python -m deepcompressor.app.diffusion.ptq \
   --model <model> --format nvfp4 --recipe w4a4-svd-gptq --preset accurate
 ```
 
-If the model is exported to Nunchaku, add a `ModelExportSpec` under
-`deepcompressor/backend/nunchaku/specs/` and assign it to the plugin. Keep legacy output key names in
-an `OutputPolicy`, not in global string replacements.
+If the model is exported to Nunchaku, write a `ModelExportSpec` under
+`deepcompressor/backend/nunchaku/specs/` and assign it to the plugin's `export_spec`. That assignment
+is the whole enrolment: the converter asks the plugins what can be exported and keeps no list of its
+own, so there is no second table to remember to add a line to.
+
+The spec's `model_name_patterns` are matched against the name a checkpoint directory was saved under,
+which is chosen by whoever trained it and rarely matches the pipeline name exactly. Write the patterns
+that identify your family without worrying about overlapping another's: a checkpoint goes to whichever
+model claims its name most specifically, so FLUX.2's `*klein*` beats FLUX.1's `*flux*` on the same
+name. Two models claiming a name equally is reported as an error rather than settled silently.
+
+Keep output key names that only some readers expect in an `OutputPolicy`, not in global string
+replacements. If a spec relies on Nunchaku renaming keys as it loads, also declare
+`unrenamed_output_policy` so `--no-loader-smooth-rename` has an answer for it.
 
 ## 5. Run on multiple GPUs
 

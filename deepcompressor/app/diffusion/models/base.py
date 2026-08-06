@@ -315,6 +315,14 @@ class DiffusionModelPlugin(abc.ABC):
         """The name this model's own collection options are parsed under."""
         return type(self).__name__.removesuffix("Plugin").lower()
 
+    def export_specs(self) -> tuple[tp.Any, ...]:
+        """Every backend export specification this plugin's models can be serialized by.
+
+        One plugin standing in for several models may have one per model. Declaring them here
+        is what makes a model exportable: the converter has no list of its own to be added to.
+        """
+        return () if self.export_spec is None else (self.export_spec,)
+
     def collect_options_class(self) -> type | None:
         """Declare the options this model's collector takes beyond the ones every collector has.
 
@@ -590,6 +598,14 @@ class ModelPluginRegistry:
                 if task:
                     return task
         return ""
+
+    def export_specs(self) -> tuple[tp.Any, ...]:
+        """Every export specification any model has declared, in no particular order.
+
+        Which one a checkpoint belongs to is decided by how specifically each spec claims its
+        name, so this deliberately does not promise an order for that to be read out of.
+        """
+        return tuple(spec for plugin in self.plugins for spec in plugin.export_specs())
 
     def collect_options_classes(self) -> tuple[tuple[str, type], ...]:
         """Every model-declared set of collection options, with the scope it is parsed under."""
