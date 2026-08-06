@@ -176,9 +176,18 @@ wandb/
 
 # Local model assets and generated diffusion artifacts
 /Boogu-Image/
+/strongglassreflectionremoval/
 /datasets/
 /outputs/
 /save_model/
+/badcase*/
+/*.png
+
+# Local debugging leftovers: one-off analysis scripts, their dumps, and job runners
+# pinned to a single checkpoint. Kept on disk, out of the history.
+/scratch_*
+/*.plan.md
+/tools/run_klein_nvfp4_r256.py
 
 # OpenSpec / Claude
 openspec/
