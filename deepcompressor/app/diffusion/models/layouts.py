@@ -155,18 +155,8 @@ def default_attention_layout(module: nn.Module, *, parent: tp.Any = None) -> Att
         fused_qkv_proj_rname="to_qkv" if fused_qkv_proj is not None else "",
         fused_add_qkv_proj=fused_add_qkv_proj,
         fused_add_qkv_proj_rname="to_added_qkv" if fused_add_qkv_proj is not None else "",
-        with_rope=_default_with_rope(module),
         **projections,
     )
-
-
-def _default_with_rope(module: nn.Module) -> bool:
-    from ..nn.attention import DiffusionAttentionProcessor
-
-    processor = getattr(module, "processor", None)
-    if isinstance(processor, DiffusionAttentionProcessor):
-        return processor.rope is not None
-    return False
 
 
 def default_feed_forward_layout(module: nn.Module) -> FeedForwardStructLayout | None:

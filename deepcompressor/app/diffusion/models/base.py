@@ -36,6 +36,10 @@ class AttentionStructLayout:
 
     ``o_proj`` may be left unset when the output projection lives outside the attention
     module itself; the owning plugin is then responsible for filling it in.
+
+    ``with_rope`` is answered by the plugin rather than probed: whether the rotary embedding
+    sits between the projections and the attention is a fact about the model, and nothing in
+    the module tree spells it out.
     """
 
     q_proj: nn.Linear
