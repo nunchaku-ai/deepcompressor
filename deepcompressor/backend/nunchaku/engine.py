@@ -9,15 +9,11 @@ import torch
 import tqdm
 
 from deepcompressor.backend.nunchaku.specs import (
-    BOOGU_EXPORT_SPEC,
+    EXPORT_SPECS,
+    LEGACY_KEYS,
     BlockVariantSpec,
-    FLUX1_EXPORT_SPEC,
-    FLUX2_EXPORT_SPEC,
-    LinearOutputPolicy,
     ModelExportSpec,
     OutputPolicy,
-    QWENIMAGE_EXPORT_SPEC,
-    WAN2_EXPORT_SPEC,
 )
 from deepcompressor.backend.nunchaku.utils import (
     convert_to_nunchaku_w4x4y16_linear_weight,
@@ -35,8 +31,7 @@ def convert_to_nunchaku_w4x4y16_linear_state_dict(
     smooth_fused: bool = False,
     float_point: bool = False,
     subscale: torch.Tensor | None = None,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-    output_policy: OutputPolicy | None = None,
+    output_policy: OutputPolicy = LEGACY_KEYS,
 ) -> dict[str, torch.Tensor]:
     if weight.ndim > 2:  # pointwise conv
         assert weight.numel() == weight.shape[0] * weight.shape[1]
@@ -84,13 +79,6 @@ def convert_to_nunchaku_w4x4y16_linear_state_dict(
         state_dict[subscale_key] = subscale
     if emit_bias_key:
         state_dict["bias"] = bias
-    if output_policy is None:
-        if nunchaku_flux2_smooth_key_compat is None:
-            output_policy = OutputPolicy.for_linear(LinearOutputPolicy.Flux1Legacy)
-        elif nunchaku_flux2_smooth_key_compat:
-            output_policy = FLUX2_EXPORT_SPEC.output_policy
-        else:
-            output_policy = OutputPolicy.for_linear(LinearOutputPolicy.Flux2Current)
     state_dict[output_policy.smooth_orig_key] = smooth
     state_dict[output_policy.smooth_key] = torch.ones_like(smooth) if smooth_fused else smooth.clone()
     if lora is not None:
@@ -133,25 +121,8 @@ def convert_to_nunchaku_w4x16_adanorm_zero_state_dict(
     return state_dict
 
 
-def convert_to_nunchaku_w4x16_adanorm_mod_state_dict(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    bias: torch.Tensor,
-) -> dict[str, torch.Tensor]:
-    """Convert QwenImage modulation layer (img_mod[1] or txt_mod[1]) to Nunchaku format.
-
-    QwenImage uses 6 modulation parameters (shift1, scale1, gate1, shift2, scale2, gate2)
-    which is the same split count as adanorm_zero.
-    """
-    weight, scale, zero, bias = convert_to_nunchaku_w4x16_linear_weight(
-        weight, scale=scale, bias=bias, adanorm_splits=6
-    )
-    state_dict: dict[str, torch.Tensor] = {}
-    state_dict["qweight"] = weight
-    state_dict["wscales"] = scale
-    state_dict["wzeros"] = zero
-    state_dict["bias"] = bias
-    return state_dict
+convert_to_nunchaku_w4x16_adanorm_mod_state_dict = convert_to_nunchaku_w4x16_adanorm_zero_state_dict
+"""A modulation carrying a shift, a scale and a gate per half splits the same six ways."""
 
 
 LAYER_CONVERTERS = {
@@ -227,8 +198,7 @@ def convert_to_nunchaku_transformer_block_state_dict(
     branch_name_map: dict[str, str],
     convert_map: dict[str, str],
     float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-    output_policy: OutputPolicy | None = None,
+    output_policy: OutputPolicy = LEGACY_KEYS,
 ) -> dict[str, torch.Tensor]:
     print(f"Converting block {block_name}...")
     converted: dict[str, torch.Tensor] = {}
@@ -296,7 +266,7 @@ def convert_to_nunchaku_transformer_block_state_dict(
                 base_name = candidate_name
                 shift_val = candidates.get(f"{base_name}.shift", None)
                 if shift_val is None:
-                    # Try removing ".linear" suffix if present (e.g., for QwenImage MLP down proj)
+                    # A spec may name the wrapped linear directly; the shift sits on the wrapper.
                     if base_name.endswith(".linear"):
                         alt_base = base_name[:-7]  # Remove ".linear"
                         shift_val = candidates.get(f"{alt_base}.shift", None)
@@ -319,21 +289,11 @@ def convert_to_nunchaku_transformer_block_state_dict(
                     smooth_fused=smooth_fused,
                     float_point=float_point,
                     subscale=subscale,
-                    nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
                     output_policy=output_policy,
                 ),
                 prefix=converted_local_name,
             )
     return converted
-
-
-def _output_policy_for_compat(
-    spec: ModelExportSpec,
-    nunchaku_flux2_smooth_key_compat: bool | None,
-) -> OutputPolicy:
-    if nunchaku_flux2_smooth_key_compat is False:
-        return OutputPolicy.for_linear(LinearOutputPolicy.Flux2Current)
-    return spec.output_policy
 
 
 def _variant_matches(
@@ -433,10 +393,10 @@ def convert_to_nunchaku_model_state_dicts(
     branch_dict: dict[str, torch.Tensor],
     *,
     float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
+    output_policy: OutputPolicy | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Convert a model using only its declarative export specification."""
-    output_policy = _output_policy_for_compat(spec, nunchaku_flux2_smooth_key_compat)
+    output_policy = spec.output_policy if output_policy is None else output_policy
     if spec.flat_modules:
         return _convert_flat_modules(
             spec,
@@ -479,251 +439,19 @@ def convert_to_nunchaku_model_state_dicts(
     return converted, other
 
 
-def convert_to_nunchaku_flux_single_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-) -> dict[str, torch.Tensor]:
-    variant = _get_block_variant(FLUX1_EXPORT_SPEC, "single")
-    return convert_to_nunchaku_transformer_block_state_dict(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        block_name=block_name,
-        **_block_variant_maps(variant, state_dict, block_name),
-        float_point=float_point,
-        nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
-    )
-
-
-def convert_to_nunchaku_flux2_klein_single_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-) -> dict[str, torch.Tensor]:
-    """Convert a FLUX.2 Klein single-stream block from its declared variant."""
-    variant = _get_block_variant(FLUX2_EXPORT_SPEC, "klein_single")
-    return convert_to_nunchaku_transformer_block_state_dict(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        block_name=block_name,
-        **_block_variant_maps(variant, state_dict, block_name),
-        float_point=float_point,
-        nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
-    )
-
-
-def convert_to_nunchaku_flux2_klein_double_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-) -> dict[str, torch.Tensor]:
-    """Convert a FLUX.2 Klein double-stream block from its declared variant."""
-    variant = _get_block_variant(FLUX2_EXPORT_SPEC, "klein_double")
-    return convert_to_nunchaku_transformer_block_state_dict(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        block_name=block_name,
-        **_block_variant_maps(variant, state_dict, block_name),
-        float_point=float_point,
-        nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
-    )
-
-
-def convert_to_nunchaku_flux_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-) -> dict[str, torch.Tensor]:
-    variant = _get_block_variant(FLUX1_EXPORT_SPEC, "double")
-    return convert_to_nunchaku_transformer_block_state_dict(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        block_name=block_name,
-        **_block_variant_maps(variant, state_dict, block_name),
-        float_point=float_point,
-        nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
-    )
-
-
-def convert_to_nunchaku_flux_state_dicts(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    float_point: bool = False,
-    nunchaku_flux2_smooth_key_compat: bool | None = None,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    spec = FLUX1_EXPORT_SPEC if nunchaku_flux2_smooth_key_compat is None else FLUX2_EXPORT_SPEC
-    return convert_to_nunchaku_model_state_dicts(
-        spec,
-        state_dict,
-        scale_dict,
-        smooth_dict,
-        branch_dict,
-        float_point=float_point,
-        nunchaku_flux2_smooth_key_compat=nunchaku_flux2_smooth_key_compat,
-    )
-
-
-def convert_to_nunchaku_boogu_state_dicts(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    float_point: bool = False,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    return convert_to_nunchaku_model_state_dicts(
-        BOOGU_EXPORT_SPEC,
-        state_dict,
-        scale_dict,
-        smooth_dict,
-        branch_dict,
-        float_point=float_point,
-    )
-
-
-def convert_to_nunchaku_qwenimage_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-) -> dict[str, torch.Tensor]:
-    """Convert a QwenImage transformer block to Nunchaku format.
-
-    QwenImage dual-stream architecture layer mapping:
-    - img_mod[1] → mod (W4A16 modulation)
-    - txt_mod[1] → add_mod (W4A16 modulation)
-    - attn.to_q/to_k/to_v → qkv_proj (image stream)
-    - attn.add_q_proj/add_k_proj/add_v_proj → qkv_proj_context (text stream)
-    - attn.to_out[0] → out_proj (image output)
-    - attn.to_add_out → out_proj_context (text output)
-    - img_mlp.net.0.proj → mlp_fc1 (image MLP)
-    - img_mlp.net.2 → mlp_fc2 (image MLP)
-    - txt_mlp.net.0.proj → mlp_context_fc1 (text MLP)
-    - txt_mlp.net.2 → mlp_context_fc2 (text MLP)
-    """
-    variant = _get_block_variant(QWENIMAGE_EXPORT_SPEC, "double")
-    return convert_to_nunchaku_transformer_block_state_dict(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        block_name=block_name,
-        **_block_variant_maps(variant, state_dict, block_name),
-        float_point=float_point,
-    )
-
-
-def convert_to_nunchaku_qwenimage_state_dicts(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    float_point: bool = False,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    return convert_to_nunchaku_model_state_dicts(
-        QWENIMAGE_EXPORT_SPEC,
-        state_dict,
-        scale_dict,
-        smooth_dict,
-        branch_dict,
-        float_point=float_point,
-    )
-
-
-def convert_to_nunchaku_wan2_transformer_block_state_dict(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    block_name: str,
-    float_point: bool = False,
-) -> dict[str, torch.Tensor]:
-    """Convert a Wan block from its declared variant."""
-    variant = _get_block_variant(WAN2_EXPORT_SPEC, "double")
-    converted = {
-        local_name: state_dict[f"{block_name}.{local_name}"].clone().cpu()
-        for local_name in variant.passthrough
-        if f"{block_name}.{local_name}" in state_dict
-    }
-    update_state_dict(
-        converted,
-        convert_to_nunchaku_transformer_block_state_dict(
-            state_dict=state_dict,
-            scale_dict=scale_dict,
-            smooth_dict=smooth_dict,
-            branch_dict=branch_dict,
-            block_name=block_name,
-            **_block_variant_maps(variant, state_dict, block_name),
-            float_point=float_point,
-        ),
-    )
-    return converted
-
-
-def convert_to_nunchaku_wan2_state_dicts(
-    state_dict: dict[str, torch.Tensor],
-    scale_dict: dict[str, torch.Tensor],
-    smooth_dict: dict[str, torch.Tensor],
-    branch_dict: dict[str, torch.Tensor],
-    float_point: bool = False,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    return convert_to_nunchaku_model_state_dicts(
-        WAN2_EXPORT_SPEC,
-        state_dict,
-        scale_dict,
-        smooth_dict,
-        branch_dict,
-        float_point=float_point,
-    )
-
-
-EXPORT_SPECS = {
-    "boogu": BOOGU_EXPORT_SPEC,
-    "qwenimage": QWENIMAGE_EXPORT_SPEC,
-    "flux2": FLUX2_EXPORT_SPEC,
-    "flux": FLUX1_EXPORT_SPEC,
-    "wan2": WAN2_EXPORT_SPEC,
-}
 _MODEL_TYPE_PATTERNS = tuple(
     (model_type, spec.model_name_patterns) for model_type, spec in EXPORT_SPECS.items()
 )
 
 
 def _detect_model_type(model_name: str) -> str:
-    """Detect the model type from the model name.
+    """Name the export specification a checkpoint should be converted by.
 
     Args:
         model_name: The model name string.
 
     Returns:
-        The detected model type: "flux", "flux2", "qwenimage", or "wan2".
+        The key into ``EXPORT_SPECS`` of the first specification the name matches.
 
     Raises:
         ValueError: If the model type cannot be detected.
@@ -743,29 +471,39 @@ def _detect_model_type(model_name: str) -> str:
     return model_type
 
 
+def _unrenamed_output_policy(spec: ModelExportSpec) -> OutputPolicy:
+    if spec.unrenamed_output_policy is None:
+        raise ValueError(
+            f"{spec.name} checkpoints do not rely on Nunchaku renaming keys on load, "
+            "so there is nothing to opt out of"
+        )
+    return spec.unrenamed_output_policy
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--quant-path", type=str, default="qwen-image1/", help="path to the quantization checkpoint directory."
+        "--quant-path", type=str, required=True, help="path to the quantization checkpoint directory."
     )
     parser.add_argument(
         "--output-root", type=str, default="save_model/", help="root to the output checkpoint directory."
     )
-    parser.add_argument("--model-name", type=str, default="qwen-image2/", help="name of the model.")
+    parser.add_argument(
+        "--model-name", type=str, required=True, help="name of the model, which selects the export specification."
+    )
     parser.add_argument("--float-point", action="store_true", help="use float-point 4-bit quantization.")
     parser.add_argument(
+        "--no-loader-smooth-rename",
         "--no-flux2-smooth-compat",
+        dest="no_loader_smooth_rename",
         action="store_true",
-        help="for FLUX.2 models: emit smooth_factor/smooth_factor_orig (use if Nunchaku no longer applies "
-        "the legacy .smooth -> .smooth_factor string rename on load).",
+        help="emit every key under the name Nunchaku reads today, for a Nunchaku that no longer applies "
+        "the legacy .smooth -> .smooth_factor rename on load.",
     )
     args = parser.parse_args()
     if not args.output_root:
         args.output_root = args.quant_path
     model_name = args.model_name
-    assert model_name, "Model name must be provided."
-
-    # Detect model type and select appropriate conversion function
     model_type = _detect_model_type(model_name)
     print(f"Detected model type: {model_type}")
 
@@ -780,7 +518,6 @@ def main() -> None:
     branch_dict = torch.load(branch_dict_path, map_location=map_location) if os.path.exists(branch_dict_path) else {}
 
     spec = EXPORT_SPECS[model_type]
-    compat = not args.no_flux2_smooth_compat if model_type == "flux2" else None
     converted_state_dict, other_state_dict = convert_to_nunchaku_model_state_dicts(
         spec,
         state_dict=state_dict,
@@ -788,7 +525,7 @@ def main() -> None:
         smooth_dict=smooth_dict,
         branch_dict=branch_dict,
         float_point=args.float_point,
-        nunchaku_flux2_smooth_key_compat=compat,
+        output_policy=_unrenamed_output_policy(spec) if args.no_loader_smooth_rename else None,
     )
     output_dirpath = os.path.join(args.output_root, model_name)
     os.makedirs(output_dirpath, exist_ok=True)

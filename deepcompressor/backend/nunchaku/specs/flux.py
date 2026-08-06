@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Flux family Nunchaku export policies."""
 
-from .base import BlockVariantSpec, LayerSpec, LinearOutputPolicy, ModelExportSpec, OutputPolicy
+from .base import CURRENT_KEYS, LEGACY_KEYS, LOADER_RENAMED_KEYS, BlockVariantSpec, LayerSpec, ModelExportSpec
 
 _FLUX_DOUBLE = BlockVariantSpec(
     name="double",
@@ -170,13 +170,14 @@ _KLEIN_SINGLE = BlockVariantSpec(
 FLUX1_EXPORT_SPEC = ModelExportSpec(
     name="flux.1",
     block_variants=(_FLUX_DOUBLE, _FLUX_SINGLE),
-    output_policy=OutputPolicy.for_linear(LinearOutputPolicy.Flux1Legacy),
+    output_policy=LEGACY_KEYS,
     model_name_patterns=("*flux*", "*kontext*"),
 )
 
 FLUX2_EXPORT_SPEC = ModelExportSpec(
     name="flux2",
     block_variants=(_KLEIN_DOUBLE, _KLEIN_SINGLE, _FLUX_DOUBLE, _FLUX_SINGLE),
-    output_policy=OutputPolicy.for_linear(LinearOutputPolicy.Flux2RenameCompat),
+    output_policy=LOADER_RENAMED_KEYS,
+    unrenamed_output_policy=CURRENT_KEYS,
     model_name_patterns=("*klein*", "*flux2*"),
 )

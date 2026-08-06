@@ -5,7 +5,7 @@ from unittest import mock
 
 import torch
 
-from deepcompressor.backend.nunchaku import engine
+from deepcompressor.backend.nunchaku import convert, engine
 from deepcompressor.backend.nunchaku.convert import (
     _block_variant_maps,
     _detect_model_type,
@@ -14,8 +14,10 @@ from deepcompressor.backend.nunchaku.convert import (
 )
 from deepcompressor.backend.nunchaku.specs import (
     BOOGU_EXPORT_SPEC,
+    CURRENT_KEYS,
     FLUX1_EXPORT_SPEC,
     FLUX2_EXPORT_SPEC,
+    LEGACY_KEYS,
     QWENIMAGE_EXPORT_SPEC,
     WAN2_EXPORT_SPEC,
 )
@@ -71,13 +73,26 @@ class NunchakuExportSpecTest(unittest.TestCase):
                 scale=torch.ones(1),
                 smooth=torch.ones(2),
                 lora=(torch.ones(1, 2), torch.ones(2, 1)),
-                nunchaku_flux2_smooth_key_compat=False,
+                output_policy=CURRENT_KEYS,
             )
 
         self.assertEqual(
             set(converted),
             {"qweight", "wtscale", "smooth_factor", "smooth_factor_orig", "proj_down", "proj_up"},
         )
+
+    def test_opting_out_of_the_loader_rename_is_answered_by_the_spec(self) -> None:
+        self.assertEqual(FLUX2_EXPORT_SPEC.unrenamed_output_policy, CURRENT_KEYS)
+        self.assertIsNone(FLUX1_EXPORT_SPEC.unrenamed_output_policy)
+        self.assertIsNone(WAN2_EXPORT_SPEC.unrenamed_output_policy)
+
+        with self.assertRaisesRegex(ValueError, "nothing to opt out of"):
+            engine._unrenamed_output_policy(WAN2_EXPORT_SPEC)
+
+    def test_legacy_compat_tristate_still_selects_the_same_keys(self) -> None:
+        self.assertEqual(convert._block_output_policy(None), LEGACY_KEYS)
+        self.assertEqual(convert._block_output_policy(True), FLUX2_EXPORT_SPEC.output_policy)
+        self.assertEqual(convert._block_output_policy(False), CURRENT_KEYS)
 
     def test_flux_spec_declares_double_and_single_block_layers(self) -> None:
         variants = {variant.name: variant for variant in FLUX1_EXPORT_SPEC.block_variants}
