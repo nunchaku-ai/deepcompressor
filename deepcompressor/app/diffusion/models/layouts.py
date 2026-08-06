@@ -19,9 +19,53 @@ from deepcompressor.nn.patch.linear import (
     SplitOutputLinear,
 )
 
-from .base import AttentionStructLayout, FeedForwardStructLayout
+from .base import (
+    ActivationCacheLayout,
+    AttentionStructLayout,
+    BlockReplayLayout,
+    CachedActivation,
+    CachedArgument,
+    FeedForwardStructLayout,
+)
 
-__all__ = ["default_attention_layout", "default_feed_forward_layout", "resolve_output_projection"]
+__all__ = [
+    "default_activation_cache_layout",
+    "default_attention_layout",
+    "default_block_replay_layout",
+    "default_feed_forward_layout",
+    "resolve_output_projection",
+]
+
+DEFAULT_BLOCK_REPLAY_LAYOUT = BlockReplayLayout(
+    args=(
+        ("hidden_states", CachedArgument.STREAMED),
+        ("encoder_hidden_states", CachedArgument.STREAMED),
+    ),
+    outputs=("encoder_hidden_states", "hidden_states"),
+    activation_kwargs=("hidden_states", "encoder_hidden_states", "temb"),
+)
+"""A dual-stream block reads and returns the two streams, each from the block before it."""
+
+
+def default_block_replay_layout(module: nn.Module) -> BlockReplayLayout:
+    """Describe how a stock diffusers transformer block is replayed."""
+    return DEFAULT_BLOCK_REPLAY_LAYOUT
+
+
+def default_activation_cache_layout(module: nn.Module) -> ActivationCacheLayout | None:
+    """Describe the activations of a stock diffusers attention module.
+
+    Attention is reached with sequences by some models and with images by others, so which
+    dimension holds the channels is left to the first tensor that arrives.
+    """
+    from diffusers.models.attention_processor import Attention
+
+    if not isinstance(module, Attention):
+        return None
+    return ActivationCacheLayout(
+        inputs={"hidden_states": CachedActivation(), "encoder_hidden_states": CachedActivation()},
+        outputs=CachedActivation(),
+    )
 
 
 def resolve_output_projection(module: nn.Module) -> tuple[nn.Linear, str] | None:

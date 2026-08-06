@@ -13,12 +13,35 @@ from deepcompressor.utils.common import join_name
 
 from ..nn.struct import DiffusionAttentionStruct
 from .base import (
+    ActivationCacheLayout,
     AttentionStructLayout,
+    BlockReplayLayout,
+    CachedActivation,
+    CachedArgument,
     DiTModelStructLayout,
     DiffusionModelPlugin,
     FeedForwardStructLayout,
     TransformerBlockStructLayout,
     model_plugin_registry,
+)
+
+_WAN_VIDEO_STREAM = CachedActivation(channels_dim=-1)
+
+WAN_ATTENTION_CACHE_LAYOUT = ActivationCacheLayout(
+    inputs={"hidden_states": _WAN_VIDEO_STREAM, "encoder_hidden_states": _WAN_VIDEO_STREAM},
+    outputs=_WAN_VIDEO_STREAM,
+)
+
+WAN_BLOCK_REPLAY_LAYOUT = BlockReplayLayout(
+    args=(
+        ("hidden_states", CachedArgument.STREAMED),
+        # Every block is given the same text stream, so it is saved rather than restreamed.
+        ("encoder_hidden_states", CachedArgument.CARRIED),
+        ("temb", CachedArgument.LIVE),
+        ("rotary_emb", CachedArgument.LIVE),
+    ),
+    outputs=("hidden_states",),
+    activation_kwargs=("hidden_states", "encoder_hidden_states", "temb"),
 )
 
 
@@ -268,6 +291,20 @@ class GenericDiTPlugin(DiffusionModelPlugin):
         from diffusers.models.transformers.sana_transformer import GLUMBConv
 
         return (GLUMBConv,)
+
+    def activation_cache_layout(self, module):
+        from diffusers.models.transformers.transformer_wan import WanAttention
+
+        if isinstance(module, WanAttention):
+            return WAN_ATTENTION_CACHE_LAYOUT
+        return super().activation_cache_layout(module)
+
+    def block_replay_layout(self, module):
+        from diffusers.models.transformers.transformer_wan import WanTransformerBlock
+
+        if isinstance(module, WanTransformerBlock):
+            return WAN_BLOCK_REPLAY_LAYOUT
+        return super().block_replay_layout(module)
 
     def attention_layout(self, module, *, parent=None):
         from diffusers.models.attention_processor import SanaLinearAttnProcessor2_0

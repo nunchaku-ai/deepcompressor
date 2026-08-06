@@ -10,28 +10,6 @@ from dataclasses import _MISSING_TYPE, MISSING, dataclass
 import torch
 import torch.nn as nn
 import torch.utils.data
-from diffusers.models.attention import JointTransformerBlock
-from diffusers.models.attention_processor import Attention
-from diffusers.models.transformers.transformer_flux import (
-    FluxAttention,
-    FluxSingleTransformerBlock,
-)
-
-try:
-    from diffusers.models.transformers.transformer_flux2 import (
-        Flux2Attention,
-        Flux2SingleTransformerBlock,
-    )
-except ImportError:
-    Flux2Attention = None
-    Flux2SingleTransformerBlock = None
-
-try:
-    from diffusers.models.transformers.transformer_wan import WanAttention, WanTransformerBlock
-except ImportError:
-    WanAttention = None
-    WanTransformerBlock = None
-
 from omniconfig import configclass
 
 from deepcompressor.data.cache import (
@@ -50,10 +28,12 @@ from deepcompressor.app.diffusion.nn.grouping import iter_projection_groups, uni
 from deepcompressor.app.diffusion.nn.struct import DiffusionBlockStruct, DiffusionModelStruct
 from deepcompressor.app.diffusion.dataset.base import DiffusionDataset
 from deepcompressor.app.diffusion.models import model_plugin_registry
-
-_CALIB_BLOCK_TYPES = tuple(
-    dict.fromkeys((JointTransformerBlock,) + model_plugin_registry.block_types())
+from deepcompressor.app.diffusion.models.base import (
+    ActivationCacheLayout,
+    CachedActivation,
+    CachedArgument,
 )
+from deepcompressor.app.diffusion.models.layouts import DEFAULT_BLOCK_REPLAY_LAYOUT
 
 __all__ = [
     "DiffusionCalibCacheLoaderConfig",
@@ -108,6 +88,31 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
         return DiffusionCalibCacheLoader(self)
 
 
+def _build_tensor_cache(spec: CachedActivation) -> TensorCache:
+    if spec.channels_dim is None:
+        return TensorCache()
+    if spec.linear_reshape:
+        return TensorCache(channels_dim=spec.channels_dim, reshape=LinearReshapeFn())
+    return TensorCache(channels_dim=spec.channels_dim)
+
+
+def _build_tensors_cache(
+    spec: tp.Mapping[str, CachedActivation] | CachedActivation | None,
+) -> TensorsCache | TensorCache | None:
+    if spec is None:
+        return None
+    if isinstance(spec, CachedActivation):
+        return _build_tensor_cache(spec)
+    return TensorsCache(OrderedDict((name, _build_tensor_cache(s)) for name, s in spec.items()))
+
+
+def _build_io_cache(layout: ActivationCacheLayout) -> IOTensorsCache:
+    return IOTensorsCache(
+        inputs=_build_tensors_cache(layout.inputs),
+        outputs=_build_tensors_cache(layout.outputs),
+    )
+
+
 class DiffusionCalibDataset(DiffusionDataset):
     def __init__(self, path: str, num_samples: int = -1, seed: int = 0) -> None:
         super().__init__(path, num_samples=num_samples, seed=seed, ext=".pt")
@@ -126,6 +131,28 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
     def _filter_none_tensors(self, tensors: dict[int | str, torch.Tensor]) -> dict[int | str, torch.Tensor]:
         """Remove None/MISSING entries from tensors dict (leaves cache.tensors untouched)."""
         return {k: v for k, v in tensors.items() if v is not None and not isinstance(v, _MISSING_TYPE)}
+
+    @staticmethod
+    def _resolve_deferred_channels(
+        tensors: dict[int | str, torch.Tensor], cache: TensorsCache
+    ) -> None:
+        """Settle the layout of the named streams whose plugin left it to the first tensor.
+
+        The same stream reaches attention as a sequence in one model and as an image in another,
+        and the model cannot always say which in advance, so the first tensor decides. A later
+        one of another rank cannot be concatenated onto it and fails when it is cached.
+        """
+        for key, tensor_cache in cache.tensors.items():
+            if not isinstance(key, str) or tensor_cache.channels_dim is not None:
+                continue
+            tensor = tensors.get(key, None)
+            if not torch.is_tensor(tensor):
+                continue
+            channels_dim = 1 if tensor.dim() == 4 else -1
+            tensor_cache.channels_dim = channels_dim
+            tensor_cache.reshape = (
+                LinearReshapeFn() if channels_dim == -1 else AttentionInputReshapeFn(channels_dim)
+            )
 
     def apply(
         self,
@@ -147,37 +174,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         tensors: dict[int | str, torch.Tensor],
         cache: TensorsCache,
     ) -> None:
-        _attn_types = [Attention]
-        _attn_types.append(FluxAttention)
-        if WanAttention is not None:
-            _attn_types.append(WanAttention)
-        if Flux2Attention is not None:
-            _attn_types.append(Flux2Attention)
-        if isinstance(module, tuple(_attn_types)):
-            encoder_hidden_states = tensors.get("encoder_hidden_states", None)
-            if encoder_hidden_states is not None:
-                encoder_hidden_states_cache = cache.tensors["encoder_hidden_states"]
-                encoder_channels_dim = 1 if encoder_hidden_states.dim() == 4 else -1
-                if encoder_hidden_states_cache.channels_dim is None:
-                    encoder_hidden_states_cache.channels_dim = encoder_channels_dim
-                    if encoder_channels_dim == -1:
-                        encoder_hidden_states_cache.reshape = LinearReshapeFn()
-                    else:
-                        encoder_hidden_states_cache.reshape = AttentionInputReshapeFn(encoder_channels_dim)
-                else:
-                    assert encoder_hidden_states_cache.channels_dim == encoder_channels_dim
-            hidden_states = tensors.get("hidden_states", None)
-            if hidden_states is not None:
-                hidden_states_cache = cache.tensors["hidden_states"]
-                channels_dim = 1 if hidden_states.dim() == 4 else -1
-                if hidden_states_cache.channels_dim is None:
-                    hidden_states_cache.channels_dim = channels_dim
-                    if channels_dim == -1:
-                        hidden_states_cache.reshape = LinearReshapeFn()
-                    else:
-                        hidden_states_cache.reshape = AttentionInputReshapeFn(channels_dim)
-                else:
-                    assert hidden_states_cache.channels_dim == channels_dim
+        self._resolve_deferred_channels(tensors, cache)
         filtered = self._filter_none_tensors(tensors)
         filtered_cache = TensorsCache(OrderedDict(
             (k, v) for k, v in cache.tensors.items() if k in filtered
@@ -229,6 +226,10 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
     def _init_cache(self, name: str, module: nn.Module) -> IOTensorsCache:
         """Initialize cache.
 
+        A linear layer or a convolution says everything about its own activations. Anything a
+        calibration pass replays whole - an attention, a block - reads several named streams,
+        which only the plugin that declares the module can name.
+
         Args:
             name (`str`):
                 Module name.
@@ -239,75 +240,10 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             `IOTensorsCache`:
                 Cache for inputs and outputs.
         """
-        _is_flux2_single = Flux2SingleTransformerBlock is not None and isinstance(module, Flux2SingleTransformerBlock)
-        if _is_flux2_single:
-            return IOTensorsCache(
-                inputs=TensorsCache(
-                    OrderedDict(
-                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        temb_mod=TensorCache(channels_dim=1, reshape=LinearReshapeFn()),
-                    )
-                ),
-                outputs=TensorsCache(
-                    OrderedDict(
-                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                    )
-                ),
-            )
-        if isinstance(module, FluxSingleTransformerBlock):
-            return IOTensorsCache(
-                inputs=TensorsCache(
-                    OrderedDict(
-                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        temb=TensorCache(channels_dim=1, reshape=LinearReshapeFn()),
-                    )
-                ),
-                outputs=TensorsCache(
-                    OrderedDict(
-                        encoder_hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                        hidden_states=TensorCache(channels_dim=-1, reshape=LinearReshapeFn()),
-                    )
-                ),
-            )
-        _is_flux2_attn = Flux2Attention is not None and isinstance(module, Flux2Attention)
-        if isinstance(module, FluxAttention) or _is_flux2_attn:
-            return IOTensorsCache(
-                inputs=TensorsCache(
-                    OrderedDict(
-                        hidden_states=TensorCache(),
-                        encoder_hidden_states=TensorCache(),
-                    ),
-                ),
-                outputs=TensorCache(),
-            )
-        elif WanAttention is not None and isinstance(module, WanAttention):
-            # WanAttention: cache both hidden_states and encoder_hidden_states
-            # For cross-attention, we need both inputs
-            # hidden_states shape: [batch, seq_len, hidden_dim], channels_dim=-1
-            return IOTensorsCache(
-                inputs=TensorsCache(
-                    OrderedDict(
-                        hidden_states=TensorCache(channels_dim=-1),
-                        encoder_hidden_states=TensorCache(channels_dim=-1),
-                    ),
-                ),
-                outputs=TensorCache(channels_dim=-1),
-            )
-        elif isinstance(module, Attention):
-            return IOTensorsCache(
-                inputs=TensorsCache(
-                    OrderedDict(
-                        hidden_states=TensorCache(channels_dim=None),
-                        encoder_hidden_states=TensorCache(channels_dim=None),
-                    ),
-                ),
-                outputs=TensorCache(channels_dim=None),
-            )
-        else:
+        layout = model_plugin_registry.activation_cache_layout(module)
+        if layout is None:
             return super()._init_cache(name, module)
+        return _build_io_cache(layout)
 
     def iter_samples(
         self,
@@ -331,10 +267,44 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             data = self._expand_singleton_batch_tensors(data)
             yield ModuleForwardInput(args=data["input_args"], kwargs=data["input_kwargs"])
 
+    @staticmethod
+    def _detached(value: tp.Any) -> tp.Any:
+        if torch.is_tensor(value):
+            return value.detach().cpu()
+        if isinstance(value, tuple):
+            return tuple(item.detach().cpu() if torch.is_tensor(item) else item for item in value)
+        return value
+
+    @classmethod
+    def _save_argument(cls, value: tp.Any, source: CachedArgument, save_all: bool) -> tp.Any:
+        """Record one block argument according to where the replay will get it from."""
+        if isinstance(value, _MISSING_TYPE):
+            return MISSING
+        if value is None:
+            # A streamed or carried argument the block was not given stays absent; a live one is
+            # supplied at replay time, so it is left for the caller to fill in.
+            return MISSING if source is CachedArgument.LIVE else None
+        if source is CachedArgument.CARRIED:
+            return cls._detached(value)
+        if source is CachedArgument.LIVE:
+            return cls._detached(value) if save_all else value
+        return cls._detached(value) if save_all else MISSING
+
+    @staticmethod
+    def _take_argument(
+        args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any], name: str, index: int
+    ) -> tp.Any:
+        if name in kwargs:
+            return kwargs.pop(name)
+        return args[index] if len(args) > index else None
+
     def _convert_layer_inputs(
         self, m: nn.Module, args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any], save_all: bool = False
     ) -> ModuleForwardInput:
         """Convert layer inputs to module forward input.
+
+        A block is replayed positionally, in the order its plugin declares, so that the block
+        after it can be fed what this one produced.
 
         Args:
             m (`nn.Module`):
@@ -353,71 +323,20 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         kwargs = {k: v for k, v in kwargs.items()}  # noqa: C416
         if "res_hidden_states_tuple" in kwargs:
             kwargs["res_hidden_states_tuple"] = None
-        if "hidden_states" in kwargs:
-            hidden_states = kwargs.pop("hidden_states")
-            assert len(args) == 0, f"Invalid args: {args}"
-        else:
-            hidden_states = args[0]
-        if isinstance(m, _CALIB_BLOCK_TYPES):
-            if "encoder_hidden_states" in kwargs:
-                encoder_hidden_states = kwargs.pop("encoder_hidden_states")
-            else:
-                encoder_hidden_states = args[1]
-
-            # WanTransformerBlock needs temb and rotary_emb
-            if WanTransformerBlock is not None and isinstance(m, WanTransformerBlock):
-                # Extract temb and rotary_emb from args or kwargs
-                if "temb" in kwargs:
-                    temb = kwargs.pop("temb")
-                else:
-                    temb = args[2] if len(args) > 2 else None
-
-                if "rotary_emb" in kwargs:
-                    rotary_emb = kwargs.pop("rotary_emb")
-                else:
-                    rotary_emb = args[3] if len(args) > 3 else None
-
-                # Process rotary_emb: it's a tuple of (cos, sin) tensors
-                if rotary_emb is not None and save_all:
-                    rotary_emb_cpu = tuple(t.detach().cpu() for t in rotary_emb)
-                else:
-                    rotary_emb_cpu = rotary_emb if rotary_emb is not None else MISSING
-
-                # IMPORTANT: For WanTransformerBlock, encoder_hidden_states is shared across blocks
-                # We need to save it on the first call (save_all=True) and reuse it later
-                # Don't use MISSING for encoder_hidden_states as it's not updated by previous layer outputs
-                if isinstance(encoder_hidden_states, _MISSING_TYPE):
-                    # If it's MISSING, keep it as MISSING (will be filtered in unpack)
-                    encoder_hidden_states_save = MISSING
-                else:
-                    # Save the actual tensor (even when save_all=False)
-                    encoder_hidden_states_save = encoder_hidden_states.detach().cpu() if encoder_hidden_states is not None else None
-
-                return ModuleForwardInput(
-                    args=[
-                        hidden_states.detach().cpu() if save_all else MISSING,
-                        encoder_hidden_states_save,
-                        temb.detach().cpu() if (save_all and temb is not None) else (temb if temb is not None else MISSING),
-                        rotary_emb_cpu,
-                    ],
-                    kwargs=kwargs,
-                )
-            else:
-                if encoder_hidden_states is not None:
-                    enc_save = encoder_hidden_states.detach().cpu() if save_all else MISSING
-                else:
-                    enc_save = None
-                return ModuleForwardInput(
-                    args=[
-                        hidden_states.detach().cpu() if save_all else MISSING,
-                        enc_save,
-                    ],
-                    kwargs=kwargs,
-                )
-        else:
+        assert "hidden_states" not in kwargs or not args, f"Invalid args: {args}"
+        layout = model_plugin_registry.block_replay_layout(m)
+        if layout is None:
+            hidden_states = self._take_argument(args, kwargs, "hidden_states", 0)
             return ModuleForwardInput(
-                args=[hidden_states.detach().cpu() if save_all else MISSING, *args[1:]], kwargs=kwargs
+                args=[self._detached(hidden_states) if save_all else MISSING, *args[1:]], kwargs=kwargs
             )
+        return ModuleForwardInput(
+            args=[
+                self._save_argument(self._take_argument(args, kwargs, name, index), source, save_all)
+                for index, (name, source) in enumerate(layout.args)
+            ],
+            kwargs=kwargs,
+        )
 
     def _convert_layer_outputs(self, m: nn.Module, outputs: tp.Any) -> dict[str | int, tp.Any]:
         """Convert layer outputs to dictionary for updating the next layer inputs.
@@ -432,26 +351,18 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             `dict[str | int, Any]`:
                 Dictionary for updating the next layer inputs.
         """
-        # Blocks that only return hidden_states (single tensor, not a tuple)
-        _single_output_types = []
-        if WanTransformerBlock is not None:
-            _single_output_types.append(WanTransformerBlock)
-        if _single_output_types and isinstance(m, tuple(_single_output_types)):
-            assert isinstance(outputs, torch.Tensor)
-            return {0: outputs.detach().cpu()}
-
-        # Blocks that may return (encoder_hidden_states, hidden_states) tuple or just hidden_states
-        if isinstance(m, _CALIB_BLOCK_TYPES):
-            if isinstance(outputs, torch.Tensor):
-                return {0: outputs.detach().cpu()}
-            assert isinstance(outputs, tuple) and len(outputs) == 2
-            encoder_hidden_states, hidden_states = outputs
-            result = {0: hidden_states.detach().cpu()}
-            if encoder_hidden_states is not None:
-                result[1] = encoder_hidden_states.detach().cpu()
-            return result
-        else:
+        layout = model_plugin_registry.block_replay_layout(m)
+        if layout is None:
             return super()._convert_layer_outputs(m, outputs)
+        if torch.is_tensor(outputs):
+            # A block that returns one tensor returns the stream it was handed.
+            return {layout.argument_index(layout.streamed_argument()): outputs.detach().cpu()}
+        assert isinstance(outputs, tuple) and len(outputs) == len(layout.outputs)
+        return {
+            layout.argument_index(name): value.detach().cpu()
+            for name, value in zip(layout.outputs, outputs, strict=True)
+            if value is not None
+        }
 
     def iter_layer_activations(  # noqa: C901
         self,
@@ -529,16 +440,11 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             )
         ):
             layer_kwargs = {k: v for k, v in layer_inputs[0].kwargs.items()}  # noqa: C416
-            layer_kwargs.pop("hidden_states", None)
-            layer_kwargs.pop("encoder_hidden_states", None)
-            layer_kwargs.pop("temb", None)
-            layer_kwargs.pop("temb_mod", None)
-            # Flux2 dual-stream blocks receive the per-sample modulation as two
-            # separate kwargs.  They are activation inputs, not shared block
-            # metadata, and none of the sequential-block calibration paths replay
-            # the enclosing block with them.
-            layer_kwargs.pop("temb_mod_img", None)
-            layer_kwargs.pop("temb_mod_txt", None)
+            # What is left is the settings the whole batch shares, which a replay can reuse.
+            # The activations of one recorded call cannot be, so the block's plugin names them.
+            replay = model_plugin_registry.block_replay_layout(layer) or DEFAULT_BLOCK_REPLAY_LAYOUT
+            for name in replay.activation_kwargs:
+                layer_kwargs.pop(name, None)
             layer_struct = layer_structs[layer_idx]
             if isinstance(layer_struct, DiffusionBlockStruct):
                 assert layer_struct.name == layer_name

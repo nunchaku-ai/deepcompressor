@@ -2,6 +2,7 @@
 """Model plugin contract and lazy registry for diffusion PTQ."""
 
 import abc
+import enum
 import fnmatch
 import importlib
 import importlib.util
@@ -13,7 +14,11 @@ import torch
 import torch.nn as nn
 
 __all__ = [
+    "ActivationCacheLayout",
     "AttentionStructLayout",
+    "BlockReplayLayout",
+    "CachedActivation",
+    "CachedArgument",
     "DiffusionModelPlugin",
     "ModelPluginRegistry",
     "DiTModelStructLayout",
@@ -86,6 +91,73 @@ class FeedForwardStructLayout:
     down_proj: nn.Linear
     down_proj_rname: str
     act_type: str
+
+
+@dataclass(frozen=True)
+class CachedActivation:
+    """How one activation tensor of a module is cached for calibration.
+
+    Leaving ``channels_dim`` unset defers it to the first tensor the module is given, together
+    with the reshape that matches it. That is what a module needs when the same stream reaches
+    it as a sequence from one caller and as an image from another.
+    """
+
+    channels_dim: int | None = None
+    linear_reshape: bool = False
+
+
+@dataclass(frozen=True)
+class ActivationCacheLayout:
+    """Model-declared description of the activations to cache around one module.
+
+    A linear layer or a convolution already describes its own cache, so the only modules that
+    need an entry here are the ones a calibration pass replays whole - an attention, a block -
+    and only the plugin that declares such a module knows which streams it reads and returns.
+    """
+
+    inputs: tp.Mapping[str, CachedActivation] | CachedActivation
+    outputs: tp.Mapping[str, CachedActivation] | CachedActivation | None = None
+
+
+class CachedArgument(enum.Enum):
+    """Where a block argument comes from when the block is replayed from cache."""
+
+    STREAMED = "streamed"
+    """The block before it produced the value, so only the first block's is worth saving."""
+    CARRIED = "carried"
+    """Every block is given the same value, so it is saved once and reused."""
+    LIVE = "live"
+    """The caller supplies the value at replay time, unchanged."""
+
+
+@dataclass(frozen=True)
+class BlockReplayLayout:
+    """Model-declared description of how a block is called back from its cached activations.
+
+    Blocks are calibrated one after another, each replayed from what the one before it
+    produced. Three facts about a block make that possible and none of them can be guessed from
+    the outside: the order it takes its activations in, where each one comes from, and which of
+    them it returns.
+    """
+
+    args: tuple[tuple[str, CachedArgument], ...]
+    outputs: tuple[str, ...]
+    """The arguments the block returns, in the order it returns them.
+
+    A block that returns a bare tensor returns its first streamed argument.
+    """
+    activation_kwargs: tuple[str, ...] = ()
+    """Keyword arguments holding per-sample activations rather than settings shared by a batch.
+
+    They are cached alongside the positional arguments, so replaying a block with the keyword
+    arguments of one recorded call would feed it another batch's activations.
+    """
+
+    def streamed_argument(self) -> str:
+        return next(name for name, source in self.args if source is CachedArgument.STREAMED)
+
+    def argument_index(self, name: str) -> int:
+        return next(index for index, (arg, _) in enumerate(self.args) if arg == name)
 
 
 @dataclass(frozen=True)
@@ -259,6 +331,16 @@ class DiffusionModelPlugin(abc.ABC):
 
         return default_attention_layout(module, parent=parent)
 
+    def activation_cache_layout(self, module: nn.Module) -> ActivationCacheLayout | None:
+        from .layouts import default_activation_cache_layout
+
+        return default_activation_cache_layout(module)
+
+    def block_replay_layout(self, module: nn.Module) -> BlockReplayLayout:
+        from .layouts import default_block_replay_layout
+
+        return default_block_replay_layout(module)
+
     def default_layer_overrides(self) -> tuple[tp.Any, ...]:
         return ()
 
@@ -371,6 +453,20 @@ class ModelPluginRegistry:
     def find_block(self, block: nn.Module) -> DiffusionModelPlugin | None:
         self.load_builtins()
         return next((plugin for plugin in self._plugins if isinstance(block, plugin.block_types())), None)
+
+    def activation_cache_layout(self, module: nn.Module) -> ActivationCacheLayout | None:
+        """Return how to cache the activations of a module, or `None` if it describes its own."""
+        plugin = self.find_owner(module)
+        if plugin is not None:
+            return plugin.activation_cache_layout(module)
+        from .layouts import default_activation_cache_layout
+
+        return default_activation_cache_layout(module)
+
+    def block_replay_layout(self, module: nn.Module) -> BlockReplayLayout | None:
+        """Return how to replay a transformer block, or `None` if the module is not one."""
+        plugin = self.find_block(module)
+        return plugin.block_replay_layout(module) if plugin is not None else None
 
     def find_owner(self, module: nn.Module) -> DiffusionModelPlugin | None:
         """Return the plugin that declares this module's type, out of blocks, attentions and FFNs.

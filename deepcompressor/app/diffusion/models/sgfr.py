@@ -289,6 +289,16 @@ class SgfrPlugin(DiffusionModelPlugin):
 
         return Flux2KleinPlugin().feed_forward_types()
 
+    def activation_cache_layout(self, module):
+        from .flux2_klein import Flux2KleinPlugin
+
+        return Flux2KleinPlugin().activation_cache_layout(module)
+
+    def block_replay_layout(self, module):
+        from .flux2_klein import Flux2KleinPlugin
+
+        return Flux2KleinPlugin().block_replay_layout(module)
+
     def struct_factory(self, kind):
         if kind == "model":
             from .flux2_klein import Flux2Struct

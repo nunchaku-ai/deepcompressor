@@ -19,6 +19,8 @@ from .base import (
     TransformerBlockStructLayout,
     model_plugin_registry,
 )
+from .flux import JOINT_ATTENTION_CACHE_LAYOUT, single_stream_block_cache_layout
+from .layouts import DEFAULT_BLOCK_REPLAY_LAYOUT
 
 
 @dataclass(kw_only=True)
@@ -177,6 +179,31 @@ class Flux2KleinPlugin(DiffusionModelPlugin):
         )
 
         return (Flux2FeedForward, Flux2SingleTransformerBlock)
+
+    def activation_cache_layout(self, module):
+        from diffusers.models.transformers.transformer_flux2 import (
+            Flux2Attention,
+            Flux2SingleTransformerBlock,
+        )
+
+        if isinstance(module, Flux2SingleTransformerBlock):
+            return single_stream_block_cache_layout("temb_mod")
+        if isinstance(module, Flux2Attention):
+            return JOINT_ATTENTION_CACHE_LAYOUT
+        return super().activation_cache_layout(module)
+
+    def block_replay_layout(self, module):
+        # Flux2 hands each block its modulation already resolved, per stream and per sample,
+        # rather than the timestep embedding every block shares.
+        return dataclasses.replace(
+            DEFAULT_BLOCK_REPLAY_LAYOUT,
+            activation_kwargs=(
+                *DEFAULT_BLOCK_REPLAY_LAYOUT.activation_kwargs,
+                "temb_mod",
+                "temb_mod_img",
+                "temb_mod_txt",
+            ),
+        )
 
     def split_fused_projections(self, module):
         from diffusers.models.transformers.transformer_flux2 import Flux2ParallelSelfAttention

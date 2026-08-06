@@ -8,12 +8,38 @@ from pathlib import Path
 from deepcompressor.backend.nunchaku.specs import FLUX1_EXPORT_SPEC
 
 from .base import (
+    ActivationCacheLayout,
+    CachedActivation,
     DiTModelStructLayout,
     DiffusionModelPlugin,
     FeedForwardStructLayout,
     TransformerBlockStructLayout,
     model_plugin_registry,
 )
+
+
+def single_stream_block_cache_layout(modulation_kwarg: str) -> ActivationCacheLayout:
+    """Describe the activations of a block that folds both streams through one attention.
+
+    Such a block is replayed whole to measure what its query and key projections cost, so its
+    modulation has to be cached alongside the two streams it mixes.
+    """
+    sequence = CachedActivation(channels_dim=-1, linear_reshape=True)
+    return ActivationCacheLayout(
+        inputs={
+            "hidden_states": sequence,
+            "encoder_hidden_states": sequence,
+            modulation_kwarg: CachedActivation(channels_dim=1, linear_reshape=True),
+        },
+        outputs={"encoder_hidden_states": sequence, "hidden_states": sequence},
+    )
+
+
+JOINT_ATTENTION_CACHE_LAYOUT = ActivationCacheLayout(
+    inputs={"hidden_states": CachedActivation(), "encoder_hidden_states": CachedActivation()},
+    outputs=CachedActivation(),
+)
+"""A joint attention reads one stream per input; the shape they arrive in decides their layout."""
 
 
 def _hf_cache_roots() -> list[Path]:
@@ -166,6 +192,18 @@ class FluxPlugin(DiffusionModelPlugin):
         from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
 
         return (FluxSingleTransformerBlock,)
+
+    def activation_cache_layout(self, module):
+        from diffusers.models.transformers.transformer_flux import (
+            FluxAttention,
+            FluxSingleTransformerBlock,
+        )
+
+        if isinstance(module, FluxSingleTransformerBlock):
+            return single_stream_block_cache_layout("temb")
+        if isinstance(module, FluxAttention):
+            return JOINT_ATTENTION_CACHE_LAYOUT
+        return super().activation_cache_layout(module)
 
     def split_fused_projections(self, module):
         from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
