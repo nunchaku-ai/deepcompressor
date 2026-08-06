@@ -292,6 +292,22 @@ class GenericDiTPlugin(DiffusionModelPlugin):
 
         return (GLUMBConv,)
 
+    def trim_calib_sample(self, module, sample):
+        from diffusers.models.transformers.pixart_transformer_2d import PixArtTransformer2DModel
+
+        if not isinstance(module, PixArtTransformer2DModel):
+            return
+        # PixArt pads its text embedding to a fixed length and hands the same one to every
+        # sample of a batch. The loader pads it back, so only the tokens the mask keeps are
+        # worth writing down.
+        kwargs = sample["input_kwargs"]
+        encoder_hidden_states = kwargs.pop("encoder_hidden_states")
+        assert encoder_hidden_states.shape[0] == 1
+        mask = kwargs.get("encoder_attention_mask", None)
+        if mask is not None:
+            encoder_hidden_states = encoder_hidden_states[:, : max(mask.sum(), 1)]
+        kwargs["encoder_hidden_states"] = encoder_hidden_states
+
     def activation_cache_layout(self, module):
         from diffusers.models.transformers.transformer_wan import WanAttention
 

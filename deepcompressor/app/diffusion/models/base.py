@@ -19,6 +19,7 @@ __all__ = [
     "BlockReplayLayout",
     "CachedActivation",
     "CachedArgument",
+    "DenoiserCallLayout",
     "DiffusionModelPlugin",
     "ModelPluginRegistry",
     "DiTModelStructLayout",
@@ -117,6 +118,20 @@ class ActivationCacheLayout:
 
     inputs: tp.Mapping[str, CachedActivation] | CachedActivation
     outputs: tp.Mapping[str, CachedActivation] | CachedActivation | None = None
+
+
+@dataclass(frozen=True)
+class DenoiserCallLayout:
+    """Model-declared description of how one call of a denoiser is recorded as calibration data.
+
+    A calibration sample is a call the denoiser was once made, written down, and later made
+    again. Writing it down needs two facts: which argument the call is replayed with by
+    position, and which arguments arrive once for a whole batch and so cannot be split into one
+    sample each until they are broadcast.
+    """
+
+    leading_argument: str = "hidden_states"
+    per_batch_arguments: tuple[str, ...] = ()
 
 
 class CachedArgument(enum.Enum):
@@ -341,6 +356,14 @@ class DiffusionModelPlugin(abc.ABC):
 
         return default_block_replay_layout(module)
 
+    def denoiser_call_layout(self, module: nn.Module) -> DenoiserCallLayout | None:
+        from .layouts import default_denoiser_call_layout
+
+        return default_denoiser_call_layout(module)
+
+    def trim_calib_sample(self, module: nn.Module, sample: dict[str, tp.Any]) -> None:
+        """Drop in place what one saved sample can reconstruct when it is loaded again."""
+
     def default_layer_overrides(self) -> tuple[tp.Any, ...]:
         return ()
 
@@ -442,17 +465,50 @@ class ModelPluginRegistry:
         except KeyError:
             return None
 
-    def find_model(self, model: nn.Module) -> DiffusionModelPlugin | None:
+    @staticmethod
+    def _declared_types(plugin: "DiffusionModelPlugin", method: str) -> tuple[type, ...]:
+        """Resolve the types a plugin declares, skipping the ones its repository cannot supply.
+
+        Naming a type imports the repository that defines it, which a plugin for a model this
+        installation does not have cannot do. It answers for no module then, rather than
+        stopping the search for the plugin that does.
+        """
+        try:
+            return tuple(getattr(plugin, method)())
+        except ImportError:
+            return ()
+
+    def _find(self, obj: tp.Any, method: str) -> DiffusionModelPlugin | None:
         self.load_builtins()
-        return next((plugin for plugin in self._plugins if isinstance(model, plugin.model_types())), None)
+        return next(
+            (plugin for plugin in self._plugins if isinstance(obj, self._declared_types(plugin, method))),
+            None,
+        )
+
+    def find_model(self, model: nn.Module) -> DiffusionModelPlugin | None:
+        return self._find(model, "model_types")
 
     def find_pipeline(self, pipeline: tp.Any) -> DiffusionModelPlugin | None:
-        self.load_builtins()
-        return next((plugin for plugin in self._plugins if isinstance(pipeline, plugin.pipeline_types())), None)
+        return self._find(pipeline, "pipeline_types")
 
     def find_block(self, block: nn.Module) -> DiffusionModelPlugin | None:
-        self.load_builtins()
-        return next((plugin for plugin in self._plugins if isinstance(block, plugin.block_types())), None)
+        return self._find(block, "block_types")
+
+    def denoiser_call_layout(self, module: nn.Module) -> DenoiserCallLayout:
+        """Return how one call of this denoiser is recorded as a calibration sample."""
+        plugin = self.find_model(module)
+        layout = plugin.denoiser_call_layout(module) if plugin is not None else None
+        if layout is not None:
+            return layout
+        from .layouts import default_denoiser_call_layout
+
+        return default_denoiser_call_layout(module)
+
+    def trim_calib_sample(self, module: nn.Module, sample: dict[str, tp.Any]) -> None:
+        """Let the model drop what one saved sample repeats."""
+        plugin = self.find_model(module)
+        if plugin is not None:
+            plugin.trim_calib_sample(module, sample)
 
     def activation_cache_layout(self, module: nn.Module) -> ActivationCacheLayout | None:
         """Return how to cache the activations of a module, or `None` if it describes its own."""
@@ -482,10 +538,7 @@ class ModelPluginRegistry:
             for plugin in self.plugins:
                 types: list[type] = []
                 for method in ("block_types", "attention_types", "feed_forward_types"):
-                    try:
-                        types.extend(getattr(plugin, method)())
-                    except ImportError:
-                        continue
+                    types.extend(self._declared_types(plugin, method))
                 if types:
                     owners.append((plugin, tuple(dict.fromkeys(types))))
             self._owned_types = tuple(owners)
@@ -508,10 +561,7 @@ class ModelPluginRegistry:
     def _collect_types(self, method: str) -> tuple[type, ...]:
         collected = []
         for plugin in self.plugins:
-            try:
-                collected.extend(getattr(plugin, method)())
-            except ImportError:
-                continue
+            collected.extend(self._declared_types(plugin, method))
         return tuple(dict.fromkeys(collected))
 
 

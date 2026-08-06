@@ -25,6 +25,7 @@ from .base import (
     BlockReplayLayout,
     CachedActivation,
     CachedArgument,
+    DenoiserCallLayout,
     FeedForwardStructLayout,
 )
 
@@ -32,9 +33,28 @@ __all__ = [
     "default_activation_cache_layout",
     "default_attention_layout",
     "default_block_replay_layout",
+    "default_denoiser_call_layout",
     "default_feed_forward_layout",
     "resolve_output_projection",
 ]
+
+DIT_DENOISER_CALL_LAYOUT = DenoiserCallLayout(leading_argument="hidden_states")
+"""Every transformer denoiser is called with the latents it denoises."""
+
+UNET_DENOISER_CALL_LAYOUT = DenoiserCallLayout(
+    leading_argument="sample",
+    # A UNet may be called with a bare number for the timestep, which no batch can be split on.
+    per_batch_arguments=("timestep",),
+)
+
+
+def default_denoiser_call_layout(module: nn.Module) -> DenoiserCallLayout:
+    """Describe how a call of a stock diffusers denoiser is recorded."""
+    from diffusers.models.unets.unet_2d_condition import UNet2DConditionModel
+
+    if isinstance(module, UNet2DConditionModel):
+        return UNET_DENOISER_CALL_LAYOUT
+    return DIT_DENOISER_CALL_LAYOUT
 
 DEFAULT_BLOCK_REPLAY_LAYOUT = BlockReplayLayout(
     args=(

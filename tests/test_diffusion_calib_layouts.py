@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """The calibration collector knows nothing about any model; it asks the plugins.
 
-These cover the three questions it asks - which activations to cache around a module, how a
-block is called back from them, and what it returns - through a plugin that stands in for a
-model, so that a model without a checkpoint on this machine still exercises the machinery.
+These cover the questions it asks - how a call of the whole denoiser is recorded, which
+activations to cache around a module the passes replay, how a block is called back from them,
+and what it returns - through a plugin that stands in for a model, so that a model without a
+checkpoint on this machine still exercises the machinery.
 """
 
 import unittest
@@ -18,12 +19,15 @@ from deepcompressor.app.diffusion.dataset.calib import (
     DiffusionCalibCacheLoader,
     DiffusionConcatCacheAction,
 )
+from deepcompressor.app.diffusion.dataset.collect import utils as collect_module
+from deepcompressor.app.diffusion.dataset.collect.utils import CollectHook
 from deepcompressor.app.diffusion.models import DiffusionModelPlugin, ModelPluginRegistry
 from deepcompressor.app.diffusion.models.base import (
     ActivationCacheLayout,
     BlockReplayLayout,
     CachedActivation,
     CachedArgument,
+    DenoiserCallLayout,
 )
 
 
@@ -174,6 +178,93 @@ class ActivationCacheTest(CalibLayoutTestCase):
                 self.assertEqual(cache["encoder_hidden_states"].channels_dim, expected)
                 # A dimension the plugin stated is not second-guessed by the tensors that arrive.
                 self.assertEqual(cache["hidden_states"].channels_dim, -1)
+
+
+class _DiTDenoiser(nn.Module):
+    def forward(self, hidden_states, encoder_hidden_states=None, timestep=None):
+        return hidden_states
+
+
+class _UNetStyleDenoiser(nn.Module):
+    def forward(self, sample, timestep=None):
+        return sample
+
+
+class _MisdeclaredDenoiser(nn.Module):
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+class _DenoiserPlugin(DiffusionModelPlugin):
+    names = ("unit-denoiser",)
+    family = "unit"
+
+    def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
+        raise NotImplementedError
+
+    def model_types(self):
+        return (_DiTDenoiser, _UNetStyleDenoiser, _MisdeclaredDenoiser)
+
+    def denoiser_call_layout(self, module):
+        if isinstance(module, _UNetStyleDenoiser):
+            return DenoiserCallLayout(leading_argument="sample", per_batch_arguments=("timestep",))
+        if isinstance(module, _MisdeclaredDenoiser):
+            return DenoiserCallLayout(leading_argument="latents")
+        return super().denoiser_call_layout(module)
+
+    def trim_calib_sample(self, module, sample):
+        sample["input_kwargs"]["encoder_hidden_states"] = torch.zeros(1)
+
+
+class CollectHookTest(unittest.TestCase):
+    def setUp(self) -> None:
+        registry = ModelPluginRegistry()
+        registry.register(_DenoiserPlugin)
+        patcher = mock.patch.object(collect_module, "model_plugin_registry", registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_one_call_becomes_one_sample_per_batch_element(self) -> None:
+        hook = CollectHook()
+        denoiser, hidden = _DiTDenoiser(), torch.randn(3, 4, 8)
+        encoder = torch.randn(3, 2, 8)
+
+        hook(denoiser, (hidden,), {"encoder_hidden_states": encoder}, hidden)
+
+        self.assertEqual(len(hook.caches), 3)
+        for index, sample in enumerate(hook.caches):
+            self.assertTrue(torch.equal(sample["input_args"][0], hidden[index : index + 1]))
+            self.assertTrue(
+                torch.equal(sample["input_kwargs"]["encoder_hidden_states"], encoder[index : index + 1])
+            )
+
+    def test_an_argument_given_once_for_the_batch_is_broadcast_before_splitting(self) -> None:
+        hook = CollectHook()
+        denoiser, latents = _UNetStyleDenoiser(), torch.randn(2, 4)
+
+        hook(denoiser, (latents,), {"timestep": 7}, latents)
+
+        self.assertEqual(len(hook.caches), 2)
+        for index, sample in enumerate(hook.caches):
+            self.assertEqual(sample["input_kwargs"]["timestep"].item(), 7)
+            self.assertTrue(torch.equal(sample["input_args"][0], latents[index : index + 1]))
+
+    def test_a_denoiser_called_without_its_leading_argument_says_so(self) -> None:
+        hook = CollectHook()
+        with self.assertRaisesRegex(ValueError, "recorded against"):
+            hook(_MisdeclaredDenoiser(), (torch.randn(1, 4),), {}, None)
+
+    def test_the_model_is_only_asked_to_trim_when_redundancy_is_unwanted(self) -> None:
+        denoiser, hidden = _DiTDenoiser(), torch.randn(1, 4, 8)
+        encoder = torch.randn(1, 2, 8)
+
+        kept = CollectHook()
+        kept(denoiser, (hidden,), {"encoder_hidden_states": encoder}, hidden)
+        self.assertEqual(kept.caches[0]["input_kwargs"]["encoder_hidden_states"].shape, (1, 2, 8))
+
+        trimmed = CollectHook(zero_redundancy=True)
+        trimmed(denoiser, (hidden,), {"encoder_hidden_states": encoder}, hidden)
+        self.assertEqual(trimmed.caches[0]["input_kwargs"]["encoder_hidden_states"].shape, (1,))
 
 
 if __name__ == "__main__":
