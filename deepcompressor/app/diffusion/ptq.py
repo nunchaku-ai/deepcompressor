@@ -386,14 +386,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         `DiffusionPipeline`:
             The diffusion pipeline with quantized model.
     """
-    low_rank = config.quant.wgts.low_rank
-    kernel_gptq = config.quant.wgts.kernel_gptq
-    dist = DistributedPtqContext.create(
-        sample_sharding=config.quant.calib.sample_sharding,
-        smooth_task_parallel=config.quant.enabled_smooth and config.quant.smooth.task_parallel,
-        low_rank_task_parallel=bool(low_rank and low_rank.task_parallel),
-        gptq_task_parallel=bool(kernel_gptq and kernel_gptq.task_parallel),
-    )
+    dist = DistributedPtqContext.create()
     config_path, log_path = dist.prepare_output(config.output)
     config.dump(path=config_path)
     tools.logging.setup(path=log_path, level=logging_level)

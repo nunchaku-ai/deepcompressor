@@ -401,9 +401,6 @@ class DiffusionModelPlugin(abc.ABC):
     def trim_calib_sample(self, module: nn.Module, sample: dict[str, tp.Any]) -> None:
         """Drop in place what one saved sample can reconstruct when it is loaded again."""
 
-    def default_layer_overrides(self) -> tuple[tp.Any, ...]:
-        return ()
-
     def struct_classes(self) -> tuple[type, ...]:
         """Model struct classes this plugin contributes to the global quantization key map."""
         return ()

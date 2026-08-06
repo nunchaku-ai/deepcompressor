@@ -46,11 +46,7 @@ def main() -> int:
 
     started = time.perf_counter()
     stage("initializing process group")
-    context = DistributedPtqContext.create(
-        sample_sharding=True,
-        smooth_task_parallel=True,
-        low_rank_task_parallel=True,
-    )
+    context = DistributedPtqContext.create()
     runtime = context.runtime
     device = runtime.device
     stage(f"initialized {torch.distributed.get_backend()} on {device}")

@@ -33,7 +33,7 @@ def _run_distributed_consistency_worker(rank: int, world_size: int, rendezvous: 
     )
     try:
         runtime = DistributedRuntime(rank=rank, local_rank=rank, world_size=world_size)
-        context = DistributedPtqContext(runtime=runtime, sample_sharding=True, low_rank_task_parallel=True)
+        context = DistributedPtqContext(runtime=runtime)
         context.assert_same_dataset([{"sample": 0}, {"sample": 1}])
         results = execute_task_shards(
             list(range(7)),
