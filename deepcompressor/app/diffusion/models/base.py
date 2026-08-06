@@ -225,6 +225,14 @@ class DiffusionModelPlugin(abc.ABC):
     def build_device(self, cfg: tp.Any) -> str | torch.device:
         return cfg.device
 
+    def default_task(self, name: str) -> str:
+        """The task one of this model's variants is for, when its name is the only clue.
+
+        A family often ships variants that take a control image, a mask or a source image
+        rather than only a prompt, and tell you so in nothing but their name.
+        """
+        return ""
+
     @abc.abstractmethod
     def build_pipeline(
         self,
@@ -569,6 +577,19 @@ class ModelPluginRegistry:
     def plugins(self) -> tuple[DiffusionModelPlugin, ...]:
         self.load_builtins()
         return tuple(self._plugins)
+
+    def default_task(self, name: str) -> str:
+        """Ask the model that owns this name which task its variant is for, if it says.
+
+        Deliberately does not check the plugin's requirements: naming a model must not need
+        its repository installed.
+        """
+        for plugin in self.plugins:
+            if plugin.matches_name(name):
+                task = plugin.default_task(name)
+                if task:
+                    return task
+        return ""
 
     def collect_options_classes(self) -> tuple[tuple[str, type], ...]:
         """Every model-declared set of collection options, with the scope it is parsed under."""

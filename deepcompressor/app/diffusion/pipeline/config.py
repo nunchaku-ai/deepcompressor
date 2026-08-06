@@ -29,8 +29,7 @@ from ..nn.patch import (
     shift_input_activations,
 )
 from ..models import model_plugin_registry
-#from ..wan_i2v import WanImageToVideoPipelineForQuant
-#from diffusers.pipelines.qwenimage import QwenImagePipeline
+
 __all__ = ["DiffusionPipelineConfig"]
 
 
@@ -100,15 +99,7 @@ class DiffusionPipelineConfig:
 
     def __post_init__(self):
         self.family = self.name.split("-")[0]
-
-        if self.name == "flux.1-canny-dev":
-            self.task = "canny-to-image"
-        elif self.name == "flux.1-depth-dev":
-            self.task = "depth-to-image"
-        elif self.name == "flux.1-fill-dev":
-            self.task = "inpainting"
-        elif self.name == "flux.1-kontext-dev":
-            self.task = "image-to-image"
+        self.task = model_plugin_registry.default_task(self.name) or self.task
 
     def build(
         self,

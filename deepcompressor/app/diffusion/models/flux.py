@@ -85,6 +85,16 @@ class FluxPlugin(DiffusionModelPlugin):
         "flux.1-schnell": "black-forest-labs/FLUX.1-schnell",
     }
 
+    _tasks = {
+        "flux.1-canny-dev": "canny-to-image",
+        "flux.1-depth-dev": "depth-to-image",
+        "flux.1-fill-dev": "inpainting",
+        "flux.1-kontext-dev": "image-to-image",
+    }
+
+    def default_task(self, name):
+        return self._tasks.get(name, "")
+
     def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
         from diffusers import AutoPipelineForText2Image, FluxControlPipeline, FluxFillPipeline
 
