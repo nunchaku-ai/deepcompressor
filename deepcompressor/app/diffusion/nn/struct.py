@@ -59,7 +59,30 @@ if TYPE_CHECKING:
 # endregion
 
 
-__all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct"]
+__all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct", "EvalPlan"]
+
+
+@dataclass(frozen=True)
+class EvalPlan:
+    """What a struct says has to run to measure the error a quantized weight introduces."""
+
+    module: tp.Any
+    """The module, or a callable that picks one output of it."""
+    name: str
+    kwargs: dict[str, tp.Any] | None = None
+    scope: tp.Any = field(repr=False, default=None)
+    """The struct whose key modules the replay runs, if it replays more than one module.
+
+    A pass that compares against an unquantized reference has to restore the original weights
+    of everything the replay touches, not only of the weight it is calibrating.
+    """
+    reads_group_input: bool = False
+    """Whether the replay starts from the input its group shares, rather than one of its own.
+
+    A struct that replays itself to cover several projections behind one input re-reads that
+    input; a struct that replays an enclosing module reads whatever that module is given, which
+    is a different tensor and needs a cache of its own.
+    """
 
 
 UNET_BLOCK_TYPES = (
@@ -359,7 +382,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
 
     def shared_eval_target(
         self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]
-    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any] | None:
+    ) -> EvalPlan | None:
         """Return what to replay when one scale covers several of my inputs.
 
         A scale divided out of the values reaches every output projection, so the search that
@@ -369,22 +392,27 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return None
         from ..quant.utils import wrap_joint_attn
 
-        return wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
+        return EvalPlan(
+            wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
+        )
 
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
-    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any]:
-        """Return the module to replay, its name, its keyword arguments and the structs it covers.
+    ) -> EvalPlan:
+        """Return what to replay to measure the error of one of my projections.
 
         Query and key projections are replayed through the attention, because their outputs go
         through the rotary embedding and the softmax before they can be compared. The value and
         output projections are linear in their own output, so replaying them alone suffices.
+
+        Attention reads more than the stream its queries come from, so whichever module runs the
+        replay is given inputs of its own rather than the ones the group shares.
         """
         if not field_name.endswith(("q_proj", "k_proj")):
-            return module, module_name, None, None
+            return EvalPlan(module, module_name)
         if self.processor_owned_projections:
             # The projections live on the processor, so running the attention would not run them.
-            return module, module_name, None, None
+            return EvalPlan(module, module_name)
         if self.parent is not None and self.parent.parallel and self.idx == 0:
             eval_module, eval_name, scope = self.parent.module, self.parent.name, self.parent
             eval_kwargs = layer_kwargs
@@ -395,7 +423,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             from ..quant.utils import wrap_joint_attn
 
             eval_module = wrap_joint_attn(eval_module, indexes=1)
-        return eval_module, eval_name, eval_kwargs, scope
+        return EvalPlan(eval_module, eval_name, eval_kwargs, scope)
 
     def filter_kwargs(self, kwargs: dict) -> dict:
         """Filter layer kwargs to attn kwargs."""
@@ -636,15 +664,16 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
 
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
-    ) -> tuple[tp.Any, str, dict[str, tp.Any] | None, tp.Any]:
-        """Return the module to replay, its name, its keyword arguments and the structs it covers.
+    ) -> EvalPlan:
+        """Return what to replay to measure the error of one of my projections.
 
         A split projection has several linears behind one input, so replaying a single split
-        would ignore the other weights; the whole feed-forward is replayed instead.
+        would ignore the other weights; the whole feed-forward is replayed instead. It reads the
+        very input the splits share, so it replays from their cache rather than one of its own.
         """
         if field_name == "up_proj" and len(self.up_projs) > self.config.num_experts:
-            return self.module, self.name, None, self
-        return module, module_name, None, None
+            return EvalPlan(self.module, self.name, scope=self, reads_group_input=True)
+        return EvalPlan(module, module_name)
 
     def scale_absorbers(self, field_name: str) -> list[nn.Module]:
         """Return the modules that write this field's input, and can hold a scale for it."""

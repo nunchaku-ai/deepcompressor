@@ -25,14 +25,14 @@ from dataclasses import dataclass, field, replace
 
 import torch.nn as nn
 
-from .struct import DiffusionBlockStruct, DiffusionModuleStruct
+from .struct import DiffusionBlockStruct, DiffusionModuleStruct, EvalPlan
 
 __all__ = ["EvalTarget", "ProjectionGroup", "iter_projection_groups", "unite_shared_inputs"]
 
 
 @dataclass(frozen=True)
 class EvalTarget:
-    """What to replay to measure the error a quantized weight introduces."""
+    """A struct's replay plan, with the cache it reads resolved against its group."""
 
     module: tp.Any
     """The module, or a callable that picks one output of it."""
@@ -46,6 +46,18 @@ class EvalTarget:
     A pass that compares against an unquantized reference has to restore the original weights
     of everything the replay touches, not only of the weight it is calibrating.
     """
+
+    @staticmethod
+    def resolve(plan: EvalPlan, *, group_input_cache_name: str, member_names: tp.Sequence[str]) -> "EvalTarget":
+        """Resolve which cached input the plan replays from.
+
+        Only the group knows where its shared input is cached, so a plan that replays a member,
+        or that says it re-reads the shared input, is pointed at that cache here. Every other
+        plan runs a module the group does not contain, which is cached under its own name.
+        """
+        reads_group_input = plan.reads_group_input or plan.name in member_names
+        cache_name = group_input_cache_name if reads_group_input else plan.name
+        return EvalTarget(plan.module, plan.name, cache_name, plan.kwargs, plan.scope)
 
 
 @dataclass(frozen=True)
@@ -230,12 +242,12 @@ def iter_projection_groups(
         member_evals = []
         for entry in entries:
             if resolve_eval is None:
-                eval_module, eval_name, eval_kwargs, scope = entry[2], entry[1], None, None
+                plan = EvalPlan(entry[2], entry[1])
             else:
-                eval_module, eval_name, eval_kwargs, scope = resolve_eval(entry[2], entry[1], entry[4], layer_kwargs)
-            # Replaying a member of the group reads the shared input, not a cache of its own.
-            eval_cache_name = input_cache_name if eval_name in module_names else eval_name
-            member_evals.append(EvalTarget(eval_module, eval_name, eval_cache_name, eval_kwargs, scope))
+                plan = resolve_eval(entry[2], entry[1], entry[4], layer_kwargs)
+            member_evals.append(
+                EvalTarget.resolve(plan, group_input_cache_name=input_cache_name, member_names=module_names)
+            )
         groups.append(
             ProjectionGroup(
                 name=anchor[1],

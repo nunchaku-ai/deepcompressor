@@ -7,7 +7,11 @@ import unittest
 import torch
 import torch.nn as nn
 
-from deepcompressor.app.diffusion.nn.grouping import iter_projection_groups, unite_shared_inputs
+from deepcompressor.app.diffusion.nn.grouping import (
+    EvalTarget,
+    iter_projection_groups,
+    unite_shared_inputs,
+)
 from deepcompressor.app.diffusion.nn.struct import (
     DiffusionAttentionStruct,
     DiffusionFeedForwardStruct,
@@ -179,10 +183,20 @@ class FeedForwardGroupingTest(unittest.TestCase):
 
     def test_a_split_projection_is_evaluated_through_the_whole_feed_forward(self) -> None:
         ffn = self._stub(num_experts=1, num_up=4)
-        module, name, _, scope = ffn.eval_target(ffn.up_projs[0], ffn.up_proj_names[0], "up_proj", {})
-        self.assertIs(module, ffn.module)
-        self.assertEqual(name, ffn.name)
-        self.assertIs(scope, ffn)
+        plan = ffn.eval_target(ffn.up_projs[0], ffn.up_proj_names[0], "up_proj", {})
+        self.assertIs(plan.module, ffn.module)
+        self.assertEqual(plan.name, ffn.name)
+        self.assertIs(plan.scope, ffn)
+
+    def test_the_whole_feed_forward_replays_from_the_shared_input(self) -> None:
+        """Nothing can cache a feed-forward container, and it re-reads what its splits read."""
+        ffn = self._stub(num_experts=1, num_up=4)
+        plan = ffn.eval_target(ffn.up_projs[0], ffn.up_proj_names[0], "up_proj", {})
+        self.assertTrue(plan.reads_group_input)
+        target = EvalTarget.resolve(
+            plan, group_input_cache_name=ffn.up_proj_names[0], member_names=ffn.up_proj_names
+        )
+        self.assertEqual(target.cache_name, ffn.up_proj_names[0])
 
     def test_an_unknown_field_is_rejected(self) -> None:
         ffn = self._stub(num_experts=1, num_up=1)
@@ -200,11 +214,11 @@ class ProcessorOwnedGroupingTest(unittest.TestCase):
         attn = object.__new__(self._ProcessorOwnedAttention)
         module = nn.Linear(4, 4)
         for field_name in ("q_proj", "k_proj", "v_proj"):
-            eval_module, eval_name, eval_kwargs, scope = attn.eval_target(module, "block.attn.to_q", field_name, {})
-            self.assertIs(eval_module, module)
-            self.assertEqual(eval_name, "block.attn.to_q")
-            self.assertIsNone(eval_kwargs)
-            self.assertIsNone(scope)
+            plan = attn.eval_target(module, "block.attn.to_q", field_name, {})
+            self.assertIs(plan.module, module)
+            self.assertEqual(plan.name, "block.attn.to_q")
+            self.assertIsNone(plan.kwargs)
+            self.assertIsNone(plan.scope)
 
     def test_the_projections_still_share_their_input(self) -> None:
         attn = object.__new__(self._ProcessorOwnedAttention)

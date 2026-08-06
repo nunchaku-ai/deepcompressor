@@ -86,11 +86,12 @@ def _shared_eval_target(groups: list[ProjectionGroup], layer_kwargs: dict[str, t
     if len(groups) == 1 or any(group.parent is not head.parent for group in groups):
         return head.eval
     ask = getattr(head.parent, "shared_eval_target", None)
-    resolved = ask([group.field_name for group in groups], layer_kwargs) if ask is not None else None
-    if resolved is None:
+    plan = ask([group.field_name for group in groups], layer_kwargs) if ask is not None else None
+    if plan is None:
         return head.eval
-    module, name, kwargs, scope = resolved
-    return EvalTarget(module, name, name, kwargs, scope)
+    return EvalTarget.resolve(
+        plan, group_input_cache_name=head.input_cache_name, member_names=head.module_names
+    )
 
 
 def _scale_splits(groups: list[ProjectionGroup]) -> list[int]:
