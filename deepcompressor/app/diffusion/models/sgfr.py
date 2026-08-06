@@ -8,11 +8,38 @@ import sys
 from pathlib import Path
 
 import torch
+from dataclasses import dataclass
+from omniconfig import configclass
 from torch import nn
 
 from deepcompressor.utils.common import hash_str_to_int, tree_map
 
 from .base import DiffusionModelPlugin, model_plugin_registry
+
+
+@configclass
+@dataclass
+class SgfrCollectOptions:
+    """What drawing calibration samples from SGFR needs to be told, and no other model does.
+
+    Args:
+        model_root (`str`, *optional*, defaults to `""`):
+            Where SGFR's weights live, or `""` to use the checkout's own models directory.
+        klein_cache_dir (`str`, *optional*, defaults to `""`):
+            The Klein snapshot SGFR resolves its base model from, or `""` to locate it.
+        classifier (`bool`, *optional*, defaults to `False`):
+            Whether to load the reflection classifier stage.
+        mask_fusion (`bool`, *optional*, defaults to `False`):
+            Whether to load the mask fusion stage.
+        merge_lora (`bool`, *optional*, defaults to `True`):
+            Whether to fold the LoRA into the weights before collecting, as inference does.
+    """
+
+    model_root: str = ""
+    klein_cache_dir: str = ""
+    classifier: bool = False
+    mask_fusion: bool = False
+    merge_lora: bool = True
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SGFR_PIPELINE_PATH = REPO_ROOT / "strongglassreflectionremoval" / "src" / "glass_removal_pipeline.py"
@@ -205,27 +232,32 @@ class SgfrPlugin(DiffusionModelPlugin):
         merge_and_unload_lora(model, sgfr)
         return self.finalize_pipeline(model, cfg, device=device, apply_patches=apply_patches)
 
-    def build_calib_dataset(self, cfg):
+    def collect_options_class(self):
+        return SgfrCollectOptions
+
+    def build_calib_dataset(self, cfg, options=None):
         return build_sgfr_dataset(cfg.data_path, max_dataset_size=cfg.num_samples)
 
-    def collect_calib_samples(self, config, collect_config, dataset):
+    def collect_calib_samples(self, config, collect_config, dataset, options=None):
         from tqdm import tqdm
 
         from deepcompressor.app.diffusion.dataset.collect.utils import CollectHook
 
-        model_root = collect_config.model_root or SGFR_MODELS_DIR.as_posix()
-        klein_cache = collect_config.klein_cache_dir or self._klein_cache(config.pipeline)
+        options = options or SgfrCollectOptions()
+        device = config.pipeline.device
+        model_root = options.model_root or SGFR_MODELS_DIR.as_posix()
+        klein_cache = options.klein_cache_dir or self._klein_cache(config.pipeline)
         sgfr = load_sgfr_module(
             model_root=model_root,
             klein_cache_dir=klein_cache,
-            classifier=collect_config.classifier,
-            mask_fusion=collect_config.mask_fusion,
+            classifier=options.classifier,
+            mask_fusion=options.mask_fusion,
         )
-        runtime = sgfr.load_runtime(device=collect_config.device, dtype=config.pipeline.dtype)
+        runtime = sgfr.load_runtime(device=device, dtype=config.pipeline.dtype)
         model = runtime["transformer"]
-        if collect_config.merge_lora:
+        if options.merge_lora:
             merge_and_unload_lora(model, sgfr)
-        self.finalize_pipeline(model, config.pipeline, device=collect_config.device, apply_patches=True)
+        self.finalize_pipeline(model, config.pipeline, device=device, apply_patches=True)
 
         samples_path = Path(config.output.root) / "samples"
         caches_path = Path(config.output.root) / "caches"
@@ -249,7 +281,7 @@ class SgfrPlugin(DiffusionModelPlugin):
                 steps=steps,
                 guidance_scale=guidance,
                 seed=hash_str_to_int(filename),
-                device=collect_config.device,
+                device=device,
             )
             num_guidances = len(caches) // steps
             if num_guidances <= 0 or len(caches) != steps * num_guidances:

@@ -113,8 +113,8 @@ def get_dataset(data_path: str, images_path: str, max_dataset_size: int = -1) ->
     )
 
 
-def _build_pipeline(config, collect_config):
-    boogu_root = Path(collect_config.boogu_root).expanduser().resolve()
+def _build_pipeline(config, options):
+    boogu_root = Path(options.repo_root).expanduser().resolve()
     if not boogu_root.is_dir():
         raise FileNotFoundError(f"Boogu-Image root not found: {boogu_root}")
     if boogu_root.as_posix() not in sys.path:
@@ -123,41 +123,41 @@ def _build_pipeline(config, collect_config):
     from boogu.pipelines.boogu.pipeline_boogu_turbo import BooguImageTurboPipeline
 
     pipeline = BooguImageTurboPipeline.from_pretrained(
-        collect_config.model_path or config.pipeline.path,
+        options.model_path or config.pipeline.path,
         torch_dtype=config.pipeline.dtype,
         trust_remote_code=True,
-        local_files_only=collect_config.local_files_only,
+        local_files_only=options.local_files_only,
     )
-    return pipeline.to(collect_config.device)
+    return pipeline.to(config.pipeline.device)
 
 
-def collect(config, collect_config, dataset: datasets.Dataset) -> None:
+def collect(config, collect_config, dataset: datasets.Dataset, options) -> None:
     samples_dirpath = Path(config.output.root) / "samples"
     caches_dirpath = Path(config.output.root) / "caches"
     samples_dirpath.mkdir(parents=True, exist_ok=True)
     caches_dirpath.mkdir(parents=True, exist_ok=True)
 
-    pipeline = _build_pipeline(config, collect_config)
+    pipeline = _build_pipeline(config, options)
     model = pipeline.transformer
     if not isinstance(model, nn.Module):
         raise TypeError(f"Expected Boogu transformer module, got {type(model)}")
     caches: list[dict[str, Any]] = []
     pad_hook = model.register_forward_pre_hook(
-        BooguPadInstructionHook(collect_config.instruction_sequence_length), with_kwargs=True
+        BooguPadInstructionHook(options.instruction_sequence_length), with_kwargs=True
     )
     hook = model.register_forward_hook(BooguCollectHook(caches), with_kwargs=True)
 
     print(f"In total {len(dataset)} samples")
     print(f"Evaluating Boogu edit pipeline with batch size 1, steps={collect_config.steps}")
-    print(f"Padding instruction features to {collect_config.instruction_sequence_length} tokens")
+    print(f"Padding instruction features to {options.instruction_sequence_length} tokens")
     pipeline.set_progress_bar_config(desc="Sampling", leave=False, dynamic_ncols=True, position=1)
     try:
         for sample in tqdm(dataset, desc="Data", leave=False, dynamic_ncols=True):
             filename = sample["filename"]
             image_path = sample["image_path"]
             input_image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
-            generator = torch.Generator(device=collect_config.device).manual_seed(
-                collect_config.seed if collect_config.seed >= 0 else hash_str_to_int(filename)
+            generator = torch.Generator(device=config.pipeline.device).manual_seed(
+                options.seed if options.seed >= 0 else hash_str_to_int(filename)
             )
             result = pipeline(
                 instruction=[sample["instruction"]],
@@ -167,8 +167,8 @@ def collect(config, collect_config, dataset: datasets.Dataset) -> None:
                 height=None,
                 width=None,
                 align_res=True,
-                max_input_image_pixels=collect_config.max_input_image_pixels,
-                max_input_image_side_length=collect_config.max_input_image_side_length,
+                max_input_image_pixels=options.max_input_image_pixels,
+                max_input_image_side_length=options.max_input_image_side_length,
                 num_inference_steps=collect_config.steps,
                 text_guidance_scale=1.0,
                 image_guidance_scale=1.0,

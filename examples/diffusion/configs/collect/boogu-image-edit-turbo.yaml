@@ -12,12 +12,13 @@ collect:
   root: datasets
   dataset_name: qdiff-edit
   data_path: examples/diffusion/prompts/qdiff_edit.yaml
-  images_path: datasets/torch.bfloat16/flux2-klein-9b/fmeuler50-g4.0/qdiff/s128/samples
-  model_path: Boogu/Boogu-Image-0.1-Edit-Turbo
-  boogu_root: Boogu-Image
   num_samples: 128
   steps: 4
-  device: cuda:0
+
+collect_boogu:
+  repo_root: Boogu-Image
+  images_path: datasets/torch.bfloat16/flux2-klein-9b/fmeuler50-g4.0/qdiff/s128/samples
+  model_path: Boogu/Boogu-Image-0.1-Edit-Turbo
   seed: 42
   instruction_sequence_length: 256
   max_input_image_pixels: 4194304

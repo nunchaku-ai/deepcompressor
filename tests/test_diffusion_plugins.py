@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import dataclasses
 import unittest
 import subprocess
 import sys
@@ -7,6 +8,8 @@ import sys
 import torch
 import torch.nn as nn
 
+from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
+from deepcompressor.app.diffusion.dataset.collect.calib import CollectConfig
 from deepcompressor.app.diffusion.models import (
     DiffusionModelPlugin,
     ModelPluginRegistry,
@@ -136,6 +139,61 @@ assert 'sgfr_glass_removal_pipeline' not in sys.modules
                 ("build_pipeline", torch.float32, "cpu", False),
             ],
         )
+
+    def test_shared_collection_config_holds_only_what_every_model_uses(self) -> None:
+        shared = {field.name for field in dataclasses.fields(CollectConfig)}
+
+        self.assertEqual(
+            shared,
+            {"root", "dataset_name", "data_path", "num_samples", "steps", "guidance_scale"},
+        )
+
+    def test_a_model_declares_the_collection_options_only_it_has(self) -> None:
+        declared = dict(model_plugin_registry.collect_options_classes())
+
+        self.assertEqual(
+            {field.name for field in dataclasses.fields(declared["boogu"])},
+            {
+                "repo_root",
+                "images_path",
+                "model_path",
+                "local_files_only",
+                "instruction_sequence_length",
+                "max_input_image_pixels",
+                "max_input_image_side_length",
+                "seed",
+            },
+        )
+        self.assertEqual(
+            {field.name for field in dataclasses.fields(declared["sgfr"])},
+            {"model_root", "klein_cache_dir", "classifier", "mask_fusion", "merge_lora"},
+        )
+        self.assertNotIn("dit", declared)
+
+    def test_every_declared_option_scope_can_be_parsed_alongside_the_others(self) -> None:
+        parser = DiffusionPtqRunConfig.get_parser()
+        parser.add_config(CollectConfig, scope="collect", prefix="collect")
+
+        for scope, options_class in model_plugin_registry.collect_options_classes():
+            parser.add_config(options_class, scope=f"collect_{scope}", prefix=f"collect_{scope}")
+
+    def test_two_models_cannot_claim_one_option_scope(self) -> None:
+        def declare(pattern, options_class):
+            class _ClashPlugin(_DummyPlugin):
+                names = (pattern,)
+
+                def collect_options_class(self):
+                    return options_class
+
+            return _ClashPlugin
+
+        registry = ModelPluginRegistry()
+        registry.load_builtins = lambda: None
+        registry.register(declare("unit-first-*", CollectConfig))
+        registry.register(declare("unit-second-*", DiffusionPipelineConfig))
+
+        with self.assertRaisesRegex(ValueError, "under scope '_clash'"):
+            registry.collect_options_classes()
 
     def test_boogu_instruction_features_are_padded_to_256(self) -> None:
         class InstructionModule(nn.Module):

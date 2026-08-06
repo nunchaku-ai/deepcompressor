@@ -21,6 +21,11 @@ Use the optional hooks only for real model differences:
 - `extract_text_encoders()` for nonstandard encoder ownership.
 - `post_build()` for model-level changes shared by PTQ and calibration collection.
 - `prepare_calib_inputs()` for per-batch input conventions.
+- `collect_options_class()` when drawing calibration samples needs to be told something no other
+  model has an opinion about, such as where a repository is checked out. Declare a `@configclass`
+  dataclass of just those options; it is parsed under `collect_<plugin>` and handed back to
+  `build_calib_dataset()` and `collect_calib_samples()`. Do not add the field to `CollectConfig`,
+  which holds only what every model's collection uses.
 - `automatic_graph_spec_path()` when graph specs differ by model variant or some variants must retain
   the compatibility patch path.
 - `dit_model_layout()`, `transformer_block_layout()`, and `feed_forward_layout()` for declarative

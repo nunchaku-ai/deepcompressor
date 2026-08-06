@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch.nn as nn
+from omniconfig import configclass
 
 from deepcompressor.backend.nunchaku.specs import BOOGU_EXPORT_SPEC
 from deepcompressor.nn.struct.base import BaseModuleStruct
@@ -21,6 +22,40 @@ from ..nn.struct import (
     FusedQKVAttentionStruct,
 )
 from .base import AttentionStructLayout, DiffusionModelPlugin, model_plugin_registry
+
+
+@configclass
+@dataclass
+class BooguCollectOptions:
+    """What drawing calibration samples from Boogu needs to be told, and no other model does.
+
+    Args:
+        repo_root (`str`, *optional*, defaults to `"Boogu-Image"`):
+            Where the Boogu-Image repository is checked out, since it is imported from there.
+        images_path (`str`, *optional*, defaults to `""`):
+            Root the dataset's image paths are resolved against.
+        model_path (`str`, *optional*, defaults to `""`):
+            Checkpoint to load, or `""` to use the pipeline's.
+        local_files_only (`bool`, *optional*, defaults to `True`):
+            Whether loading the checkpoint may reach the network.
+        instruction_sequence_length (`int`, *optional*, defaults to `256`):
+            Length the instruction features are padded to, which fixes the shape calibrated on.
+        max_input_image_pixels (`int`, *optional*):
+            Largest input image the pipeline accepts, in pixels.
+        max_input_image_side_length (`int`, *optional*):
+            Largest input image the pipeline accepts, along either side.
+        seed (`int`, *optional*, defaults to `42`):
+            Seed every sample is drawn with, or a negative number to seed each by its filename.
+    """
+
+    repo_root: str = "Boogu-Image"
+    images_path: str = ""
+    model_path: str = ""
+    local_files_only: bool = True
+    instruction_sequence_length: int = 256
+    max_input_image_pixels: int = 2048 * 2048
+    max_input_image_side_length: int = 2048 * 2
+    seed: int = 42
 
 _BOOGU_STREAM_PROJECTIONS = (
     "img_to_q",
@@ -314,15 +349,19 @@ class BooguPlugin(DiffusionModelPlugin):
             ):
                 processor._deepcompressor_qkv_dispatch = "target_presence"
 
-    def build_calib_dataset(self, cfg):
+    def collect_options_class(self):
+        return BooguCollectOptions
+
+    def build_calib_dataset(self, cfg, options=None):
         from .boogu_calib import get_dataset
 
-        return get_dataset(cfg.data_path, cfg.images_path, max_dataset_size=cfg.num_samples)
+        options = options or BooguCollectOptions()
+        return get_dataset(cfg.data_path, options.images_path, max_dataset_size=cfg.num_samples)
 
-    def collect_calib_samples(self, config, collect_config, dataset):
+    def collect_calib_samples(self, config, collect_config, dataset, options=None):
         from .boogu_calib import collect
 
-        collect(config, collect_config, dataset)
+        collect(config, collect_config, dataset, options or BooguCollectOptions())
         return True
 
     def model_types(self):

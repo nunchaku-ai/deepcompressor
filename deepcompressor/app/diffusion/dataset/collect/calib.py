@@ -24,9 +24,9 @@ def process(x: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(x.float().numpy()).to(dtype)
 
 
-def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_config=None):
+def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_config=None, options=None):
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
-    if plugin is not None and plugin.collect_calib_samples(config, collect_config, dataset):
+    if plugin is not None and plugin.collect_calib_samples(config, collect_config, dataset, options):
         return
 
     samples_dirpath = os.path.join(config.output.root, "samples")
@@ -105,44 +105,42 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
 @configclass
 @dataclass
 class CollectConfig:
-    """Configuration for collecting calibration dataset.
+    """What every model's calibration collection is told, whoever draws the samples.
+
+    A model that draws its own samples usually needs more than this. Those options are
+    declared by its plugin and parsed under their own scope, so that asking for one model's
+    checkout directory does not put it on every other model's command line.
 
     Args:
         root (`str`, *optional*, defaults to `"datasets"`):
             Root directory to save the collected dataset.
         dataset_name (`str`, *optional*, defaults to `"qdiff"`):
             Name of the collected dataset.
-        prompt_path (`str`, *optional*, defaults to `"prompts/qdiff.yaml"`):
+        data_path (`str`, *optional*, defaults to `"prompts/qdiff.yaml"`):
             Path to the prompt file.
         num_samples (`int`, *optional*, defaults to `128`):
             Number of samples to collect.
+        steps (`int`, *optional*, defaults to `-1`):
+            Denoising steps per sample, or -1 to keep the number the protocol asks for.
+        guidance_scale (`float`, *optional*):
+            Guidance scale, or unset to keep the scale the protocol asks for.
     """
 
     root: str = "datasets"
     dataset_name: str = "qdiff"
     data_path: str = "prompts/qdiff.yaml"
     num_samples: int = 128
-    images_path: str = ""
-    model_path: str = ""
-    model_root: str = ""
-    klein_cache_dir: str = ""
-    boogu_root: str = "Boogu-Image"
     steps: int = -1
     guidance_scale: float | None = None
-    device: str = "cuda:0"
-    seed: int = 42
-    merge_lora: bool = True
-    classifier: bool = False
-    mask_fusion: bool = False
-    instruction_sequence_length: int = 256
-    max_input_image_pixels: int = 2048 * 2048
-    max_input_image_side_length: int = 2048 * 2
-    local_files_only: bool = True
 
 
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
     parser.add_config(CollectConfig, scope="collect", prefix="collect")
+    for options_scope, options_class in model_plugin_registry.collect_options_classes():
+        parser.add_config(
+            options_class, scope=f"collect_{options_scope}", prefix=f"collect_{options_scope}"
+        )
     configs, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args()
     ptq_config, collect_config = configs[""], configs["collect"]
     assert isinstance(ptq_config, DiffusionPtqRunConfig)
@@ -168,7 +166,8 @@ if __name__ == "__main__":
     print(f"Saving caches to {collect_dirpath}")
 
     plugin = model_plugin_registry.maybe_get(ptq_config.pipeline.name)
-    dataset = plugin.build_calib_dataset(collect_config) if plugin is not None else None
+    options = configs.get(f"collect_{plugin.collect_scope}") if plugin is not None else None
+    dataset = plugin.build_calib_dataset(collect_config, options) if plugin is not None else None
     if dataset is None:
         dataset = get_dataset(
             collect_config.data_path,
@@ -179,4 +178,4 @@ if __name__ == "__main__":
 
     ptq_config.output.root = collect_dirpath
     os.makedirs(ptq_config.output.root, exist_ok=True)
-    collect(ptq_config, dataset=dataset, collect_config=collect_config)
+    collect(ptq_config, dataset=dataset, collect_config=collect_config, options=options)

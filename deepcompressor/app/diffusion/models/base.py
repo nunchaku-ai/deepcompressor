@@ -302,7 +302,23 @@ class DiffusionModelPlugin(abc.ABC):
         """
         return False
 
-    def build_calib_dataset(self, cfg: tp.Any) -> tp.Any | None:
+    @property
+    def collect_scope(self) -> str:
+        """The name this model's own collection options are parsed under."""
+        return type(self).__name__.removesuffix("Plugin").lower()
+
+    def collect_options_class(self) -> type | None:
+        """Declare the options this model's collector takes beyond the ones every collector has.
+
+        Where a repository was checked out, how long an instruction is padded to, which of a
+        model's optional stages to load - a model that draws its own samples needs to be told
+        things no other model has an opinion about. Declaring them here keeps them out of the
+        shared collection config, and off the command line of every model that has no use
+        for them.
+        """
+        return None
+
+    def build_calib_dataset(self, cfg: tp.Any, options: tp.Any = None) -> tp.Any | None:
         return None
 
     def collect_calib_samples(
@@ -310,6 +326,7 @@ class DiffusionModelPlugin(abc.ABC):
         config: tp.Any,
         collect_config: tp.Any,
         dataset: tp.Any,
+        options: tp.Any = None,
     ) -> bool:
         return False
 
@@ -552,6 +569,19 @@ class ModelPluginRegistry:
     def plugins(self) -> tuple[DiffusionModelPlugin, ...]:
         self.load_builtins()
         return tuple(self._plugins)
+
+    def collect_options_classes(self) -> tuple[tuple[str, type], ...]:
+        """Every model-declared set of collection options, with the scope it is parsed under."""
+        declared: dict[str, type] = {}
+        for plugin in self.plugins:
+            options_class = plugin.collect_options_class()
+            if options_class is None:
+                continue
+            scope = plugin.collect_scope
+            registered = declared.setdefault(scope, options_class)
+            if registered is not options_class:
+                raise ValueError(f"Two model plugins declare collection options under scope {scope!r}")
+        return tuple(declared.items())
 
     def model_types(self) -> tuple[type[nn.Module], ...]:
         return self._collect_types("model_types")
