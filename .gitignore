@@ -197,3 +197,10 @@ CLAUDE.md
 
 # Calibration images
 images/
+
+# Rendered graph views: the ONNX pair per block, the viewer payload and the outline. All are
+# regenerated from the model by `deepcompressor.graph.export` and `tools/diffusion/model_outline.py`,
+# run to megabytes, and go stale the moment the model or the spec moves.
+/configs/graph/*.views/
+/tools/graph_viewer/data/
+/reports/*.outline.md

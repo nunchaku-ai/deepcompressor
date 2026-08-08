@@ -19,6 +19,11 @@ __all__ = [
     "prepare_graph_transforms",
     "derive_structure_evidence",
     "compare_structure_to_struct",
+    "merge_annotations",
+    "quantization_facts",
+    "transform_effect",
+    "transform_provenance",
+    "trace_to_onnx",
 ]
 
 _EXPORT_MODULES = {
@@ -37,6 +42,11 @@ _EXPORT_MODULES = {
     "StructureValidationReport": ".structure",
     "derive_structure_evidence": ".structure",
     "compare_structure_to_struct": ".structure",
+    "merge_annotations": ".annotate",
+    "quantization_facts": ".annotate",
+    "transform_effect": ".annotate",
+    "transform_provenance": ".annotate",
+    "trace_to_onnx": ".export",
 }
 
 

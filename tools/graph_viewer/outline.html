@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Denoiser outline</title>
+    <style>
+      :root {
+        --bg: #0d1117;
+        --panel: #161b22;
+        --panel-2: #1c2128;
+        --line: #30363d;
+        --text: #c9d1d9;
+        --dim: #8b949e;
+        --accent: #58a6ff;
+        --w4a4: #f85149;
+        --w4a16: #d29922;
+        --bf16: #6e7681;
+        --added: #3fb950;
+        --removed: #f85149;
+        --retyped: #d29922;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        height: 100vh;
+        display: grid;
+        grid-template-rows: auto 1fr;
+        overflow: hidden;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 10px 16px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+        flex-wrap: wrap;
+      }
+      header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+      header .sub { color: var(--dim); font-size: 12px; }
+      .seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+      .seg button {
+        background: var(--panel-2);
+        color: var(--dim);
+        border: 0;
+        padding: 5px 12px;
+        cursor: pointer;
+        font: inherit;
+      }
+      .seg button.on { background: var(--accent); color: #04101f; font-weight: 600; }
+      input[type="search"] {
+        background: var(--panel-2);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 6px;
+        padding: 5px 10px;
+        font: inherit;
+        width: 220px;
+      }
+      .legend { display: flex; gap: 10px; margin-left: auto; align-items: center; color: var(--dim); font-size: 11px; }
+      main { display: grid; grid-template-columns: 250px 1fr 320px; min-height: 0; }
+      main.wide { grid-template-columns: 250px 1fr; }
+      main.wide aside { display: none; }
+      nav, aside { background: var(--panel); overflow-y: auto; }
+      nav { border-right: 1px solid var(--line); padding: 8px 0; }
+      aside { border-left: 1px solid var(--line); padding: 14px; }
+      nav .group { color: var(--dim); font-size: 11px; text-transform: uppercase; padding: 10px 14px 4px; letter-spacing: .06em; }
+      nav button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        padding: 4px 14px;
+        background: none;
+        border: 0;
+        border-left: 2px solid transparent;
+        color: var(--text);
+        cursor: pointer;
+        font: inherit;
+      }
+      nav button:hover { background: var(--panel-2); }
+      nav button.on { background: var(--panel-2); border-left-color: var(--accent); color: var(--accent); }
+      #stage { overflow: auto; padding: 12px 16px; min-height: 0; }
+      #stage.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+      #stage.graph { padding: 0; overflow: hidden; display: grid; align-items: stretch; }
+      #stage.graph.compare { grid-template-columns: 1fr 1fr; gap: 0; }
+      #stage.graph .gcol { display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding: 8px 0 0; }
+      #stage.graph .gcol + .gcol { border-left: 1px solid var(--line); }
+      #stage.graph .gcol h2 { padding: 0 12px; }
+      .col { min-width: 0; overflow-x: auto; padding-bottom: 8px; }
+      .col h2 { font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin: 0 0 8px; }
+      .blockhead { color: var(--dim); margin-bottom: 10px; }
+      .blockhead b { color: var(--text); }
+      .node { white-space: nowrap; }
+      .row {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .row:hover { background: var(--panel-2); }
+      .row.sel { background: #1f6feb33; outline: 1px solid var(--accent); }
+      .row.added { border-left: 2px solid var(--added); }
+      .row.removed { border-left: 2px solid var(--removed); opacity: .65; }
+      .row.retyped { border-left: 2px solid var(--retyped); }
+      .tw { width: 12px; color: var(--dim); flex: none; }
+      .nm { color: var(--text); }
+      .ty { color: var(--dim); }
+      .sh { color: #7ee787; font-size: 12px; }
+      .kids { margin-left: 14px; border-left: 1px solid #21262d; padding-left: 4px; }
+      .hide { display: none; }
+      .badge { padding: 0 6px; border-radius: 999px; font-size: 11px; color: #04101f; font-weight: 600; flex: none; }
+      .b-w4a4 { background: var(--w4a4); }
+      .b-w4a16 { background: var(--w4a16); }
+      .b-bf16 { background: var(--bf16); color: #0d1117; }
+      .share { color: var(--w4a16); font-size: 11px; }
+      /* A module that only exists because a transform put it there, or that is about to stop
+         existing. Warm colour, because it is a deepcompressor artifact and not the model's own. */
+      .origin { color: #d29922; font-size: 11px; }
+      .chip {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border: 1.5px solid;
+        border-radius: 2px;
+        vertical-align: middle;
+        margin: 0 2px 0 6px;
+      }
+      aside h3 { font-size: 11px; text-transform: uppercase; color: var(--dim); letter-spacing: .06em; margin: 0 0 8px; }
+      aside dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 16px; }
+      aside dt { color: var(--dim); }
+      aside dd { margin: 0; word-break: break-all; }
+      .canvas { overflow: auto; background: var(--bg); height: 100%; }
+      .canvas svg { display: block; }
+      .gnode text { font: 11px ui-monospace, Menlo, monospace; fill: var(--text); }
+      .gnode .sub { fill: var(--dim); font-size: 10px; }
+      .gnode { cursor: pointer; }
+      .gnode:hover rect { stroke: var(--accent); }
+      .gnode.sel rect { stroke: var(--accent); stroke-width: 2.5px; }
+      .gedge { fill: none; stroke: #484f58; stroke-width: 1.2px; }
+      .gedge.hot { stroke: var(--accent); stroke-width: 2px; }
+      .elabel { font: 9px ui-monospace, monospace; fill: #6e7681; }
+      .ggroup { fill: none; stroke-dasharray: 5 3; stroke-width: 1.2px; opacity: 0.8; }
+      .gshared { fill: none; stroke-dasharray: 2 4; stroke-width: 1.4px; opacity: 0.75; }
+      .gcaption { font: 9px ui-monospace, monospace; opacity: 0.9; }
+      .canvas.bare .elabel { display: none; }
+      .placeholder {
+        border: 1px dashed var(--line);
+        border-radius: 6px;
+        padding: 20px;
+        text-align: center;
+        color: var(--dim);
+        font-size: 12px;
+      }
+      .empty { color: var(--dim); padding: 40px; text-align: center; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1 id="title">outline</h1>
+      <span class="sub" id="subtitle"></span>
+      <div class="seg" id="modes">
+        <button data-mode="tree" class="on">Tree</button>
+        <button data-mode="graph">Graph</button>
+      </div>
+      <div class="seg" id="stages">
+        <button data-stage="after" class="on">After replace</button>
+        <button data-stage="before">Before</button>
+        <button data-stage="compare">Compare</button>
+      </div>
+      <div class="seg" id="levels" hidden>
+        <button data-level="structure" class="on">Structure</button>
+        <button data-level="detailed">All ops</button>
+      </div>
+      <div class="seg" id="shapes" hidden><button>Show shapes</button></div>
+      <input type="search" id="filter" placeholder="filter modules…" />
+      <div class="seg"><button id="toggle-detail">Hide detail</button></div>
+      <div class="legend">
+        <span id="glegend" hidden>
+          border = tier · fill =
+          <span class="chip" style="background: #10261a; border-color: #3fb950"></span>new
+          <span class="chip" style="background: #2b2413; border-color: #d29922"></span>retyped
+        </span>
+        <span class="origin" title="fused: several projections became one, quantized as one weight">⊕ fused</span>
+        <span class="origin" title="carved: one Linear became several, each with a scale of its own">⊘ carved</span>
+        <span class="share" title="the members read one input tensor, so one smoothing scale serves all of them">⇠ one scale</span>
+        <span><span class="badge b-w4a4">w4a4</span></span>
+        <span><span class="badge b-w4a16">w4a16</span></span>
+        <span><span class="badge b-bf16">bf16</span></span>
+      </div>
+    </header>
+    <main>
+      <nav id="nav"></nav>
+      <div id="stage"></div>
+      <aside id="detail"><div class="empty">Select a module.</div></aside>
+    </main>
+
+    <script>
+      const params = new URLSearchParams(location.search);
+      const MODEL = params.get("model") || "flux2-klein";
+      let data = null;
+      let view = null;
+      let stage = "after";
+      let mode = "tree";
+      let level = "structure";
+      let showShapes = false;
+      let selected = null;
+      let treeIndex = new Map();
+      const collapsed = new Set();
+
+      const relative = (value, base) =>
+        base && value.startsWith(base + ".") ? value.slice(base.length + 1) : value;
+
+      // Where a module came from, when it did not come from the model. Reading the after graph on
+      // its own, `attn.to_qkv` is an ordinary Linear and the three projections folded into it are
+      // gone; reading the before graph on its own, the three look independent. Each side is told the
+      // other half, which is the only way either one explains what shares a scale.
+      function originLabel(quant, base) {
+        if (quant.fused_from && quant.fused_from.length) {
+          return {
+            text: `⊕ ${quant.fused_from.length} fused`,
+            title: `${quant.transform}: fused from ${quant.fused_from.join(", ")} — ${quant.effect}`,
+          };
+        }
+        if (quant.fused_into) {
+          const target = relative(quant.fused_into, base);
+          return {
+            text: `⊕ into ${target.split(".").slice(-1)[0]}`,
+            title: `${quant.transform}: this projection is folded into ${target} — ${quant.effect}`,
+          };
+        }
+        if (quant.carved_from) {
+          const source = relative(quant.carved_from, base);
+          return {
+            text: `⊘ of ${source.split(".").slice(-1)[0]}`,
+            title: `${quant.transform}: carved out of ${source} — ${quant.effect}`,
+          };
+        }
+        return null;
+      }
+
+      function indexTree(node, map) {
+        if (!node) return map;
+        map.set(node.path, node);
+        node.children.forEach((child) => indexTree(child, map));
+        return map;
+      }
+
+      function diffFor(viewId) {
+        const pair = data.trees[viewId];
+        const before = indexTree(pair.before, new Map());
+        const after = indexTree(pair.after, new Map());
+        const marks = new Map();
+        for (const [path, node] of after) {
+          if (!before.has(path)) marks.set(path, "added");
+          else if (before.get(path).type !== node.type) marks.set(path, "retyped");
+        }
+        for (const path of before.keys()) if (!after.has(path)) marks.set(path, "removed");
+        return marks;
+      }
+
+      function renderNode(node, base, marks, needle) {
+        const wrap = document.createElement("div");
+        wrap.className = "node";
+        const row = document.createElement("div");
+        row.className = "row";
+        row.dataset.path = node.path;
+        const mark = marks && marks.get(node.path);
+        if (mark) row.classList.add(mark);
+        if (selected === node.path) row.classList.add("sel");
+
+        const twisty = document.createElement("span");
+        twisty.className = "tw";
+        twisty.textContent = node.children.length ? (collapsed.has(node.path) ? "▸" : "▾") : "";
+        row.appendChild(twisty);
+
+        const name = document.createElement("span");
+        name.className = "nm";
+        name.textContent = node.name;
+        row.appendChild(name);
+
+        const type = document.createElement("span");
+        type.className = "ty";
+        type.textContent = node.desc === node.type ? node.type : node.desc;
+        row.appendChild(type);
+
+        if (node.inputs.length || node.outputs.length) {
+          const shape = document.createElement("span");
+          shape.className = "sh";
+          shape.textContent = `${node.inputs.join(" , ") || "—"} → ${node.outputs.join(" , ") || "—"}`;
+          row.appendChild(shape);
+        }
+        if (node.quant) {
+          if (node.quant.tier) {
+            const badge = document.createElement("span");
+            badge.className = `badge b-${node.quant.tier}`;
+            badge.textContent = node.quant.tier;
+            row.appendChild(badge);
+          }
+          const origin = originLabel(node.quant, base);
+          if (origin) {
+            const mark = document.createElement("span");
+            mark.className = "origin";
+            mark.textContent = origin.text;
+            mark.title = origin.title;
+            row.appendChild(mark);
+          }
+          if (node.quant.input_members && node.quant.input_members.length > 1) {
+            const share = document.createElement("span");
+            share.className = "share";
+            share.textContent = `⇠ ${node.quant.input_members.length} on one scale`;
+            share.title =
+              `reads the same tensor as ${node.quant.input_members.length - 1} other module(s), ` +
+              `so one smoothing scale and one input quantizer serve all of them: ` +
+              node.quant.input_members.join(", ");
+            row.appendChild(share);
+          }
+        }
+
+        row.onclick = (event) => {
+          if (event.target === twisty && node.children.length) {
+            collapsed.has(node.path) ? collapsed.delete(node.path) : collapsed.add(node.path);
+          } else {
+            selected = node.path;
+            showDetail(node, base, mark);
+          }
+          draw();
+        };
+        wrap.appendChild(row);
+
+        if (node.children.length && !collapsed.has(node.path)) {
+          const kids = document.createElement("div");
+          kids.className = "kids";
+          node.children.forEach((child) => {
+            const rendered = renderNode(child, base, marks, needle);
+            if (rendered) kids.appendChild(rendered);
+          });
+          wrap.appendChild(kids);
+        }
+
+        if (needle) {
+          const hit = (node.path + node.desc + node.type).toLowerCase().includes(needle);
+          const kept = wrap.querySelector(".kids") && wrap.querySelector(".kids").children.length;
+          if (!hit && !kept) return null;
+        }
+        return wrap;
+      }
+
+      function showDetail(node, base, mark) {
+        const detail = document.getElementById("detail");
+        const rows = [
+          ["path", node.path],
+          ["class", node.type],
+          ["shape in", node.inputs.join(" , ") || "—"],
+          ["shape out", node.outputs.join(" , ") || "—"],
+          ["called", node.called ? "yes" : node.container ? "container" : "no"],
+        ];
+        if (node.quant) {
+          const quant = node.quant;
+          const list = (members) => members.map((name) => relative(name, base)).join("<br>");
+          if (quant.key) rows.push(["quant key", quant.key]);
+          if (quant.tier) rows.push(["tier", quant.tier]);
+          if (quant.techniques && quant.techniques.length) rows.push(["applies", quant.techniques.join(", ")]);
+          if (quant.transform) rows.push(["transform", quant.transform]);
+          if (quant.effect) rows.push(["consequence", quant.effect]);
+          if (quant.fused_from && quant.fused_from.length) rows.push(["fused from", list(quant.fused_from)]);
+          if (quant.fused_into) rows.push(["fused into", relative(quant.fused_into, base)]);
+          if (quant.carved_from) rows.push(["carved out of", relative(quant.carved_from, base)]);
+          // Two different kinds of sharing, and a reader needs to be able to tell them apart: one
+          // weight quantized across the members, versus one input scale across the members.
+          if (quant.group_members && quant.group_members.length > 1)
+            rows.push([`one weight scale, ${quant.group_members.length} modules`, list(quant.group_members)]);
+          else if (quant.group) rows.push(["weight scale", "this module alone"]);
+          if (quant.input_members && quant.input_members.length > 1)
+            rows.push([
+              `one input scale, ${quant.input_members.length} modules`,
+              list(quant.input_members),
+            ]);
+        }
+        if (mark) rows.push(["replace", mark]);
+        detail.innerHTML =
+          `<h3>${node.name}</h3><dl>` +
+          rows.map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`).join("") +
+          `</dl><h3>Distributions</h3><div class="placeholder">` +
+          (node.quant && node.quant.key
+            ? "Weight and activation histograms will render here once the calibration artifacts are wired in."
+            : "This module carries no quantized weights.") +
+          `</div>`;
+      }
+
+      const NODE_H = 30;
+      const LAYER_GAP = 78;
+      const COL_GAP = 22;
+      const PAD = 24;
+
+      // Modules reading the same tensor are forced onto one smoothing scale even when they belong to
+      // different quant groups, which is the constraint the single-stream block is built around.
+      const scaleRoot = (node) => (node.quant && (node.quant.input_group || node.quant.group)) || "";
+
+      function layout(flow) {
+        const nodes = flow.nodes.map((node) => ({ ...node }));
+        const byId = new Map(nodes.map((node) => [node.id, node]));
+        const edges = flow.edges.filter((edge) => byId.has(edge.from) && byId.has(edge.to));
+        const outgoing = new Map(nodes.map((node) => [node.id, []]));
+        const indegree = new Map(nodes.map((node) => [node.id, 0]));
+        edges.forEach((edge) => {
+          outgoing.get(edge.from).push(edge.to);
+          indegree.set(edge.to, indegree.get(edge.to) + 1);
+        });
+
+        // Longest-path layering. A cycle would starve the queue, so anything left over is placed
+        // after everything that did settle rather than dropped.
+        const layer = new Map(nodes.map((node) => [node.id, 0]));
+        const queue = nodes.filter((node) => indegree.get(node.id) === 0).map((node) => node.id);
+        const settled = new Set(queue);
+        for (let head = 0; head < queue.length; head++) {
+          const id = queue[head];
+          for (const next of outgoing.get(id)) {
+            layer.set(next, Math.max(layer.get(next), layer.get(id) + 1));
+            indegree.set(next, indegree.get(next) - 1);
+            if (indegree.get(next) === 0) {
+              queue.push(next);
+              settled.add(next);
+            }
+          }
+        }
+        const deepest = Math.max(0, ...[...settled].map((id) => layer.get(id)));
+        nodes.forEach((node) => {
+          if (!settled.has(node.id)) layer.set(node.id, deepest + 1);
+          node.layer = layer.get(node.id);
+          node.w = Math.max(76, node.label.length * 6.6 + 20);
+        });
+
+        // Order within a layer by the average position of the neighbours already placed, which is
+        // the cheap half of Sugiyama and enough to keep the wires from braiding.
+        const rows = [];
+        nodes.forEach((node) => (rows[node.layer] = rows[node.layer] || []).push(node));
+        const position = new Map(nodes.map((node) => [node.id, 0]));
+        rows.forEach((row) => row.forEach((node, index) => position.set(node.id, index)));
+        const incoming = new Map(nodes.map((node) => [node.id, []]));
+        edges.forEach((edge) => incoming.get(edge.to).push(edge.from));
+        for (let pass = 0; pass < 4; pass++) {
+          rows.forEach((row, index) => {
+            if (!index) return;
+            row.forEach((node) => {
+              const parents = incoming.get(node.id);
+              node.key = parents.length
+                ? parents.reduce((sum, id) => sum + position.get(id), 0) / parents.length
+                : position.get(node.id);
+            });
+            row.sort((a, b) => a.key - b.key);
+            row.forEach((node, order) => position.set(node.id, order));
+          });
+        }
+
+        // Keep the members of one scale group next to each other, so the box drawn around them is a
+        // plain rectangle instead of reaching across unrelated nodes.
+        rows.forEach((row) => {
+          const buckets = new Map();
+          const order = [];
+          row.forEach((node) => {
+            const key = scaleRoot(node) || (node.quant && node.quant.group) || node.id;
+            if (!buckets.has(key)) {
+              buckets.set(key, []);
+              order.push(key);
+            }
+            buckets.get(key).push(node);
+          });
+          row.length = 0;
+          order.forEach((key) => {
+            // Within a shared-input run, keep one quant group contiguous so its box stays a rectangle.
+            const bucket = buckets.get(key);
+            const seen = [];
+            bucket.forEach((node) => {
+              const inner = (node.quant && node.quant.group) || node.id;
+              const slot = seen.find((entry) => entry.key === inner);
+              if (slot) slot.items.push(node);
+              else seen.push({ key: inner, items: [node] });
+            });
+            seen.forEach((entry) => entry.items.forEach((node) => row.push(node)));
+          });
+        });
+
+        let width = 0;
+        rows.forEach((row) => {
+          const span = row.reduce((sum, node) => sum + node.w + COL_GAP, -COL_GAP);
+          width = Math.max(width, span);
+        });
+        rows.forEach((row) => {
+          const span = row.reduce((sum, node) => sum + node.w + COL_GAP, -COL_GAP);
+          let x = PAD + (width - span) / 2;
+          row.forEach((node) => {
+            node.x = x;
+            node.y = PAD + node.layer * LAYER_GAP;
+            x += node.w + COL_GAP;
+          });
+        });
+        return {
+          nodes,
+          edges,
+          byId: new Map(nodes.map((node) => [node.id, node])),
+          width: width + PAD * 2,
+          height: PAD * 2 + rows.length * LAYER_GAP,
+        };
+      }
+
+      const FILL = {
+        input: ["#1f2d3d", "#58a6ff"],
+        output: ["#1f2d3d", "#58a6ff"],
+        op: ["#21262d", "#484f58"],
+        module: ["#1b2430", "#6e7681"],
+      };
+      const TIER_STROKE = { w4a4: "#f85149", w4a16: "#d29922", bf16: "#6e7681" };
+      const MARK_FILL = { added: "#10261a", retyped: "#2b2413", removed: "#2b1616" };
+
+      function renderGraph(flow, base, marks) {
+        const svgns = "http://www.w3.org/2000/svg";
+        const board = layout(flow);
+        const svg = document.createElementNS(svgns, "svg");
+        svg.setAttribute("width", board.width);
+        svg.setAttribute("height", board.height);
+
+        const defs = document.createElementNS(svgns, "defs");
+        defs.innerHTML =
+          `<marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7"` +
+          ` orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#484f58"/></marker>`;
+        svg.appendChild(defs);
+
+        board.edges.forEach((edge) => {
+          const from = board.byId.get(edge.from);
+          const to = board.byId.get(edge.to);
+          const x1 = from.x + from.w / 2;
+          const y1 = from.y + NODE_H;
+          const x2 = to.x + to.w / 2;
+          const y2 = to.y;
+          const mid = (y1 + y2) / 2;
+          const path = document.createElementNS(svgns, "path");
+          path.setAttribute("d", `M${x1},${y1} C${x1},${mid} ${x2},${mid} ${x2},${y2}`);
+          path.setAttribute("class", "gedge");
+          path.setAttribute("marker-end", "url(#arrow)");
+          path.dataset.from = edge.from;
+          path.dataset.to = edge.to;
+          svg.appendChild(path);
+        });
+
+        // A shape label describes the tensor a node produces, so it is drawn once per distinct
+        // tensor and anchored under its producer. At the midpoint of the edge — where it used to go
+        // — a label that spans several layers lands on top of whatever node happens to sit there,
+        // and two of them can land on exactly the same point and overprint into nonsense.
+        const shapesBySource = new Map();
+        board.edges.forEach((edge) => {
+          if (!edge.shape) return;
+          const seen = shapesBySource.get(edge.from) || [];
+          if (!seen.includes(edge.shape)) seen.push(edge.shape);
+          shapesBySource.set(edge.from, seen);
+        });
+        shapesBySource.forEach((shapes, id) => {
+          const node = board.byId.get(id);
+          if (!node) return;
+          shapes.forEach((shape, index) => {
+            const text = document.createElementNS(svgns, "text");
+            text.setAttribute("x", node.x + node.w / 2 + 6);
+            text.setAttribute("y", node.y + NODE_H + 11 + index * 10);
+            text.setAttribute("class", "elabel");
+            text.textContent = shape;
+            svg.appendChild(text);
+          });
+        });
+
+        // Two nested constraints. The inner box is a quant group: modules sharing one set of
+        // quantization parameters. The outer box is everything reading the same input tensor, which
+        // is forced onto a single smoothing scale even across quant groups.
+        const collect = (key) => {
+          const found = new Map();
+          board.nodes.forEach((node) => {
+            const name = key(node);
+            if (!name) return;
+            if (!found.has(name)) found.set(name, []);
+            found.get(name).push(node);
+          });
+          return found;
+        };
+        const groups = collect((node) => node.quant && node.quant.group);
+        const shared = collect(scaleRoot);
+
+        const enclose = (members, text, dashed, lift) => {
+          const x = Math.min(...members.map((n) => n.x)) - (lift ? 14 : 7);
+          const y = Math.min(...members.map((n) => n.y)) - (lift ? 38 : 16);
+          const right = Math.max(...members.map((n) => n.x + n.w)) + (lift ? 14 : 7);
+          const bottom = Math.max(...members.map((n) => n.y)) + NODE_H + (lift ? 13 : 7);
+          const colour = lift ? "#d29922" : TIER_STROKE[members[0].quant.tier] || "#6e7681";
+          const box = document.createElementNS(svgns, "rect");
+          box.setAttribute("x", x);
+          box.setAttribute("y", y);
+          box.setAttribute("width", right - x);
+          box.setAttribute("height", bottom - y);
+          box.setAttribute("rx", 8);
+          box.setAttribute("class", dashed);
+          box.setAttribute("stroke", colour);
+          svg.appendChild(box);
+          const caption = document.createElementNS(svgns, "text");
+          caption.setAttribute("x", x + 6);
+          caption.setAttribute("y", y - 4);
+          caption.setAttribute("class", "gcaption");
+          caption.setAttribute("fill", colour);
+          caption.textContent = text;
+          svg.appendChild(caption);
+        };
+
+        for (const [name, members] of shared) {
+          // Only worth an outer box when it holds more than the quant group already drawn inside it.
+          const inner = groups.get(name);
+          if (members.length < 2 || (inner && inner.length === members.length)) continue;
+          enclose(members, `⊡ ${members.length} read one tensor → one input & smoothing scale`, "gshared", true);
+        }
+        for (const [name, members] of groups) {
+          if (members.length < 2) continue;
+          const fused = members.some((node) => node.quant.carved_from || node.quant.fused_from);
+          enclose(
+            members,
+            `⊟ ${relative(name, base)} · ${members.length} quantized as one weight${fused ? " (replace)" : ""}`,
+            "ggroup",
+            false
+          );
+        }
+
+        board.nodes.forEach((node) => {
+          const group = document.createElementNS(svgns, "g");
+          group.setAttribute("class", "gnode" + (selected === node.id ? " sel" : ""));
+          group.setAttribute("transform", `translate(${node.x},${node.y})`);
+          const rect = document.createElementNS(svgns, "rect");
+          const [fill, stroke] = FILL[node.kind] || FILL.module;
+          const mark = marks && marks.get(node.id);
+          rect.setAttribute("width", node.w);
+          rect.setAttribute("height", NODE_H);
+          rect.setAttribute("rx", node.kind === "op" ? 14 : 4);
+          // The border always carries the quantization tier and the fill always carries what the
+          // replace did, so neither can hide the other.
+          rect.setAttribute("fill", MARK_FILL[mark] || fill);
+          rect.setAttribute("stroke", (node.quant && TIER_STROKE[node.quant.tier]) || stroke);
+          rect.setAttribute("stroke-width", node.quant && node.quant.tier ? 2.2 : 1.2);
+          group.appendChild(rect);
+          // A module a transform put here, or took away, is marked in the corner: on the page it is
+          // indistinguishable from one the model ships, and that is the mistake worth preventing.
+          const origin = node.quant && originLabel(node.quant, base);
+          if (origin) {
+            const glyph = document.createElementNS(svgns, "text");
+            glyph.setAttribute("x", 4);
+            glyph.setAttribute("y", 11);
+            glyph.setAttribute("class", "sub");
+            glyph.setAttribute("fill", "#d29922");
+            glyph.textContent = origin.text.slice(0, 1);
+            group.appendChild(glyph);
+          }
+          const label = document.createElementNS(svgns, "text");
+          label.setAttribute("x", node.w / 2);
+          label.setAttribute("y", node.type && node.kind === "module" ? 13 : 19);
+          label.setAttribute("text-anchor", "middle");
+          label.textContent = node.label;
+          group.appendChild(label);
+          if (node.kind === "module" && node.type) {
+            const sub = document.createElementNS(svgns, "text");
+            sub.setAttribute("x", node.w / 2);
+            sub.setAttribute("y", 24);
+            sub.setAttribute("text-anchor", "middle");
+            sub.setAttribute("class", "sub");
+            sub.textContent = node.type.length > 22 ? node.type.slice(0, 21) + "…" : node.type;
+            group.appendChild(sub);
+          }
+          const title = document.createElementNS(svgns, "title");
+          title.textContent = [node.id, node.type || node.kind, origin && origin.title]
+            .filter(Boolean)
+            .join("\n");
+          group.appendChild(title);
+          group.onclick = () => {
+            selected = node.id;
+            const known = treeIndex.get(node.id);
+            if (known) showDetail(known, base, mark);
+            else showDetailPlain(node);
+            draw();
+          };
+          group.onmouseenter = () => {
+            svg.querySelectorAll(".gedge").forEach((path) => {
+              path.classList.toggle(
+                "hot",
+                path.dataset.from === node.id || path.dataset.to === node.id
+              );
+            });
+          };
+          group.onmouseleave = () => svg.querySelectorAll(".gedge.hot").forEach((p) => p.classList.remove("hot"));
+          svg.appendChild(group);
+        });
+
+        const canvas = document.createElement("div");
+        canvas.className = showShapes ? "canvas" : "canvas bare";
+        canvas.appendChild(svg);
+        return canvas;
+      }
+
+      function showDetailPlain(node) {
+        document.getElementById("detail").innerHTML =
+          `<h3>${node.label}</h3><dl><dt>kind</dt><dd>${node.kind}</dd>` +
+          `<dt>op</dt><dd>${node.type || "—"}</dd></dl>`;
+      }
+
+      function column(tree, label, base, marks, needle) {
+        const col = document.createElement("div");
+        col.className = "col";
+        if (label) col.innerHTML = `<h2>${label}</h2>`;
+        if (!tree) {
+          col.insertAdjacentHTML("beforeend", `<div class="empty">Not present at this stage.</div>`);
+          return col;
+        }
+        const head = document.createElement("div");
+        head.className = "blockhead";
+        head.innerHTML = `<b>${tree.type}</b>  ·  in ${tree.inputs.join(" , ") || "—"}  ·  out ${
+          tree.outputs.join(" , ") || "—"
+        }`;
+        col.appendChild(head);
+        tree.children.forEach((child) => {
+          const rendered = renderNode(child, base, marks, needle);
+          if (rendered) col.appendChild(rendered);
+        });
+        return col;
+      }
+
+      function graphColumn(flow, title, base, marks) {
+        const col = document.createElement("div");
+        col.className = "col gcol";
+        if (title) col.innerHTML = `<h2>${title}</h2>`;
+        if (!flow || !flow.nodes.length) {
+          col.insertAdjacentHTML("beforeend", `<div class="empty">Nothing to draw at this stage.</div>`);
+          return col;
+        }
+        col.appendChild(renderGraph(flow, base, marks));
+        return col;
+      }
+
+      function draw() {
+        const host = document.getElementById("stage");
+        host.innerHTML = "";
+        host.className = `${stage === "compare" ? "compare" : ""} ${mode}`.trim();
+        const pair = data.trees[view];
+        const flows = data.flows[view];
+        const base = view === "__outside__" ? "" : view;
+        const needle = document.getElementById("filter").value.trim().toLowerCase();
+        const marks = diffFor(view);
+
+        treeIndex = indexTree(pair.after, indexTree(pair.before, new Map()));
+
+        if (mode === "graph") {
+          if (stage === "compare") {
+            host.appendChild(graphColumn(flows.before[level], "Before replace", base, null));
+            host.appendChild(graphColumn(flows.after[level], "After replace", base, marks));
+          } else {
+            host.appendChild(graphColumn(flows[stage][level], "", base, stage === "after" ? marks : null));
+          }
+        } else if (stage === "compare") {
+          host.appendChild(column(pair.before, "Before replace", base, marks, needle));
+          host.appendChild(column(pair.after, "After replace", base, marks, needle));
+        } else {
+          host.appendChild(column(pair[stage], "", base, stage === "after" ? marks : null, needle));
+        }
+
+        document.getElementById("levels").hidden = mode !== "graph";
+        document.getElementById("shapes").hidden = mode !== "graph";
+        document.getElementById("glegend").hidden = mode !== "graph";
+        document.getElementById("filter").disabled = mode === "graph";
+        document.querySelectorAll("#nav button").forEach((link) => {
+          link.classList.toggle("on", link.dataset.id === view);
+        });
+        document.querySelectorAll("#stages button").forEach((button) => {
+          button.classList.toggle("on", button.dataset.stage === stage);
+        });
+        document.querySelectorAll("#modes button").forEach((button) => {
+          button.classList.toggle("on", button.dataset.mode === mode);
+        });
+        document.querySelectorAll("#levels button").forEach((button) => {
+          button.classList.toggle("on", button.dataset.level === level);
+        });
+      }
+
+      function buildNav() {
+        const nav = document.getElementById("nav");
+        const groups = new Map();
+        data.views.forEach((item) => {
+          const key = item.family || "model";
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(item);
+        });
+        for (const [family, items] of groups) {
+          const head = document.createElement("div");
+          head.className = "group";
+          head.textContent = family === "model" ? "model" : `${family} (${items.length})`;
+          nav.appendChild(head);
+          items.forEach((item) => {
+            const link = document.createElement("button");
+            link.dataset.id = item.id;
+            link.textContent = item.index === null ? item.label : `${family}.${item.index}`;
+            link.onclick = () => {
+              view = item.id;
+              selected = null;
+              draw();
+            };
+            nav.appendChild(link);
+          });
+        }
+      }
+
+      document.getElementById("stages").onclick = (event) => {
+        if (event.target.dataset.stage) {
+          stage = event.target.dataset.stage;
+          draw();
+        }
+      };
+      document.getElementById("modes").onclick = (event) => {
+        if (event.target.dataset.mode) {
+          mode = event.target.dataset.mode;
+          selected = null;
+          draw();
+        }
+      };
+      document.getElementById("shapes").onclick = (event) => {
+        showShapes = !showShapes;
+        event.target.textContent = showShapes ? "Hide shapes" : "Show shapes";
+        event.target.classList.toggle("on", showShapes);
+        draw();
+      };
+      document.getElementById("levels").onclick = (event) => {
+        if (event.target.dataset.level) {
+          level = event.target.dataset.level;
+          draw();
+        }
+      };
+      document.getElementById("filter").oninput = draw;
+      document.getElementById("toggle-detail").onclick = (event) => {
+        const wide = document.querySelector("main").classList.toggle("wide");
+        event.target.textContent = wide ? "Show detail" : "Hide detail";
+      };
+
+      fetch(`data/${MODEL}.json`)
+        .then((response) => {
+          if (!response.ok) throw new Error(`${response.status} for data/${MODEL}.json`);
+          return response.json();
+        })
+        .then((payload) => {
+          data = payload;
+          view = payload.views[0].id;
+          document.getElementById("title").textContent = payload.model;
+          document.getElementById("subtitle").textContent = payload.families
+            .map((family) => `${family.name} ×${family.count}`)
+            .join("   ");
+          buildNav();
+          draw();
+        })
+        .catch((error) => {
+          document.getElementById("stage").innerHTML = `<div class="empty">${error.message}</div>`;
+        });
+    </script>
+  </body>
+</html>

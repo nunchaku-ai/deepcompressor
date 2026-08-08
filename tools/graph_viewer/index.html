@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepCompressor Graph Viewer</title>
+<style>
+  :root {
+    --bg: #16181d;
+    --panel: #1d2027;
+    --line: #2c313c;
+    --text: #e6e8ec;
+    --dim: #8b93a3;
+    --accent: #4c8dff;
+    --before: #d9a441;
+    --after: #4cc38a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+  }
+
+  header {
+    display: flex; align-items: center; gap: 18px;
+    padding: 10px 16px; border-bottom: 1px solid var(--line);
+    background: var(--panel); flex: 0 0 auto; flex-wrap: wrap;
+  }
+  .brand { font-weight: 600; letter-spacing: .2px; }
+  .brand small { color: var(--dim); font-weight: 400; margin-left: 8px; }
+  .group { display: flex; align-items: center; gap: 8px; }
+  .group > label { color: var(--dim); font-size: 12px; }
+
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button {
+    background: transparent; border: 0; border-right: 1px solid var(--line);
+    color: var(--dim); padding: 6px 12px; cursor: pointer; font: inherit; white-space: nowrap;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button:hover { color: var(--text); background: #232833; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .seg button[aria-pressed="true"][data-stage="before"] { background: var(--before); color: #241b06; }
+  .seg button[aria-pressed="true"][data-stage="after"] { background: var(--after); color: #06251a; }
+
+  select {
+    background: #232833; color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 10px; font: inherit; min-width: 96px;
+  }
+  .spacer { margin-left: auto; }
+  .counts { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .counts b { color: var(--text); font-weight: 600; }
+  .toggle {
+    background: transparent; color: var(--dim); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 12px; cursor: pointer; font: inherit;
+  }
+  .toggle:hover { color: var(--text); }
+
+  main { flex: 1; display: flex; min-height: 0; }
+  #frames { flex: 1; display: flex; min-width: 0; }
+  .pane { flex: 1; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); }
+  .pane:last-child { border-right: 0; }
+  .pane-title {
+    padding: 5px 12px; font-size: 11px; letter-spacing: .8px; text-transform: uppercase;
+    color: var(--dim); background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .pane[data-stage="before"] .pane-title { color: var(--before); }
+  .pane[data-stage="after"] .pane-title { color: var(--after); }
+  iframe { flex: 1; border: 0; width: 100%; background: #fff; }
+
+  aside {
+    width: 340px; flex: 0 0 340px; border-left: 1px solid var(--line);
+    background: var(--panel); display: flex; flex-direction: column; min-height: 0;
+  }
+  aside[hidden] { display: none; }
+  aside h2 {
+    margin: 0; padding: 10px 14px; font-size: 11px; letter-spacing: .8px;
+    text-transform: uppercase; color: var(--dim); border-bottom: 1px solid var(--line);
+  }
+  .aside-body { overflow: auto; padding: 14px; flex: 1; }
+  .placeholder {
+    border: 1px dashed var(--line); border-radius: 8px; padding: 16px;
+    color: var(--dim); margin-bottom: 16px;
+  }
+  .placeholder b { color: var(--text); display: block; margin-bottom: 6px; font-weight: 600; }
+  pre {
+    white-space: pre-wrap; word-break: break-word; margin: 0;
+    font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--dim);
+  }
+  pre code { color: var(--text); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">Graph Viewer<small id="model-name">loading…</small></div>
+
+  <div class="group">
+    <label for="family">Scope</label>
+    <div class="seg" id="family"></div>
+  </div>
+
+  <div class="group" id="block-group" hidden>
+    <label for="block">Block</label>
+    <select id="block"></select>
+  </div>
+
+  <div class="group">
+    <label>Stage</label>
+    <div class="seg" id="stage">
+      <button data-stage="before">Before</button>
+      <button data-stage="after">After</button>
+      <button data-stage="compare">Compare</button>
+    </div>
+  </div>
+
+  <div class="spacer"></div>
+  <div class="counts" id="counts"></div>
+  <button class="toggle" id="detail-toggle">Details</button>
+</header>
+
+<main>
+  <div id="frames"></div>
+  <aside id="detail">
+    <h2>Quantization</h2>
+    <div class="aside-body">
+      <div class="placeholder">
+        <b>No histograms exported yet</b>
+        Per-group activation and weight distributions are not part of the export.
+        This panel is where they will render once they are.
+      </div>
+      <h2 style="padding:0 0 8px; border:0;">Transform diff</h2>
+      <pre id="diff">loading…</pre>
+    </div>
+  </aside>
+</main>
+
+<script>
+const FAMILY_LABELS = {
+  "": "Full model",
+  "transformer_blocks": "Dual-stream",
+  "single_transformer_blocks": "Single-stream",
+  "blocks": "Blocks",
+  "down_blocks": "Down blocks",
+  "up_blocks": "Up blocks",
+};
+
+const state = { manifest: null, family: "", index: null, stage: "after" };
+
+const el = {
+  family: document.getElementById("family"),
+  blockGroup: document.getElementById("block-group"),
+  block: document.getElementById("block"),
+  stage: document.getElementById("stage"),
+  frames: document.getElementById("frames"),
+  counts: document.getElementById("counts"),
+  detail: document.getElementById("detail"),
+  modelName: document.getElementById("model-name"),
+};
+
+function families() {
+  const seen = new Map();
+  for (const view of state.manifest.views) {
+    if (!seen.has(view.family)) seen.set(view.family, []);
+    seen.get(view.family).push(view);
+  }
+  return seen;
+}
+
+function currentView() {
+  return state.manifest.views.find(
+    (view) => view.family === state.family && (state.family === "" || view.index === state.index)
+  );
+}
+
+function netronSrc(file) {
+  return `/netron/index.html?url=${encodeURIComponent(`/models/${file}`)}`;
+}
+
+function renderFamilies() {
+  el.family.replaceChildren();
+  for (const [family, views] of families()) {
+    const button = document.createElement("button");
+    button.textContent = FAMILY_LABELS[family] ?? family;
+    button.title = family || "whole denoiser";
+    button.addEventListener("click", () => {
+      state.family = family;
+      state.index = family === "" ? null : views[0].index;
+      render();
+    });
+    el.family.append(button);
+  }
+}
+
+function renderBlocks() {
+  const views = families().get(state.family) ?? [];
+  el.blockGroup.hidden = state.family === "";
+  el.block.replaceChildren();
+  for (const view of views) {
+    const option = document.createElement("option");
+    option.value = String(view.index);
+    option.textContent = `${state.family}.${view.index}`;
+    option.selected = view.index === state.index;
+    el.block.append(option);
+  }
+}
+
+function renderFrames() {
+  const view = currentView();
+  if (!view) return;
+  const stages = state.stage === "compare" ? ["before", "after"] : [state.stage];
+  el.frames.replaceChildren();
+  for (const stage of stages) {
+    const pane = document.createElement("div");
+    pane.className = "pane";
+    pane.dataset.stage = stage;
+    const title = document.createElement("div");
+    title.className = "pane-title";
+    title.textContent = `${stage} — ${view.id} — ${view[stage].nodes} nodes`;
+    const frame = document.createElement("iframe");
+    frame.src = netronSrc(view[stage].file);
+    pane.append(title, frame);
+    el.frames.append(pane);
+  }
+  el.counts.innerHTML =
+    `<b>${view.before.nodes}</b> before &rarr; <b>${view.after.nodes}</b> after`;
+}
+
+function render() {
+  for (const button of el.family.children) {
+    const family = button.title === "whole denoiser" ? "" : button.title;
+    button.setAttribute("aria-pressed", String(family === state.family));
+  }
+  for (const button of el.stage.children) {
+    button.setAttribute("aria-pressed", String(button.dataset.stage === state.stage));
+  }
+  renderBlocks();
+  renderFrames();
+}
+
+el.block.addEventListener("change", () => {
+  state.index = Number(el.block.value);
+  render();
+});
+for (const button of el.stage.children) {
+  button.addEventListener("click", () => {
+    state.stage = button.dataset.stage;
+    render();
+  });
+}
+document.getElementById("detail-toggle").addEventListener("click", () => {
+  el.detail.hidden = !el.detail.hidden;
+});
+
+(async function start() {
+  state.manifest = await (await fetch("/models/index.json")).json();
+  el.modelName.textContent = `${state.manifest.model} · ${state.manifest.views.length} views`;
+  renderFamilies();
+  render();
+  const response = await fetch("/models/diff.md");
+  document.getElementById("diff").textContent = response.ok
+    ? await response.text()
+    : "diff.md not found";
+})();
+</script>
+
+</body>
+</html>
