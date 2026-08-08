@@ -380,9 +380,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return []
         return [norms[self.idx]]
 
-    def shared_eval_target(
-        self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]
-    ) -> EvalPlan | None:
+    def shared_eval_target(self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]) -> EvalPlan | None:
         """Return what to replay when one scale covers several of my inputs.
 
         A scale divided out of the values reaches every output projection, so the search that
@@ -392,9 +390,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return None
         from ..quant.utils import wrap_joint_attn
 
-        return EvalPlan(
-            wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
-        )
+        return EvalPlan(wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self)
 
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
@@ -455,9 +451,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("attention") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = (
             owner_plugin.attention_layout(module, parent=parent)
             if owner_plugin is not None
@@ -485,20 +479,46 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         if layout.o_proj is None:
             raise RuntimeError(f"Cannot find the output projection for {type(module)}")
         q_proj, k_proj, add_k_proj = layout.q_proj, layout.k_proj, layout.add_k_proj
-        head_size = q_proj.weight.shape[0] // module.heads
-        if k_proj is not None:
+        v_proj, add_v_proj = layout.v_proj, layout.add_v_proj
+        k_proj_rname, v_proj_rname = layout.k_proj_rname, layout.v_proj_rname
+        add_k_proj_rname, add_v_proj_rname = layout.add_k_proj_rname, layout.add_v_proj_rname
+
+        # A model may ship its QKV already fused, leaving no split projections to name; q, k and v are
+        # then the one Linear. Where the fusion is instead something we did, the originals are still
+        # there and the plugin names them, which is what lets the struct check them once before
+        # releasing the references. The substitution happens before the geometry is measured, because
+        # `add_hidden_size` is read off `add_k_proj`.
+        natively_fused = layout.fused_qkv_proj is not None and k_proj is None
+        if natively_fused:
+            k_proj = v_proj = layout.fused_qkv_proj
+            k_proj_rname = v_proj_rname = layout.fused_qkv_proj_rname
+        if layout.fused_add_qkv_proj is not None and add_k_proj is None:
+            add_k_proj = add_v_proj = layout.fused_add_qkv_proj
+            add_k_proj_rname = add_v_proj_rname = layout.fused_add_qkv_proj_rname
+
+        # `module.heads` is the diffusers spelling. A model that stores its head geometry under any
+        # other name declares it on the layout instead, which is the only way a plugin can say it.
+        num_query_heads = layout.num_query_heads if layout.num_query_heads is not None else module.heads
+        head_size = layout.head_size or q_proj.weight.shape[0] // num_query_heads
+        if natively_fused:
+            # The fused weight is three projections wide, so its rows do not count key/value heads.
+            num_key_value_heads = num_query_heads
+        elif k_proj is not None:
             num_key_value_heads = k_proj.weight.shape[0] // head_size
         elif add_k_proj is not None:
             num_key_value_heads = add_k_proj.weight.shape[0] // head_size
         else:
-            num_key_value_heads = module.heads
+            num_key_value_heads = num_query_heads
+        with_qk_norm = (
+            layout.with_qk_norm if layout.with_qk_norm is not None else getattr(module, "norm_q", None) is not None
+        )
         config = AttentionConfigStruct(
             hidden_size=q_proj.weight.shape[1],
             add_hidden_size=add_k_proj.weight.shape[1] if add_k_proj is not None else 0,
-            inner_size=q_proj.weight.shape[0],
-            num_query_heads=module.heads,
+            inner_size=head_size * num_query_heads if natively_fused else q_proj.weight.shape[0],
+            num_query_heads=num_query_heads,
             num_key_value_heads=num_key_value_heads,
-            with_qk_norm=module.norm_q is not None,
+            with_qk_norm=with_qk_norm,
             with_rope=layout.with_rope,
             linear_attn=layout.linear_attn,
         )
@@ -521,22 +541,22 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             config=config,
             q_proj=q_proj,
             k_proj=k_proj,
-            v_proj=layout.v_proj,
+            v_proj=v_proj,
             o_proj=layout.o_proj,
             add_q_proj=layout.add_q_proj,
             add_k_proj=add_k_proj,
-            add_v_proj=layout.add_v_proj,
+            add_v_proj=add_v_proj,
             add_o_proj=layout.add_o_proj,
             q=None,  # TODO: add q, k, v
             k=None,
             v=None,
             q_proj_rname=layout.q_proj_rname,
-            k_proj_rname=layout.k_proj_rname,
-            v_proj_rname=layout.v_proj_rname,
+            k_proj_rname=k_proj_rname,
+            v_proj_rname=v_proj_rname,
             o_proj_rname=layout.o_proj_rname,
             add_q_proj_rname=layout.add_q_proj_rname,
-            add_k_proj_rname=layout.add_k_proj_rname,
-            add_v_proj_rname=layout.add_v_proj_rname,
+            add_k_proj_rname=add_k_proj_rname,
+            add_v_proj_rname=add_v_proj_rname,
             add_o_proj_rname=layout.add_o_proj_rname,
             q_rname="",
             k_rname="",
@@ -711,9 +731,7 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("feed_forward") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = (
             owner_plugin.feed_forward_layout(module)
             if owner_plugin is not None
@@ -902,9 +920,7 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         owner_plugin = model_plugin_registry.find_block(module)
         plugin_factory = owner_plugin.struct_factory("transformer_block") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = owner_plugin.transformer_block_layout(module) if owner_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"No transformer block layout is available for module type: {type(module)}")
@@ -1849,7 +1865,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     def __getattr__(self, name: str):
         """Proxy undefined attributes to the underlying module."""
         # Avoid infinite recursion by checking if 'module' exists
-        if name == 'module':
+        if name == "module":
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         # Try to get the attribute from the underlying module
         try:
@@ -1944,9 +1960,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         model_plugin = model_plugin_registry.find_model(module)
         plugin_factory = model_plugin.struct_factory("model") if model_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = model_plugin.dit_model_layout(module) if model_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"Plugin has no DiT struct layout for module type: {type(module)}")

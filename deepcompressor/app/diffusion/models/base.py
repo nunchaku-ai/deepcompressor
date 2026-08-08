@@ -64,6 +64,15 @@ class AttentionStructLayout:
     fused_add_qkv_proj_rname: str = ""
     with_rope: bool = False
     linear_attn: bool = False
+    #: How many query heads the projection is split into, and how wide each one is. Left unset, both
+    #: are read off the module as ``module.heads``, which is a diffusers convention and not a thing
+    #: every model provides: SeedVR2's ``NaSwinAttention`` stores ``head_dim`` and no head count at
+    #: all. A model whose attention does not follow the convention says so here rather than being
+    #: unable to say it.
+    num_query_heads: int | None = None
+    head_size: int | None = None
+    #: Whether q and k are normalised before the attention. Defaults to ``module.norm_q is not None``.
+    with_qk_norm: bool | None = None
     struct_cls: type | None = None
     extra_fields: tp.Mapping[str, tp.Any] = field(default_factory=dict)
 
