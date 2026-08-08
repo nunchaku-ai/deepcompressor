@@ -193,7 +193,11 @@ wandb/
 openspec/
 AGENTS.md
 CLAUDE.md
-.claude/
+# Personal Claude Code settings, but not the skills: those are project knowledge. Git cannot
+# re-include a path underneath an excluded directory, so the contents are excluded rather than
+# the directory itself.
+.claude/*
+!.claude/skills/
 
 # Calibration images
 images/
