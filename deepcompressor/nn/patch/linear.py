@@ -105,8 +105,11 @@ class ConcatLinear(nn.Module):
         x_splits: list[torch.Tensor] = x.split(self.in_features_list, dim=-1)
         # apply each linear to each slice (we have to make contiguous input for quantization)
         out_splits = [linear(x_split.contiguous()) for linear, x_split in zip(self.linears, x_splits, strict=True)]
-        # sum the results
-        return sum(out_splits)
+        # Sum the results, starting from the first rather than from the integer 0. A bare `sum()`
+        # would evaluate `0 + out_splits[0]`, which costs a kernel launch and an allocation on every
+        # forward and shows up in a traced graph as an add with a single operand — meaningless to
+        # anyone reading the graph, and indistinguishable there from arithmetic that means something.
+        return sum(out_splits[1:], start=out_splits[0])
 
     @staticmethod
     def from_linear(linear: nn.Linear, splits: list[int]) -> "ConcatLinear":

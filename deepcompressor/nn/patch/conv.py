@@ -55,8 +55,9 @@ class ConcatConv2d(nn.Module):
         x_splits: list[torch.Tensor] = x.split(self.in_channels_list, dim=1)
         # apply each conv to each slice (we have to make contiguous input for quantization)
         out_splits = [conv(x_split.contiguous()) for conv, x_split in zip(self.convs, x_splits, strict=True)]
-        # sum the results
-        return sum(out_splits)
+        # Sum from the first result rather than from the integer 0; see `ConcatLinear.forward`, which
+        # has the same shape and the same reason.
+        return sum(out_splits[1:], start=out_splits[0])
 
     @staticmethod
     def from_conv2d(conv: nn.Conv2d, splits: list[int]) -> "ConcatConv2d":
