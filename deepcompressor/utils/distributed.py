@@ -60,10 +60,7 @@ def copy_collective_payload_to_cpu(value: tp.Any) -> tp.Any:
     if is_dataclass(value) and not isinstance(value, type):
         return replace(
             value,
-            **{
-                field.name: copy_collective_payload_to_cpu(getattr(value, field.name))
-                for field in fields(value)
-            },
+            **{field.name: copy_collective_payload_to_cpu(getattr(value, field.name)) for field in fields(value)},
         )
     return value
 
@@ -145,6 +142,23 @@ class DistributedRuntime:
         if not tensor.is_contiguous():
             raise ValueError("broadcast payload must be contiguous")
         torch.distributed.broadcast(tensor, src=src, group=_get_tensor_collective_group(tensor))
+        return tensor
+
+    def sum_tensor_(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Add a tensor up across every rank, returning the total to all of them.
+
+        This is how a quantity every rank computed a part of becomes the whole on all of
+        them at once, which an object collective cannot do without a round trip to host
+        memory. The result replaces the input, so a caller that has to keep its own share
+        should pass a copy.
+        """
+        if not self._require_collectives():
+            return tensor
+        if not tensor.is_contiguous():
+            raise ValueError("all-reduce payload must be contiguous")
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.SUM, group=_get_tensor_collective_group(tensor)
+        )
         return tensor
 
     def all_gather_object(self, obj) -> list:

@@ -2,6 +2,7 @@
 """Smooth quantization module."""
 
 import gc
+import os
 import typing as tp
 from dataclasses import _MISSING_TYPE, MISSING, dataclass
 
@@ -18,7 +19,11 @@ from ..utils.hooks import BaseInputPackager, BaseOutputPackager, BaseTensorProce
 from .config import SearchBasedCalibObjective, SmoothCalibConfig, SmoothSpanMode
 from .metric import ChannelMetric
 from .search import SearchBasedCalibrator
-from .smooth_parallel import get_local_smooth_candidate_ids
+from .smooth_parallel import (
+    choose_smooth_parallel_axis,
+    get_local_smooth_candidate_ids,
+    get_local_smooth_sample_ids,
+)
 
 __all__ = [
     "smooth_linear_modules",
@@ -227,15 +232,12 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             and torch.distributed.is_initialized()
         )
         self._global_population_size = len(self.alpha_beta_pairs) * len(self.span_mode_pairs)
-        self._local_candidate_ids = (
-            get_local_smooth_candidate_ids(
-                self._global_population_size,
-                self._dist.rank,
-                self._dist.world_size,
-            )
-            if self._task_parallel and self._global_population_size > 0
-            else list(range(self._global_population_size))
-        )
+        # Which axis the ranks divide is only settled once the batch count is known, in
+        # plan_parallelism. Until then assume the axis that needs no batches, so that a
+        # calibrator used without going through calibrate() still divides the work.
+        self._parallel_axis = "candidate" if self._task_parallel else "none"
+        self._num_eval_batches = 0
+        self._set_local_candidate_ids()
         self._last_global_candidate_id = 0
         self._best_global_candidate_id: int | None = None
         self.num_iters = 1
@@ -244,6 +246,67 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
     def population_size(self) -> int:
         """Get the population size."""
         return len(self._local_candidate_ids)
+
+    def _set_local_candidate_ids(self) -> None:
+        """Take the candidates this rank searches from the axis in force.
+
+        Dividing the samples means every rank searches the whole population, each over its
+        own share of the batches; dividing the candidates means each searches its share of
+        the population over all of the batches.
+        """
+        if self._parallel_axis == "candidate" and self._global_population_size > 0:
+            self._local_candidate_ids = get_local_smooth_candidate_ids(
+                self._global_population_size, self._dist.rank, self._dist.world_size
+            )
+        else:
+            self._local_candidate_ids = list(range(self._global_population_size))
+
+    def plan_parallelism(self, num_eval_batches: int) -> None:
+        """Pick the axis to divide this search along, now that the batch count is known."""
+        self._parallel_axis = choose_smooth_parallel_axis(
+            task_parallel=self._task_parallel,
+            world_size=self._dist.world_size,
+            population_size=self._global_population_size,
+            num_samples=num_eval_batches,
+            splits_samples=self.objective == SearchBasedCalibObjective.OutputsError,
+            # The sample axis is the better one wherever it applies, so this exists to get
+            # back to the old behaviour without editing a recipe, not to be tuned.
+            override=os.environ.get("DEEPCOMPRESSOR_SMOOTH_PARALLEL_AXIS") or None,
+        )
+        self._num_eval_batches = num_eval_batches
+        self._set_local_candidate_ids()
+        if self._task_parallel:
+            self.logger.debug(
+                "+ dividing the search over %d ranks along the %s axis (%d candidates, %d batches)",
+                self._dist.world_size,
+                self._parallel_axis,
+                self._global_population_size,
+                num_eval_batches,
+            )
+
+    def local_sample_ids(self, num_samples: int) -> list[int]:
+        """Which cached batches this rank evaluates, and computes the reference for."""
+        if self._parallel_axis != "sample":
+            return list(range(num_samples))
+        if num_samples != self._num_eval_batches:
+            # The axis was chosen against a batch count that the loops then disagreed with,
+            # so the split this would hand out is not the one that was checked to be safe.
+            raise RuntimeError(
+                f"the sample axis was planned for {self._num_eval_batches} calibration batches "
+                f"but the search is iterating {num_samples}"
+            )
+        return get_local_smooth_sample_ids(num_samples, self._dist.rank, self._dist.world_size)
+
+    def reduce_error(self, error: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Sum a rank's share of the error with every other rank's.
+
+        The error is a sum over batches, so the totals agree with the serial value and with
+        each other, which is what lets every rank pick the same best candidate without
+        comparing notes afterwards.
+        """
+        if self._parallel_axis != "sample":
+            return error
+        return [self._dist.sum_tensor_(value.contiguous()) for value in error]
 
     @property
     def allows_x_quant_for_wgts(self) -> bool:
@@ -319,9 +382,9 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         else:
             self.num_unique_heads = 0
         # region get x spans
-        assert (
-            x_acts.num_tensors == 1
-        ), f"Only one input is allowed, got {x_acts.num_tensors}=len({list(x_acts.keys())})"
+        assert x_acts.num_tensors == 1, (
+            f"Only one input is allowed, got {x_acts.num_tensors}=len({list(x_acts.keys())})"
+        )
         x_tensors = x_acts.front().get_standardized_data(reshape=False)
         assert all(x.shape[1] == self.num_in_channels for x in x_tensors)
         x_spans = {}
@@ -424,11 +487,15 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
     def get_best(self) -> torch.Tensor:
         """Get the best candidate.
 
+        Dividing the samples needs nothing here: every rank scored every candidate against
+        the same summed error, so they already hold the same winner. Only dividing the
+        candidates leaves each rank knowing the best of its own share.
+
         Returns:
             `torch.Tensor`:
                 The best candidate.
         """
-        if self._task_parallel:
+        if self._parallel_axis == "candidate":
             local = {
                 "candidate_id": self._best_global_candidate_id,
                 "error": [error.detach().cpu() for error in self.best_error] if self.best_error is not None else None,
@@ -496,20 +563,20 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         if previous_best_scale is not self.best_scale:
             self._best_global_candidate_id = self._last_global_candidate_id
         if self.logger.level <= tools.logging.DEBUG:
-            error_value = sum(
-                math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error
-            )
+            error_value = sum(math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error)
             best_error_value = sum(
                 math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error
             )
             self.error_history.append((error_value, best_error_value))
-            if self._task_parallel:
+            # Only a rank searching its own candidates has something of its own to report.
+            # Ranks dividing the samples all hold the same summed errors, so one of them
+            # logs the whole grid below instead of every one repeating each line.
+            if self._parallel_axis == "candidate":
                 alpha_beta_id, span_pair_id = self._split_candidate_id(self._last_global_candidate_id)
                 alpha, beta = self.alpha_beta_pairs[alpha_beta_id]
                 a_span_mode, b_span_mode = self.span_mode_pairs[span_pair_id]
                 self.logger.debug(
-                    "  - rank=%d candidate=%d alpha=%.4f beta=%.4f "
-                    "x/w=%s/%s error=%.6e local_best=%.6e",
+                    "  - rank=%d candidate=%d alpha=%.4f beta=%.4f x/w=%s/%s error=%.6e local_best=%.6e",
                     self._dist.rank,
                     self._last_global_candidate_id,
                     alpha,
@@ -519,7 +586,7 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
                     error_value,
                     best_error_value,
                 )
-            if self.is_last_candidate_in_iter() and not self._task_parallel:
+            if self.is_last_candidate_in_iter() and self._parallel_axis != "candidate" and self._dist.is_main_process:
                 logs: list[list[list[tuple]]] = [[] for _ in range(len(self.span_mode_pairs))]
                 for i in range(self.population_size):
                     c, r = self._split_candidate_id(i)

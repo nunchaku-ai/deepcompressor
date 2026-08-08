@@ -186,6 +186,50 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         self._state_dict: list[tuple[nn.Parameter, torch.Tensor]] = []
         self._hooks: list[Hook | torch.utils.hooks.RemovableHandle] = []
 
+    def plan_parallelism(self, num_eval_batches: int) -> None:
+        """Settle how this calibration divides over the ranks, before any of it runs.
+
+        Called once per calibration, after the arguments are parsed and so after the batch
+        count is known, and before anything reads ``population_size``. A calibrator that
+        does not run distributed leaves this alone.
+
+        Args:
+            num_eval_batches (`int`):
+                The number of cached activation batches the error is summed over, or 0 when
+                the objective has no sample axis.
+        """
+        pass
+
+    def local_sample_ids(self, num_samples: int) -> list[int]:
+        """Which of the cached activation batches this process evaluates.
+
+        Args:
+            num_samples (`int`):
+                The number of batches.
+
+        Returns:
+            `list[int]`:
+                The batch indices, all of them unless the ranks divide the sample axis.
+        """
+        return list(range(num_samples))
+
+    def reduce_error(self, error: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Complete a partial error with the shares the other ranks computed.
+
+        The error is a sum over batches, so a rank that evaluated a subset holds a term of
+        it; adding the terms up reproduces the serial value exactly. Identity unless the
+        ranks divide the sample axis.
+
+        Args:
+            error (`list[torch.Tensor]`):
+                This process's share of the error.
+
+        Returns:
+            `list[torch.Tensor]`:
+                The whole error.
+        """
+        return error
+
     def is_done(self) -> bool:
         """Check if the calibration is done."""
         return self.iter >= self.num_iters
@@ -676,6 +720,13 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         )
         eval_kwargs = eval_kwargs or {}
         self.logger.debug(f"+ finished parsing calibration arguments, ram usage: {psutil.virtual_memory().percent}")
+        # Only the outputs-error objective evaluates one cached batch at a time, so it is the only
+        # one with a sample axis for the ranks to divide.
+        self.plan_parallelism(
+            len(eval_inputs.front().data)
+            if self.objective == SearchBasedCalibObjective.OutputsError and eval_inputs is not None
+            else 0
+        )
         self.reset(
             x_wgts=x_wgts,
             y_wgts=y_wgts,
@@ -811,7 +862,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                     p.data = w.to(device=p.data.device)
             if not stream_ref:
                 orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-                for i in range(num_eval_samples):
+                for i in self.local_sample_ids(num_eval_samples):
                     ipt = orig_ipts.extract(i, eval_kwargs)
                     y = self._eval_module_output(eval_module, ipt)
                     orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
@@ -873,7 +924,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             elif self.objective == SearchBasedCalibObjective.OutputsError:
                 self._process_wgts_centric_mod(wgts=wgts, mods=mods, **kwargs)
                 e = [None]
-                for i in range(len(ipts.front().data)):
+                for i in self.local_sample_ids(len(ipts.front().data)):
                     ipt = ipts.extract(i, eval_kwargs)
                     y = self._eval_module_output(eval_module, ipt)
                     if stream_ref:
@@ -894,7 +945,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()
 
     def _calibrate_ipts(  # noqa: C901
@@ -967,7 +1018,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 for p, w in orig_wgts:
                     p.data = w.to(device=p.data.device)
             orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_ipts.front().data)):
+            for i in self.local_sample_ids(len(orig_ipts.front().data)):
                 ipt = orig_ipts.extract(i, eval_kwargs)
                 y = eval_module(*ipt.args, **ipt.kwargs)
                 y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -1035,7 +1086,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             elif self.objective == SearchBasedCalibObjective.OutputsError:
                 self._process_ipts_centric_mod(wgts=wgts, mods=mods, **kwargs)
                 e = [None]
-                for i in range(len(ipts.front().data)):
+                for i in self.local_sample_ids(len(ipts.front().data)):
                     ipt = ipts.extract(i, eval_kwargs)
                     y = eval_module(*ipt.args, **ipt.kwargs)
                     y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -1051,7 +1102,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()
 
     def _calibrate_opts(  # noqa: C901
@@ -1089,7 +1140,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 for p, w in orig_y_wgts:
                     p.data = w.to(device=p.data.device)
             orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_eval_inputs.front().data)):
+            for i in self.local_sample_ids(len(orig_eval_inputs.front().data)):
                 ipt = orig_eval_inputs.extract(i, eval_kwargs)
                 y = eval_module(*ipt.args, **ipt.kwargs)
                 y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -1119,7 +1170,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                     **kwargs,
                 )
                 e = [None]
-                for i in range(len(eval_inputs.front().data)):
+                for i in self.local_sample_ids(len(eval_inputs.front().data)):
                     ipt = eval_inputs.extract(i, eval_kwargs)
                     y = eval_module(*ipt.args, **ipt.kwargs)
                     y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -1135,5 +1186,5 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()
