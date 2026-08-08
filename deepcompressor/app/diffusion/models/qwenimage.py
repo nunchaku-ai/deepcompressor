@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """QwenImage diffusion model plugin."""
 
+import dataclasses
+
 from deepcompressor.backend.nunchaku.specs import QWENIMAGE_EXPORT_SPEC
 
 from .base import (
-    DiTModelStructLayout,
     DiffusionModelPlugin,
+    DiTModelStructLayout,
     TransformerBlockStructLayout,
     model_plugin_registry,
 )
@@ -19,12 +21,8 @@ class QwenImagePlugin(DiffusionModelPlugin):
     def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
         from ..qwenimage import QwenImagePipelineWithSeqLen
 
-        pipeline = QwenImagePipelineWithSeqLen.from_pretrained(
-            cfg.path or "Qwen/Qwen-Image", torch_dtype=dtype
-        )
-        return self.finalize_pipeline(
-            pipeline, cfg, device=device, apply_patches=apply_patches
-        )
+        pipeline = QwenImagePipelineWithSeqLen.from_pretrained(cfg.path or "Qwen/Qwen-Image", torch_dtype=dtype)
+        return self.finalize_pipeline(pipeline, cfg, device=device, apply_patches=apply_patches)
 
     def model_types(self):
         from diffusers.models import QwenImageTransformer2DModel
@@ -43,6 +41,13 @@ class QwenImagePlugin(DiffusionModelPlugin):
         from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
 
         return (QwenImageTransformerBlock,)
+
+    def attention_layout(self, module, *, parent=None):
+        # QwenImage applies a rotary embedding to q and k. Nothing probes for that — the plugin is
+        # asked — and the layout defaults to saying there is none, which reaches the smoothing
+        # calibrator as a claim that q and k are unrotated.
+        layout = super().attention_layout(module, parent=parent)
+        return dataclasses.replace(layout, with_rope=True) if layout is not None else None
 
     def transformer_block_layout(self, module):
         return TransformerBlockStructLayout(
