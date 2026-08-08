@@ -32,9 +32,47 @@ from deepcompressor.app.diffusion.selectors import expand_selector_args
 from deepcompressor.graph.spec import GraphTransformSpec
 from deepcompressor.graph.transform import prune_graph_transform_sources
 from deepcompressor.graph.workflow import prepare_graph_transforms
+from deepcompressor.nn.residency import ModuleResidency, move_module
 from deepcompressor.utils.common import tree_map
 
-__all__ = ["apply_configured_graph_transforms", "prune_configured_graph_transform_sources", "ptq"]
+__all__ = [
+    "apply_configured_graph_transforms",
+    "declared_transformer_blocks",
+    "prune_configured_graph_transform_sources",
+    "ptq",
+]
+
+
+def declared_transformer_blocks(model: torch.nn.Module, plugin) -> list[torch.nn.Module]:
+    """The blocks the model is a stack of, before the calibration struct is built.
+
+    Offloading has to know which modules are the stack while the model is still on the host,
+    which is earlier than the calibration struct exists. The block objects survive the graph
+    transforms -- fusing a projection replaces a module inside a block, never the block -- so
+    asking early is safe.
+
+    A plugin that declares a layout answers directly. One that builds its own struct instead
+    declares nothing, so the struct is built to ask it; that reads structure only and runs no
+    forward, and it is the path Klein and the other custom-struct models take.
+
+    Args:
+        model (`nn.Module`):
+            The denoising model.
+        plugin (`DiffusionModelPlugin` or `None`):
+            The plugin claiming the model, if one does.
+
+    Returns:
+        `list[nn.Module]`:
+            The blocks, or empty when nothing can describe the model.
+    """
+    layout = plugin.dit_model_layout(model) if plugin is not None else None
+    if layout is not None:
+        return [*(layout.transformer_blocks or []), *(layout.single_transformer_blocks or [])]
+    try:
+        struct = DiffusionModelStruct.construct(model)
+    except Exception:  # noqa: BLE001 - an undescribable model is reported by the caller
+        return []
+    return [block.module for block in struct.block_structs]
 
 
 def _link_cache_file(source: str, destination: str, destination_dir: str) -> None:
@@ -89,6 +127,73 @@ def apply_configured_graph_transforms(
         probe_config={"pipeline": config.pipeline.name},
         **input_kwargs,
     )
+
+
+def _build_device(
+    plugin,
+    config: DiffusionPtqRunConfig,
+    target_device: torch.device,
+    *,
+    offload_layers: bool,
+) -> torch.device:
+    """Where the pipeline is built, before anything is moved.
+
+    Offloading builds on the host: the blocks never all sit on the device at once, so putting
+    them there first would defeat the point and would not fit the model that needed it.
+    """
+    if offload_layers:
+        return torch.device("cpu")
+    preferred = plugin.build_device(config.pipeline) if plugin is not None else target_device
+    return torch.device(preferred) if torch.device(preferred).type == "cpu" else target_device
+
+
+def _place_denoiser(
+    raw_model: torch.nn.Module,
+    plugin,
+    *,
+    model_name: str,
+    target_device: torch.device,
+    offload_layers: bool,
+) -> tuple[ModuleResidency, list[torch.nn.Module]]:
+    """Put the denoising model where the calibration will look for it.
+
+    Without offloading this is the move to the device it has always been. With it, everything
+    that is not a block -- the embeddings, the output head -- is moved once, because every
+    pass needs it and it is small; the blocks stay on the host and travel one at a time.
+
+    Args:
+        raw_model (`nn.Module`):
+            The denoising model.
+        plugin (`DiffusionModelPlugin` or `None`):
+            The plugin claiming the model.
+        model_name (`str`):
+            The pipeline name, for the error when nothing describes the blocks.
+        target_device (`torch.device`):
+            Where the work happens.
+        offload_layers (`bool`):
+            Whether the blocks are streamed rather than resident.
+
+    Returns:
+        `tuple[ModuleResidency, list[nn.Module]]`:
+            The residency the passes travel under, and the blocks it streams.
+    """
+    residency = ModuleResidency(target_device, enabled=offload_layers)
+    if not offload_layers:
+        raw_model.to(target_device)
+        return residency, []
+    blocks = declared_transformer_blocks(raw_model, plugin)
+    if not blocks:
+        raise RuntimeError(
+            f"quant.calib.offload_layers is set but no plugin describes the blocks of {model_name}; "
+            "without them there is nothing to stream and the model would run on the host"
+        )
+    move_module(raw_model, "cpu")
+    block_ids = {id(block) for block in blocks}
+    for child in raw_model.children():
+        # A child that contains a block is the stack itself, and is left on the host with them.
+        if id(child) not in block_ids and not any(id(inner) in block_ids for inner in child.modules()):
+            move_module(child, target_device)
+    return residency, blocks
 
 
 def prune_configured_graph_transform_sources(
@@ -403,21 +508,11 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
     plugin = model_plugin_registry.maybe_get(config.pipeline.name)
-    automatic_graph_spec = (
-        plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
-    )
-    use_graph_transform = bool(
-        config.graph_spec
-        or config.refresh_graph_spec
-        or automatic_graph_spec
-    )
+    automatic_graph_spec = plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
+    use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec or automatic_graph_spec)
     target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
-    preferred_build_device = plugin.build_device(config.pipeline) if plugin is not None else target_device
-    build_device = (
-        preferred_build_device
-        if torch.device(preferred_build_device).type == "cpu"
-        else target_device
-    )
+    offload_layers = bool(config.quant.calib.offload_layers)
+    build_device = _build_device(plugin, config, target_device, offload_layers=offload_layers)
     deferred_pipeline_move = torch.device(build_device).type == "cpu" and target_device.type != "cpu"
     pipeline = config.pipeline.build(device=build_device, apply_patches=not use_graph_transform)
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
@@ -425,16 +520,26 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             raw_model = plugin.extract_model(pipeline)
         else:
             raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
-        raw_model.to(target_device)
-        graph_spec = apply_configured_graph_transforms(
+        residency, streamed_blocks = _place_denoiser(
             raw_model,
-            config,
-            automatic=bool(automatic_graph_spec),
-            automatic_spec_path=automatic_graph_spec,
+            plugin,
+            model_name=config.pipeline.name,
+            target_device=target_device,
+            offload_layers=offload_layers,
         )
+        # The probe runs the model, so the blocks are streamed for it too; without this the
+        # one pass that has to see the whole model would put the whole model on the device.
+        with residency.streaming(streamed_blocks):
+            graph_spec = apply_configured_graph_transforms(
+                raw_model,
+                config,
+                automatic=bool(automatic_graph_spec),
+                automatic_spec_path=automatic_graph_spec,
+            )
         model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
         if graph_spec is not None:
-            prune_configured_graph_transform_sources(raw_model, graph_spec, config)
+            with residency.streaming(streamed_blocks):
+                prune_configured_graph_transform_sources(raw_model, graph_spec, config)
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -523,9 +628,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
 
 if __name__ == "__main__":
     parser = DiffusionPtqRunConfig.get_parser()
-    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(
-        expand_selector_args(sys.argv[1:])
-    )
+    config, _, unused_cfgs, unused_args, unknown_args = parser.parse_known_args(expand_selector_args(sys.argv[1:]))
     assert isinstance(config, DiffusionPtqRunConfig)
     if len(unused_cfgs) > 0:
         tools.logging.warning(f"Unused configurations: {unused_cfgs}")

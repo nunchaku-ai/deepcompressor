@@ -59,12 +59,19 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
             Path to the dataset directory.
         num_workers (`int`):
             Number of workers for data loading.
+        offload_layers (`bool`):
+            Whether to keep the model on the host and bring one layer at a time to the device.
+            Calibration replays a block on what the block before it produced and quantizes it
+            from its own cached input, so only the layer being worked on has to be resident.
+            Off by default: it costs a transfer per layer per pass, which is worth paying only
+            when the model would otherwise not fit.
     """
 
     path: str
     num_workers: int = 8
     smooth_num_samples: int = -1
     sample_sharding: bool = False
+    offload_layers: bool = False
     element_batch_size: int = -1
     element_size: int = -1
     sample_size: int = -1
@@ -133,9 +140,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         return {k: v for k, v in tensors.items() if v is not None and not isinstance(v, _MISSING_TYPE)}
 
     @staticmethod
-    def _resolve_deferred_channels(
-        tensors: dict[int | str, torch.Tensor], cache: TensorsCache
-    ) -> None:
+    def _resolve_deferred_channels(tensors: dict[int | str, torch.Tensor], cache: TensorsCache) -> None:
         """Settle the layout of the named streams whose plugin left it to the first tensor.
 
         The same stream reaches attention as a sequence in one model and as an image in another,
@@ -150,9 +155,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
                 continue
             channels_dim = 1 if tensor.dim() == 4 else -1
             tensor_cache.channels_dim = channels_dim
-            tensor_cache.reshape = (
-                LinearReshapeFn() if channels_dim == -1 else AttentionInputReshapeFn(channels_dim)
-            )
+            tensor_cache.reshape = LinearReshapeFn() if channels_dim == -1 else AttentionInputReshapeFn(channels_dim)
 
     def apply(
         self,
@@ -162,9 +165,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         cache: TensorsCache,
     ) -> None:
         filtered = self._filter_none_tensors(tensors)
-        filtered_cache = TensorsCache(OrderedDict(
-            (k, v) for k, v in cache.tensors.items() if k in filtered
-        ))
+        filtered_cache = TensorsCache(OrderedDict((k, v) for k, v in cache.tensors.items() if k in filtered))
         return super().apply(name, module, filtered, filtered_cache)
 
     def info(
@@ -176,9 +177,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
     ) -> None:
         self._resolve_deferred_channels(tensors, cache)
         filtered = self._filter_none_tensors(tensors)
-        filtered_cache = TensorsCache(OrderedDict(
-            (k, v) for k, v in cache.tensors.items() if k in filtered
-        ))
+        filtered_cache = TensorsCache(OrderedDict((k, v) for k, v in cache.tensors.items() if k in filtered))
         return super().info(name, module, filtered, filtered_cache)
 
 
@@ -291,9 +290,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         return cls._detached(value) if save_all else MISSING
 
     @staticmethod
-    def _take_argument(
-        args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any], name: str, index: int
-    ) -> tp.Any:
+    def _take_argument(args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any], name: str, index: int) -> tp.Any:
         if name in kwargs:
             return kwargs.pop(name)
         return args[index] if len(args) > index else None

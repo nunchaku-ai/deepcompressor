@@ -41,11 +41,14 @@ class _StubLoader:
         yield "block", (model, _make_layer_cache(shard), self.layer_kwargs)
 
 
-def _make_config(loader: _StubLoader, *, sample_sharding: bool) -> types.SimpleNamespace:
+def _make_config(
+    loader: _StubLoader, *, sample_sharding: bool, offload_layers: bool = False
+) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         calib=types.SimpleNamespace(
             build_loader=lambda: loader,
             sample_sharding=sample_sharding,
+            offload_layers=offload_layers,
             num_samples=len(loader.samples),
         )
     )

@@ -13,6 +13,7 @@ import torch.nn as nn
 
 from deepcompressor.app.diffusion.dist import assert_same_dataset_fingerprint
 from deepcompressor.data.cache import IOTensorsCache
+from deepcompressor.nn.residency import ModuleResidency
 from deepcompressor.utils import tools
 from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
 
@@ -25,7 +26,12 @@ from .file_cache import (
     make_file_cache_dir,
 )
 
-__all__ = ["gptq_task_parallel_enabled", "iter_layer_activations", "sample_sharding_enabled"]
+__all__ = [
+    "build_layer_residency",
+    "gptq_task_parallel_enabled",
+    "iter_layer_activations",
+    "sample_sharding_enabled",
+]
 
 _LayerYield = tuple[
     str,
@@ -45,6 +51,26 @@ def _collectives_ready(dist: DistributedRuntime | None) -> bool:
 def sample_sharding_enabled(config: DiffusionQuantConfig, dist: DistributedRuntime | None) -> bool:
     """Report whether calibration samples should be split across ranks."""
     return bool(config.calib.sample_sharding and _collectives_ready(dist))
+
+
+def build_layer_residency(config: DiffusionQuantConfig, dist: DistributedRuntime | None) -> ModuleResidency:
+    """Decide where the layers live between the passes that run them.
+
+    Every calibration pass goes through this module, so building the residency here is what
+    makes one setting cover all of them.
+
+    Args:
+        config (`DiffusionQuantConfig`):
+            The quantization configuration.
+        dist (`DistributedRuntime` or `None`):
+            The distributed runtime, which names this rank's device.
+
+    Returns:
+        `ModuleResidency`:
+            A residency that streams layers, or a disabled one that leaves them alone.
+    """
+    dist = dist or get_distributed_runtime(initialize=False)
+    return ModuleResidency(dist.device, enabled=bool(config.calib.offload_layers))
 
 
 def gptq_task_parallel_enabled(config: DiffusionQuantConfig, dist: DistributedRuntime | None) -> bool:
@@ -145,6 +171,7 @@ def iter_layer_activations(
     logger = tools.logging.getLogger(__name__)
     dist = dist or get_distributed_runtime(initialize=False)
     calib_loader = config.calib.build_loader()
+    residency = build_layer_residency(config, dist)
     shard_samples = sample_sharding_enabled(config, dist)
     if not shard_samples:
         yield from calib_loader.iter_layer_activations(
@@ -153,6 +180,7 @@ def iter_layer_activations(
             needs_outputs_fn=needs_outputs_fn,
             skip_pre_modules=skip_pre_modules,
             skip_post_modules=skip_post_modules,
+            residency=residency,
         )
         return
 
@@ -175,6 +203,7 @@ def iter_layer_activations(
                 needs_outputs_fn=needs_outputs_fn,
                 skip_pre_modules=skip_pre_modules,
                 skip_post_modules=skip_post_modules,
+                residency=residency,
                 sample_rank=dist.rank,
                 sample_world_size=dist.world_size,
             )
