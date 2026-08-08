@@ -380,9 +380,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return []
         return [norms[self.idx]]
 
-    def shared_eval_target(
-        self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]
-    ) -> EvalPlan | None:
+    def shared_eval_target(self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]) -> EvalPlan | None:
         """Return what to replay when one scale covers several of my inputs.
 
         A scale divided out of the values reaches every output projection, so the search that
@@ -392,9 +390,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return None
         from ..quant.utils import wrap_joint_attn
 
-        return EvalPlan(
-            wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
-        )
+        return EvalPlan(wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self)
 
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
@@ -455,9 +451,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("attention") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = (
             owner_plugin.attention_layout(module, parent=parent)
             if owner_plugin is not None
@@ -738,9 +732,7 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("feed_forward") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = (
             owner_plugin.feed_forward_layout(module)
             if owner_plugin is not None
@@ -929,9 +921,7 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         owner_plugin = model_plugin_registry.find_block(module)
         plugin_factory = owner_plugin.struct_factory("transformer_block") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = owner_plugin.transformer_block_layout(module) if owner_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"No transformer block layout is available for module type: {type(module)}")
@@ -1843,6 +1833,8 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     proj_in: None = field(init=False, repr=False, default=None)
     norm_out: nn.LayerNorm | AdaLayerNormContinuous | None
     proj_out: nn.Linear
+    extra_modules: tuple[tp.Any, ...] = ()
+    """Weights outside the blocks that the fixed slots have no room for, named by the plugin."""
     # endregion
     # region relative names
     input_embed_rname: str
@@ -1876,7 +1868,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     def __getattr__(self, name: str):
         """Proxy undefined attributes to the underlying module."""
         # Avoid infinite recursion by checking if 'module' exists
-        if name == 'module':
+        if name == "module":
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         # Try to get the attribute from the underlying module
         try:
@@ -1920,6 +1912,23 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
                     getattr(self, f"{fname}_name"),
                     DiffusionModuleStruct(module=module, parent=self, fname=fname, rname=rname, rkey=rkey),
                 )
+        # Whatever the fixed slots above had no room for. A plugin names these; nothing is inferred,
+        # so a model that declares none is built exactly as it was before. They share one field name
+        # and are told apart by index, which is how a struct carries a variable number of children.
+        self.extra_names = [join_name(self.name, extra.rname) for extra in self.extra_modules]
+        for index, extra in enumerate(self.extra_modules):
+            structs = self.post_module_structs if extra.post else self.pre_module_structs
+            structs.setdefault(
+                self.extra_names[index],
+                DiffusionModuleStruct(
+                    module=extra.module,
+                    parent=self,
+                    fname="extra",
+                    rname=extra.rname,
+                    rkey=extra.rkey,
+                    idx=index,
+                ),
+            )
 
     def get_prev_module_keys(self) -> tuple[str, ...]:
         keys = {self.input_embed_key, self.time_embed_key, self.text_embed_key}
@@ -1971,9 +1980,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         model_plugin = model_plugin_registry.find_model(module)
         plugin_factory = model_plugin.struct_factory("model") if model_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(
-                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
-            )
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         layout = model_plugin.dit_model_layout(module) if model_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"Plugin has no DiT struct layout for module type: {type(module)}")
@@ -1998,6 +2005,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
             transformer_blocks=layout.transformer_blocks,
             norm_out=layout.norm_out,
             proj_out=layout.proj_out,
+            extra_modules=tuple(layout.extras),
             input_embed_rname=layout.input_embed_rname,
             time_embed_rname=layout.time_embed_rname,
             text_embed_rname=layout.text_embed_rname,

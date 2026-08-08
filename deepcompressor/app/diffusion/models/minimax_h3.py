@@ -25,6 +25,7 @@ import torch.nn as nn
 from .base import (
     DiffusionModelPlugin,
     DiTModelStructLayout,
+    ExtraModuleLayout,
     TransformerBlockStructLayout,
     model_plugin_registry,
 )
@@ -83,6 +84,12 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
             norm_out_rname="norm_out",
             proj_out=module.proj_out,
             proj_out_rname="proj_out",
+            # Audio enters and leaves through projections of its own. They take the same role keys
+            # as their video counterparts, so the role table treats both modalities alike.
+            extras=(
+                ExtraModuleLayout(module.audio_proj_in, "audio_proj_in", "input_embed"),
+                ExtraModuleLayout(module.audio_proj_out, "audio_proj_out", "output_embed", post=True),
+            ),
         )
 
     def transformer_block_layout(self, module):

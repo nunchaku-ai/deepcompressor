@@ -23,6 +23,7 @@ __all__ = [
     "DiffusionModelPlugin",
     "ModelPluginRegistry",
     "DiTModelStructLayout",
+    "ExtraModuleLayout",
     "FeedForwardStructLayout",
     "TransformerBlockStructLayout",
     "import_plugin",
@@ -78,6 +79,29 @@ class AttentionStructLayout:
 
 
 @dataclass(frozen=True)
+class ExtraModuleLayout:
+    """A weight outside the blocks that the fixed slots below have no room for.
+
+    There is one input-embed slot and one output-embed slot, which is enough for a model with one
+    thing coming in and one going out. A multimodal model has more: MiniMax-H3 projects video *and*
+    audio, so two of its Linears had nowhere to be named and were quantized by nobody -- not skipped
+    deliberately, just invisible.
+
+    ``rkey`` is an existing role key rather than a new one, so an extra inherits whatever the role
+    table already decided for its kind: an audio projection given ``input_embed`` lands at bf16
+    because ``role:embed`` does, and follows if that ever changes. Extras are declared by the plugin
+    and never guessed, so nothing appears in a struct that the model's own description did not put
+    there.
+    """
+
+    module: nn.Module
+    rname: str
+    rkey: str
+    post: bool = False
+    """Whether it runs after the blocks rather than before."""
+
+
+@dataclass(frozen=True)
 class DiTModelStructLayout:
     input_embed: nn.Module
     input_embed_rname: str
@@ -95,6 +119,7 @@ class DiTModelStructLayout:
     text_norm_rname: str = ""
     single_transformer_blocks: nn.ModuleList | None = None
     single_transformer_blocks_rname: str = ""
+    extras: tuple[ExtraModuleLayout, ...] = ()
 
 
 @dataclass(frozen=True)
