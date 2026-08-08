@@ -380,7 +380,9 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return []
         return [norms[self.idx]]
 
-    def shared_eval_target(self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]) -> EvalPlan | None:
+    def shared_eval_target(
+        self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]
+    ) -> EvalPlan | None:
         """Return what to replay when one scale covers several of my inputs.
 
         A scale divided out of the values reaches every output projection, so the search that
@@ -390,7 +392,9 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             return None
         from ..quant.utils import wrap_joint_attn
 
-        return EvalPlan(wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self)
+        return EvalPlan(
+            wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self
+        )
 
     def eval_target(
         self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
@@ -451,7 +455,9 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("attention") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+            return plugin_factory(
+                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
+            )
         layout = (
             owner_plugin.attention_layout(module, parent=parent)
             if owner_plugin is not None
@@ -521,6 +527,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             with_qk_norm=with_qk_norm,
             with_rope=layout.with_rope,
             linear_attn=layout.linear_attn,
+            fused_qkv=natively_fused,
         )
         extra_fields = dict(layout.extra_fields)
         struct_cls = layout.struct_cls
@@ -731,7 +738,9 @@ class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
         owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
         plugin_factory = owner_plugin.struct_factory("feed_forward") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+            return plugin_factory(
+                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
+            )
         layout = (
             owner_plugin.feed_forward_layout(module)
             if owner_plugin is not None
@@ -920,7 +929,9 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         owner_plugin = model_plugin_registry.find_block(module)
         plugin_factory = owner_plugin.struct_factory("transformer_block") if owner_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+            return plugin_factory(
+                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
+            )
         layout = owner_plugin.transformer_block_layout(module) if owner_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"No transformer block layout is available for module type: {type(module)}")
@@ -1865,7 +1876,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     def __getattr__(self, name: str):
         """Proxy undefined attributes to the underlying module."""
         # Avoid infinite recursion by checking if 'module' exists
-        if name == "module":
+        if name == 'module':
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         # Try to get the attribute from the underlying module
         try:
@@ -1960,7 +1971,9 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         model_plugin = model_plugin_registry.find_model(module)
         plugin_factory = model_plugin.struct_factory("model") if model_plugin is not None else None
         if plugin_factory is not None:
-            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+            return plugin_factory(
+                module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs
+            )
         layout = model_plugin.dit_model_layout(module) if model_plugin is not None else None
         if layout is None:
             raise NotImplementedError(f"Plugin has no DiT struct layout for module type: {type(module)}")

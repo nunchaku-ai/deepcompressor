@@ -55,11 +55,25 @@ class AttentionConfigStruct:
     with_qk_norm: bool = False
     with_rope: bool = True
     linear_attn: bool = False
+    fused_qkv: bool = False
+    """Whether the model ships q, k and v as one projection rather than three.
+
+    Not the same thing as a ``fuse_qkv`` transform, which builds the fused Linear out of three the
+    model did ship and can therefore still describe them. When the checkpoint itself holds only the
+    fused weight there are no split projections to describe, and ``q_proj``, ``k_proj`` and
+    ``v_proj`` all refer to the one Linear -- so it is that Linear's width the shape checks have to
+    expect.
+    """
 
     @property
     def head_size(self) -> int:
         """Get the head size."""
         return self.num_query_channels // self.num_query_heads
+
+    @property
+    def num_qkv_channels(self) -> int:
+        """How wide one projection is: the fused width when fused, else the per-role width."""
+        return self.num_query_channels + 2 * self.num_key_value_channels
 
     @property
     def num_key_value_groups(self) -> int:
@@ -341,23 +355,28 @@ class AttentionStruct(BaseModuleStruct):
         self.k_key = join_name(self.key, self.k_rkey, sep="_")
         self.v_key = join_name(self.key, self.v_rkey, sep="_")
         # region assertions
+        # When the model ships q, k and v as one projection, all three names refer to that Linear
+        # and it is its full width the checks have to expect -- the same shape the feed-forward
+        # checks already allow for a fused GLU below.
+        query_out = self.config.num_qkv_channels if self.config.fused_qkv else self.config.num_query_channels
+        kv_out = self.config.num_qkv_channels if self.config.fused_qkv else self.config.num_key_value_channels
         if self.q_proj is not None:
             assert self.q_proj.weight.shape[1] == self.config.num_channels
-            assert self.q_proj.weight.shape[0] == self.config.num_query_channels
+            assert self.q_proj.weight.shape[0] == query_out
         if self.add_q_proj is not None:
             assert self.add_q_proj.weight.shape[1] == self.config.num_add_channels
-            assert self.add_q_proj.weight.shape[0] == self.config.num_query_channels
+            assert self.add_q_proj.weight.shape[0] == query_out
         if self.k_proj is not None:
             assert self.k_proj.weight.shape[1] == self.config.num_channels
-            assert self.k_proj.weight.shape[0] == self.config.num_key_value_channels
+            assert self.k_proj.weight.shape[0] == kv_out
         if self.add_k_proj is not None:
-            assert self.add_k_proj.weight.shape[0] == self.config.num_key_value_channels
+            assert self.add_k_proj.weight.shape[0] == kv_out
             assert self.add_k_proj.weight.shape[1] == self.config.num_add_channels
         if self.v_proj is not None:
             assert self.v_proj.weight.shape[1] == self.config.num_channels
-            assert self.v_proj.weight.shape[0] == self.config.num_key_value_channels
+            assert self.v_proj.weight.shape[0] == kv_out
         if self.add_v_proj is not None:
-            assert self.add_v_proj.weight.shape[0] == self.config.num_key_value_channels
+            assert self.add_v_proj.weight.shape[0] == kv_out
             assert self.add_v_proj.weight.shape[1] == self.config.num_add_channels
         if self.o_proj is not None:
             assert self.o_proj.weight.shape[1] == self.config.num_query_channels
