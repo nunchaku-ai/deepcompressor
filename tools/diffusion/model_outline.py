@@ -154,6 +154,10 @@ def build_tree(
         "outputs": list(entry.outputs) if entry else [],
         "called": entry is not None,
         "container": isinstance(module, (nn.ModuleList, nn.ModuleDict)),
+        # Only Linear and Conv carry a weight, so they are the only modules quantization touches at
+        # all. Everything else in a block — the norms, the activations, every operator — is there to
+        # explain the wiring and is not a thing a scale can be attached to.
+        "weighted": isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)),
         "quant": notes.info(path, base) if notes else None,
         "children": [
             build_tree(child, f"{path}.{name}" if path else name, facts, notes, base)
@@ -376,6 +380,8 @@ def build_flow(
         """
         return op_name(operator.op) in dissolved and bool(operator.inputs) and len(operator.outputs) == 1
 
+    scope_prefix = f"{scope}." if scope else ""
+
     aliases = _Aliases()
     for operator in trace.operators:
         if dissolves(operator):
@@ -403,7 +409,7 @@ def build_flow(
             leaf["desc"],
             call.inputs,
             call.outputs,
-            {"quant": leaf.get("quant")},
+            {"quant": leaf.get("quant"), "weighted": bool(leaf.get("weighted"))},
         )
 
     for operator in trace.operators:
@@ -412,7 +418,14 @@ def build_flow(
             continue
         if not operator.outputs:
             continue
-        add_node(operator.id, label, "op", label, operator.inputs, operator.outputs)
+        # The scope is the module the operator ran in, and without it every chain looks alike. A
+        # boogu double-stream block runs six modulations side by side, each a `chunk` feeding an
+        # `add`, a `tanh` and a `mul`; drawn as bare op names they are two dozen interchangeable
+        # boxes. Named by scope, each one says which modulation it belongs to.
+        op_scope = operator.scope
+        if scope_prefix and op_scope.startswith(scope_prefix):
+            op_scope = op_scope[len(scope_prefix) :]
+        add_node(operator.id, label, "op", op_scope or label, operator.inputs, operator.outputs, {"scope": op_scope})
 
     # Whatever the scope reads without producing is a port into it, and likewise on the way out.
     boundary = next((call for call in trace.modules if call.path == scope and not call.call_index), None)
@@ -613,7 +626,7 @@ def build_payload(
     }
 
 
-def load_tiny() -> tuple[nn.Module, tuple, dict, GraphTransformSpec | None]:
+def load_tiny() -> tuple[nn.Module, tuple, dict, GraphTransformSpec | None, tp.Any]:
     from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
 
     model = Flux2Transformer2DModel(
@@ -635,19 +648,28 @@ def load_tiny() -> tuple[nn.Module, tuple, dict, GraphTransformSpec | None]:
         "guidance": torch.tensor([4.0]),
         "return_dict": False,
     }
-    return model, (), kwargs, None
+    return model, (), kwargs, None, None
 
 
 def load_real(
     configs: list[str], device: str, spec_path: str | None, sample_path: str | None
-) -> tuple[nn.Module, tuple, dict, GraphTransformSpec]:
+) -> tuple[nn.Module, tuple, dict, GraphTransformSpec | None, tp.Any]:
     from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
     from deepcompressor.app.diffusion.models import model_plugin_registry
 
     config, _ = DiffusionPtqRunConfig.get_parser().parse_args(configs)
     name = config.pipeline.name
-    spec = GraphTransformSpec.load(spec_path or os.path.join("configs", "graph", f"{name}.graph.yaml"))
-    sample_path = sample_path or spec.probe.get("sample") or config.quant.calib.get_sample_path()
+    # Most models have no spec yet, and those are exactly the ones worth looking at. Without one the
+    # caller falls back to the plugin's own patch functions, which gives the shapes and the groups
+    # but no provenance: there is nothing on disk that says which transform produced what. A spec
+    # named explicitly on the command line still has to exist.
+    default_spec = os.path.join("configs", "graph", f"{name}.graph.yaml")
+    if spec_path is None and not os.path.isfile(default_spec):
+        print(f"note: no graph spec at {default_spec}; patching with the plugin's own functions instead")
+        spec = None
+    else:
+        spec = GraphTransformSpec.load(spec_path or default_spec)
+    sample_path = sample_path or (spec.probe.get("sample") if spec else None) or config.quant.calib.get_sample_path()
     if not os.path.isfile(sample_path):
         raise FileNotFoundError(f"Calibration sample not found: {sample_path}")
     sample = torch.load(sample_path, map_location=device, weights_only=False)
@@ -658,7 +680,16 @@ def load_real(
         if plugin is not None
         else (pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer)
     )
-    return model, tuple(sample.get("input_args", ())), dict(sample.get("input_kwargs", {})), spec
+    # The quant config comes back too: a model whose configuration writes its own `layers` rules —
+    # boogu turns the modulation and the norms down to bf16 — gets different tiers from the built-in
+    # role table, and reporting the built-in ones would make the outline disagree with the run.
+    return (
+        model,
+        tuple(sample.get("input_args", ())),
+        dict(sample.get("input_kwargs", {})),
+        spec,
+        config.quant,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -673,9 +704,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.configs:
-        model, call_args, call_kwargs, spec = load_real(args.configs, args.device, args.spec, args.sample)
+        model, call_args, call_kwargs, spec, quant_config = load_real(args.configs, args.device, args.spec, args.sample)
     else:
-        model, call_args, call_kwargs, spec = load_tiny()
+        model, call_args, call_kwargs, spec, quant_config = load_tiny()
 
     before_trace = probe_module(model, *call_args, **call_kwargs)
     before = shape_table(before_trace)
@@ -710,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
     if spec is not None:
         prune_graph_transform_sources(model, spec)
 
-    notes = Annotations(merge_annotations(provenance, quantization_facts(struct)))
+    notes = Annotations(merge_annotations(provenance, quantization_facts(struct, quant_config=quant_config)))
     if args.json:
         after_tree = build_tree(model, "", after, notes)
         payload = build_payload(model, struct, before_tree, after_tree, before, after, before_trace, after_trace)

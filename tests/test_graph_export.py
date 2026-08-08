@@ -127,6 +127,38 @@ class TestTransformProvenance(unittest.TestCase):
         self.assertIn("one smoothing scale serves them all", by_kind["split_output"])
         self.assertIn("a scale of its own", by_kind["split_input"])
 
+    def test_a_swiglu_fusion_lands_on_a_path_that_was_also_a_source(self) -> None:
+        # `FusedSwiGLUFeedForward` holds the concatenated projection at its own `linear_1`, which for
+        # a Lumina-style block is the name of one of the projections it absorbed. That one survives
+        # as the absorber and must not also be told it was absorbed.
+        spec = GraphTransformSpec(
+            model="lumina",
+            graph_fingerprint="",
+            transforms=(
+                GraphTransform(
+                    kind="fuse_swiglu",
+                    target="blocks.0.feed_forward",
+                    sources=("blocks.0.feed_forward.linear_1", "blocks.0.feed_forward.linear_3"),
+                ),
+            ),
+        )
+        provenance = transform_provenance(spec)
+        absorber = provenance["blocks.0.feed_forward.linear_1"]
+        self.assertEqual(
+            absorber["fused_from"],
+            ["blocks.0.feed_forward.linear_1", "blocks.0.feed_forward.linear_3"],
+        )
+        self.assertNotIn("fused_into", absorber)
+        # The one that really does disappear points at the weight, not at the wrapping module.
+        gone = provenance["blocks.0.feed_forward.linear_3"]
+        self.assertEqual(gone["fused_into"], "blocks.0.feed_forward.linear_1")
+        self.assertEqual(provenance["blocks.0.feed_forward"]["replaced_by"], ["blocks.0.feed_forward.linear_1"])
+
+    def test_a_qkv_fusion_still_lands_on_its_own_target(self) -> None:
+        provenance = transform_provenance(_spec())
+        self.assertNotIn("replaced_by", provenance["blocks.0.attn.to_qkv"])
+        self.assertEqual(provenance["blocks.0.attn.to_q"]["fused_into"], "blocks.0.attn.to_qkv")
+
     def test_a_skipped_transform_keeps_its_reason(self) -> None:
         provenance = transform_provenance(_spec())
         self.assertEqual(provenance["blocks.0.proj_out"]["transform_skip_reason"], "no gate")

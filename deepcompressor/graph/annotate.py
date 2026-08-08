@@ -48,6 +48,20 @@ def _introduced_paths(transform: GraphTransform) -> tuple[str, ...]:
     return ()
 
 
+def fusion_destination(transform: GraphTransform) -> str:
+    """The path the fused weight actually ends up at.
+
+    ``fuse_qkv`` puts it at the transform's own target, a name that did not exist before. Not so for
+    ``fuse_swiglu``: its target is the feed-forward module, which is replaced by a
+    ``FusedSwiGLUFeedForward`` holding the concatenated projection at its ``linear_1``. For a
+    Lumina-style block that path is also one of the sources, so the absorber and one of the absorbed
+    share a name, and only one of the two notes belongs on it.
+    """
+    if transform.kind == "fuse_swiglu":
+        return f"{transform.target}.linear_1"
+    return transform.target
+
+
 def transform_effect(transform: GraphTransform) -> str:
     """What this transform does to a scale, in one sentence."""
     fusion = transform.kind.startswith("fuse")
@@ -73,9 +87,15 @@ def transform_provenance(spec: GraphTransformSpec) -> Annotations:
         effect = transform_effect(transform)
         note(transform.target, transform=transform.kind, transform_effect=effect)
         if fusion:
-            note(transform.target, fused_from=list(transform.sources))
+            destination = fusion_destination(transform)
+            note(destination, transform=transform.kind, transform_effect=effect, fused_from=list(transform.sources))
+            if destination != transform.target:
+                note(transform.target, replaced_by=[destination])
             for source in transform.sources:
-                note(source, transform=transform.kind, transform_effect=effect, fused_into=transform.target)
+                # The absorber keeps `fused_from` and must not also claim to have been absorbed.
+                if source == destination:
+                    continue
+                note(source, transform=transform.kind, transform_effect=effect, fused_into=destination)
         elif introduced:
             note(transform.target, replaced_by=list(introduced))
             for path in introduced:

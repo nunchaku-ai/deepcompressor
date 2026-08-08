@@ -15,7 +15,11 @@
         --accent: #58a6ff;
         --w4a4: #f85149;
         --w4a16: #d29922;
-        --bf16: #6e7681;
+        /* bf16 needs a hue of its own. Grey is what a node with no tier at all is drawn in, so
+           painting "deliberately kept in high precision" the same grey made it indistinguishable
+           from "not a thing a scale attaches to" and from "no decision was resolved for this". */
+        --bf16: #39c5cf;
+        --untiered: #6e7681;
         --added: #3fb950;
         --removed: #f85149;
         --retyped: #d29922;
@@ -111,6 +115,9 @@
       .tw { width: 12px; color: var(--dim); flex: none; }
       .nm { color: var(--text); }
       .ty { color: var(--dim); }
+      /* Same distinction as the graph's fill: a weight-bearing layer is the only thing a scale can
+         attach to, so it is the only class name that is not dimmed. */
+      .ty.layer { color: #a371f7; }
       .sh { color: #7ee787; font-size: 12px; }
       .kids { margin-left: 14px; border-left: 1px solid #21262d; padding-left: 4px; }
       .hide { display: none; }
@@ -182,16 +189,22 @@
       <div class="seg"><button id="toggle-detail">Hide detail</button></div>
       <div class="legend">
         <span id="glegend" hidden>
-          border = tier · fill =
-          <span class="chip" style="background: #10261a; border-color: #3fb950"></span>new
-          <span class="chip" style="background: #2b2413; border-color: #d29922"></span>retyped
+          <span class="chip" style="background: #2b2140; border-color: #6e7681"></span>linear/conv
+          <span class="chip" style="background: #191d24; border-color: #3d444d"></span>op
+          · dashed = replaced · border:
+          <span class="chip" style="background: #2b2140; border-color: #f85149"></span>w4a4
+          <span class="chip" style="background: #2b2140; border-color: #d29922"></span>w4a16
+          <span class="chip" style="background: #2b2140; border-color: #39c5cf"></span>bf16
+          <span class="chip" style="background: #2b2140; border-color: #6e7681"></span>no tier
         </span>
         <span class="origin" title="fused: several projections became one, quantized as one weight">⊕ fused</span>
         <span class="origin" title="carved: one Linear became several, each with a scale of its own">⊘ carved</span>
         <span class="share" title="the members read one input tensor, so one smoothing scale serves all of them">⇠ one scale</span>
-        <span><span class="badge b-w4a4">w4a4</span></span>
-        <span><span class="badge b-w4a16">w4a16</span></span>
-        <span><span class="badge b-bf16">bf16</span></span>
+        <span id="tlegend">
+          <span class="badge b-w4a4">w4a4</span>
+          <span class="badge b-w4a16">w4a16</span>
+          <span class="badge b-bf16">bf16</span>
+        </span>
       </div>
     </header>
     <main>
@@ -285,7 +298,7 @@
         row.appendChild(name);
 
         const type = document.createElement("span");
-        type.className = "ty";
+        type.className = node.weighted ? "ty layer" : "ty";
         type.textContent = node.desc === node.type ? node.type : node.desc;
         row.appendChild(type);
 
@@ -464,7 +477,9 @@
           const buckets = new Map();
           const order = [];
           row.forEach((node) => {
-            const key = scaleRoot(node) || (node.quant && node.quant.group) || node.id;
+            // Ops fall back to the module they ran in, so the six modulation chains of a
+            // double-stream block sit in six runs rather than interleaved across the row.
+            const key = scaleRoot(node) || (node.quant && node.quant.group) || node.scope || node.id;
             if (!buckets.has(key)) {
               buckets.set(key, []);
               order.push(key);
@@ -509,14 +524,25 @@
         };
       }
 
+      // Three orthogonal channels, so none of them has to share a colour with another: the fill says
+      // what kind of thing the node is, the border colour says which tier quantizes it, and the
+      // border dash says what the replace did to it.
+      //
+      // `layer` is the one that matters. Only Linear and Conv carry a weight, so they are the only
+      // boxes a scale can attach to; of the 113 nodes in a boogu double-stream block, 67 are
+      // operators quantization never looks at. Those are drawn to recede.
       const FILL = {
         input: ["#1f2d3d", "#58a6ff"],
         output: ["#1f2d3d", "#58a6ff"],
-        op: ["#21262d", "#484f58"],
+        op: ["#191d24", "#3d444d"],
         module: ["#1b2430", "#6e7681"],
+        // Purple is the fill, so it says "a scale can attach here". The border stays neutral until a
+        // tier resolves it, which makes a weight layer that no rule decided on stand out as the one
+        // grey-bordered purple box rather than hiding behind a colour that looks deliberate.
+        layer: ["#2b2140", "#6e7681"],
       };
-      const TIER_STROKE = { w4a4: "#f85149", w4a16: "#d29922", bf16: "#6e7681" };
-      const MARK_FILL = { added: "#10261a", retyped: "#2b2413", removed: "#2b1616" };
+      const MARK_DASH = { added: "5 2", retyped: "2 2", removed: "1 3" };
+      const TIER_STROKE = { w4a4: "#f85149", w4a16: "#d29922", bf16: "#39c5cf" };
 
       function renderGraph(flow, base, marks) {
         const svgns = "http://www.w3.org/2000/svg";
@@ -634,16 +660,15 @@
           group.setAttribute("class", "gnode" + (selected === node.id ? " sel" : ""));
           group.setAttribute("transform", `translate(${node.x},${node.y})`);
           const rect = document.createElementNS(svgns, "rect");
-          const [fill, stroke] = FILL[node.kind] || FILL.module;
+          const [fill, stroke] = FILL[node.weighted ? "layer" : node.kind] || FILL.module;
           const mark = marks && marks.get(node.id);
           rect.setAttribute("width", node.w);
           rect.setAttribute("height", NODE_H);
           rect.setAttribute("rx", node.kind === "op" ? 14 : 4);
-          // The border always carries the quantization tier and the fill always carries what the
-          // replace did, so neither can hide the other.
-          rect.setAttribute("fill", MARK_FILL[mark] || fill);
+          rect.setAttribute("fill", fill);
           rect.setAttribute("stroke", (node.quant && TIER_STROKE[node.quant.tier]) || stroke);
           rect.setAttribute("stroke-width", node.quant && node.quant.tier ? 2.2 : 1.2);
+          if (mark) rect.setAttribute("stroke-dasharray", MARK_DASH[mark] || "2 2");
           group.appendChild(rect);
           // A module a transform put here, or took away, is marked in the corner: on the page it is
           // indistinguishable from one the model ships, and that is the mistake worth preventing.
@@ -769,7 +794,10 @@
 
         document.getElementById("levels").hidden = mode !== "graph";
         document.getElementById("shapes").hidden = mode !== "graph";
+        // The graph carries the tier on the border, the tree on a filled badge. Showing both keys at
+        // once would say the same three colours mean two different things.
         document.getElementById("glegend").hidden = mode !== "graph";
+        document.getElementById("tlegend").hidden = mode === "graph";
         document.getElementById("filter").disabled = mode === "graph";
         document.querySelectorAll("#nav button").forEach((link) => {
           link.classList.toggle("on", link.dataset.id === view);
