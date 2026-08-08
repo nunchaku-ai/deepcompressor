@@ -11,7 +11,7 @@ from tqdm import tqdm
 from deepcompressor.app.diffusion.dist import greedy_task_assignments
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.data.zero import ZeroPointDomain
-from deepcompressor.nn.patch.lowrank import LowRankBranch
+from deepcompressor.nn.patch.lowrank import FINAL_QUALITY, LowRankBranch
 from deepcompressor.utils import tools
 from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
 
@@ -165,6 +165,9 @@ def _apply_quantized_weight(
             out_features=module.weight.shape[0],
             rank=config.wgts.low_rank.rank,
             weight=module.weight.data - qweight,
+            # This branch is installed on the model rather than measured and discarded, so it
+            # is factorised at the quality that ships.
+            quality=FINAL_QUALITY,
         ).as_hook().register(module)
     module.weight.data = qweight
 

@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from ..data.common import TensorType
-from ..nn.patch.lowrank import LowRankBranch
+from ..nn.patch.lowrank import FINAL_QUALITY, SEARCH_QUALITY, LowRankBranch
 from ..quantizer.processor import Quantizer
 from ..utils import math, tools
 from ..utils.config import KeyEnableConfig
@@ -88,6 +88,10 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
         self.best_error: torch.Tensor = None
         self.error_history: list[tuple[float, float]] = []
         self.early_stopped = False
+        # What the winning branch was factorised from, kept so the one that ships can be
+        # refactorised properly once the search is over.
+        self.candidate_residual: torch.Tensor = None
+        self.best_residual: torch.Tensor = None
         if len(x_wgts) > 1 and not self.config.exclusive:
             self.w = torch.cat([wgt.data for wgt in x_wgts], dim=0)
         else:
@@ -107,12 +111,20 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
         self.ocs: list[int] = [wgt.shape[0] for wgt in x_wgts]
 
     def get_best(self) -> LowRankBranch:
-        """Get the best candidate.
+        """Get the best candidate, factorised properly this time.
+
+        Every candidate the search built was measured and discarded, so each was factorised
+        as cheaply as the ranking allowed. This one is the branch that ships, and its accuracy
+        is the model's, so it is worth redoing at the quality the search could not afford to
+        use throughout -- from the very residual it won on, so the answer is the same
+        factorisation, only better converged.
 
         Returns:
             `LowRankBranch`:
                 The best candidate.
         """
+        if self.best_branch is not None and self.best_residual is not None and self.config.rank > 0:
+            self.best_branch.reset_parameters(self.best_residual, quality=FINAL_QUALITY)
         return self.best_branch
 
     def _ask(self) -> LowRankBranch:
@@ -122,11 +134,13 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
             `LowRankBranch`:
                 The next candidate.
         """
+        self.candidate_residual = self.w - self.qw
         branch = LowRankBranch(
             self.w.shape[1],
             self.w.shape[0],
             rank=self.config.rank,
-            weight=self.w - self.qw,
+            weight=self.candidate_residual,
+            quality=SEARCH_QUALITY,
         )
         self.wgt_idx = 0
         if len(self.hat_ws) > 1:
@@ -167,6 +181,7 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
         if self.best_error is None or error <= self.best_error:
             self.best_error = error
             self.best_branch = self.candidate
+            self.best_residual = self.candidate_residual
         elif self.config.early_stop:
             self.early_stopped = True
         if self.logger.level <= tools.logging.DEBUG:
