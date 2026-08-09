@@ -4,6 +4,8 @@ import os
 import pprint
 import sys
 import traceback
+import typing as tp
+from dataclasses import dataclass
 
 import torch
 from diffusers import DiffusionPipeline
@@ -490,6 +492,89 @@ def ptq(  # noqa: C901
     return model
 
 
+@dataclass
+class PreparedDenoiser:
+    """A denoising model built, placed, and graph-transformed, ready to be quantized or probed."""
+
+    pipeline: tp.Any
+    raw_model: torch.nn.Module
+    model: DiffusionModelStruct
+    residency: ModuleResidency
+    streamed_blocks: list[torch.nn.Module]
+    target_device: torch.device
+    deferred_pipeline_move: bool
+
+
+def prepare_denoiser(config: DiffusionPtqRunConfig, *, dist: DistributedPtqContext) -> PreparedDenoiser:
+    """Build the denoising model exactly as a quantization run does, up to the quantization.
+
+    Several things here are load-bearing and none of them are obvious. Whether the patches are
+    applied at build time depends on whether a graph transform will run, because the transform
+    expects the unpatched graph. The transform is applied inside the streaming context, because
+    it is a whole-model pass and the blocks may live on the host. And the sources a transform
+    subsumed are pruned afterwards, which removes modules.
+
+    Each of those changes which modules exist and what they are called, and the quantization
+    caches are keyed on the configuration rather than on the model, so a caller that prepared the
+    model even slightly differently would load a cache written for a different set of modules and
+    fail somewhere far away. That is why this is one function and not a recipe to follow.
+
+    Args:
+        config (`DiffusionPtqRunConfig`):
+            The run configuration.
+        dist (`DistributedPtqContext`):
+            The distributed context, which decides the device.
+
+    Returns:
+        `PreparedDenoiser`:
+            The model and everything the caller needs to keep alongside it.
+    """
+    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
+    automatic_graph_spec = plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
+    use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec or automatic_graph_spec)
+    target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
+    offload_layers = bool(config.quant.calib.offload_layers)
+    build_device = _build_device(plugin, config, target_device, offload_layers=offload_layers)
+    deferred_pipeline_move = torch.device(build_device).type == "cpu" and target_device.type != "cpu"
+    pipeline = config.pipeline.build(device=build_device, apply_patches=not use_graph_transform)
+    if plugin is not None:
+        raw_model = plugin.extract_model(pipeline)
+    else:
+        raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
+    residency, streamed_blocks = _place_denoiser(
+        raw_model,
+        plugin,
+        model_name=config.pipeline.name,
+        target_device=target_device,
+        offload_layers=offload_layers,
+    )
+    # The transform runs the model, so the blocks are streamed for it too; without this the
+    # one pass that has to see the whole model would put the whole model on the device.
+    with residency.streaming(streamed_blocks):
+        graph_spec = apply_configured_graph_transforms(
+            raw_model,
+            config,
+            automatic=bool(automatic_graph_spec),
+            automatic_spec_path=automatic_graph_spec,
+        )
+    model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
+    if graph_spec is not None:
+        with residency.streaming(streamed_blocks):
+            prune_configured_graph_transform_sources(raw_model, graph_spec, config)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return PreparedDenoiser(
+        pipeline=pipeline,
+        raw_model=raw_model,
+        model=model,
+        residency=residency,
+        streamed_blocks=streamed_blocks,
+        target_device=target_device,
+        deferred_pipeline_move=deferred_pipeline_move,
+    )
+
+
 def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG) -> DiffusionPipeline:
     """Post-training quantization of a diffusion model.
 
@@ -519,42 +604,11 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     logger.info("=== Start Evaluating ===")
     logger.info("* Building diffusion model pipeline")
     tools.logging.Formatter.indent_inc()
-    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
-    automatic_graph_spec = plugin.automatic_graph_spec_path(config.pipeline) if plugin is not None else ""
-    use_graph_transform = bool(config.graph_spec or config.refresh_graph_spec or automatic_graph_spec)
-    target_device = dist.device if dist.is_distributed else torch.device(config.pipeline.device)
-    offload_layers = bool(config.quant.calib.offload_layers)
-    build_device = _build_device(plugin, config, target_device, offload_layers=offload_layers)
-    deferred_pipeline_move = torch.device(build_device).type == "cpu" and target_device.type != "cpu"
-    pipeline = config.pipeline.build(device=build_device, apply_patches=not use_graph_transform)
+    prepared = prepare_denoiser(config, dist=dist)
+    pipeline = prepared.pipeline
+    target_device, deferred_pipeline_move = prepared.target_device, prepared.deferred_pipeline_move
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
-        if plugin is not None:
-            raw_model = plugin.extract_model(pipeline)
-        else:
-            raw_model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
-        residency, streamed_blocks = _place_denoiser(
-            raw_model,
-            plugin,
-            model_name=config.pipeline.name,
-            target_device=target_device,
-            offload_layers=offload_layers,
-        )
-        # The probe runs the model, so the blocks are streamed for it too; without this the
-        # one pass that has to see the whole model would put the whole model on the device.
-        with residency.streaming(streamed_blocks):
-            graph_spec = apply_configured_graph_transforms(
-                raw_model,
-                config,
-                automatic=bool(automatic_graph_spec),
-                automatic_spec_path=automatic_graph_spec,
-            )
-        model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
-        if graph_spec is not None:
-            with residency.streaming(streamed_blocks):
-                prune_configured_graph_transform_sources(raw_model, graph_spec, config)
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        model = prepared.model
         print(model.config)
         tools.logging.Formatter.indent_dec()
         save_dirpath = os.path.join(config.output.running_job_dirpath, "cache")

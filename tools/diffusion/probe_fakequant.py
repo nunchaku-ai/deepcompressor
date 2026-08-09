@@ -33,10 +33,9 @@ import typing as tp
 import torch
 
 from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
-from deepcompressor.app.diffusion.models import model_plugin_registry
-from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
+from deepcompressor.app.diffusion.dist import DistributedPtqContext
 from deepcompressor.app.diffusion.probe import probe_fake_quantization
-from deepcompressor.app.diffusion.ptq import _place_denoiser, apply_configured_graph_transforms, ptq
+from deepcompressor.app.diffusion.ptq import prepare_denoiser, ptq
 from deepcompressor.nn.probe_report import Combination, render_html
 from deepcompressor.utils import tools
 
@@ -44,9 +43,15 @@ THUMBNAIL = 192
 
 
 def _parse_checkpoint(value: str) -> dict[str, str]:
-    """``label=path``, or just a path whose directory name becomes the label."""
-    label, _, path = value.partition("=")
-    if not path:
+    """``label=path``, or just a path whose parent directory names it.
+
+    ``label=`` with nothing after it is a checkpoint quantized live from the configuration rather
+    than loaded, which is how a setting with no saved checkpoint gets into the comparison. It is
+    the presence of the separator that decides, not whether a path came with it -- splitting on
+    emptiness would take ``int4=`` for a path named ``int4=``.
+    """
+    label, separator, path = value.partition("=")
+    if not separator:
         label, path = os.path.basename(os.path.dirname(value.rstrip("/"))) or value, value
     return {"id": label, "label": label, "path": path}
 
@@ -94,24 +99,6 @@ def _describe_samples(loader, dirpath: str, wanted: list[int]) -> list[dict[str,
     return described
 
 
-def _build(config: DiffusionPtqRunConfig, device: torch.device) -> tuple[DiffusionModelStruct, tp.Any, list]:
-    """A full-precision model, placed and graph-transformed exactly as a quantization run does."""
-    plugin = model_plugin_registry.maybe_get(config.pipeline.name)
-    offload = bool(getattr(config.quant.calib, "offload_layers", False))
-    pipeline = config.pipeline.build(device="cpu" if offload else str(device), apply_patches=True)
-    raw_model = plugin.extract_model(pipeline) if plugin is not None else pipeline
-    residency, streamed = _place_denoiser(
-        raw_model,
-        plugin,
-        model_name=config.pipeline.name,
-        target_device=device,
-        offload_layers=offload,
-    )
-    with residency.streaming(streamed):
-        apply_configured_graph_transforms(raw_model, config, automatic=False, automatic_spec_path="")
-    return DiffusionModelStruct.construct(raw_model), residency, streamed
-
-
 def main() -> None:  # noqa: C901 -- a driver, and linear
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("configs", nargs="+", help="the same configs the quantization run was given")
@@ -120,12 +107,14 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     parser.add_argument("--output", default="reports/fakequant-probe.html")
     parser.add_argument("--bins", type=int, default=48)
     parser.add_argument("--detail", type=int, default=24, help="how many modules per combination carry histograms")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    args = parser.parse_args()
+    # Anything this parser does not recognise is handed to the configuration parser, so a run can
+    # be pointed at a different setting the same way a quantization run is -- and, more to the
+    # point, so it can be made to match a cache that was written under different settings.
+    args, overrides = parser.parse_known_args()
 
     logger = tools.logging.getLogger(__name__)
     tools.logging.setup(level=tools.logging.INFO)
-    run_config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs)
+    run_config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs + overrides)
     assert isinstance(run_config, DiffusionPtqRunConfig)
     run_config.skip_eval = run_config.skip_gen = True
 
@@ -133,21 +122,30 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
         {"id": "as configured", "label": "as configured", "path": ""}
     ]
     samples = sorted(set(args.sample)) or [0]
-    device = torch.device(args.device)
+    dist = DistributedPtqContext.create()
     combinations: list[Combination] = []
     described_samples: list[dict[str, tp.Any]] = []
     started = time.perf_counter()
 
     for checkpoint in checkpoints:
         logger.info(f"* Preparing {checkpoint['label']}")
-        model, residency, streamed = _build(run_config, device)
+        # Built by the same function the quantization run builds with, because the caches this
+        # loads are keyed on the configuration rather than on the model: a model prepared even
+        # slightly differently would read a cache written for a different set of modules.
+        prepared = prepare_denoiser(run_config, dist=dist)
         orig_weights: dict[str, torch.Tensor] = {}
         ptq(
-            model,
+            prepared.model,
             run_config.quant,
             cache=run_config.cache,
             load_dirpath=checkpoint["path"],
             save_dirpath="",
+            # A diagnostic reads the cache and never writes it. Whatever a probe computes was
+            # computed to be looked at once, under whatever overrides the command line carried,
+            # and publishing that into the cache a quantization run will later read from would
+            # be a poor trade for the seconds it saves.
+            cache_read_only=True,
+            dist=dist,
             probe_weights=orig_weights,
         )
         if not described_samples:
@@ -157,16 +155,16 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
         for index in samples:
             logger.info(f"* Probing {checkpoint['label']} on sample {index}")
             records = probe_fake_quantization(
-                model,
+                prepared.model,
                 run_config.quant,
                 orig_weights,
                 sample=index,
                 bins=args.bins,
-                residency=residency,
-                streamed_modules=streamed,
+                residency=prepared.residency,
+                streamed_modules=prepared.streamed_blocks,
             )
             combinations.append(Combination(checkpoint["id"], str(index), records))
-        del model, orig_weights
+        del prepared, orig_weights
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
