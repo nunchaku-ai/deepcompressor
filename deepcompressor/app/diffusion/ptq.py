@@ -224,6 +224,7 @@ def ptq(  # noqa: C901
     save_model: bool = False,
     cache_read_only: bool = False,
     dist: DistributedPtqContext | None = None,
+    probe_weights: dict[str, torch.Tensor] | None = None,
 ) -> DiffusionModelStruct:
     """Post-training quantization of a diffusion model.
 
@@ -246,6 +247,12 @@ def ptq(  # noqa: C901
             Whether to use the shared cache only for loading.
         dist (`DistributedPtqContext` or `None`, *optional*, defaults to `None`):
             Shared distributed orchestration context.
+        probe_weights (`dict[str, torch.Tensor]` or `None`, *optional*, defaults to `None`):
+            A dictionary to fill with the weights as they stood just before quantization, for a
+            probe to compare the quantized model against afterwards. Filled after smoothing,
+            because smoothing is exact -- it moves scale between a module and the one before it
+            and the model computes the same function -- so the weight quantizer's own error is
+            the distance from the smoothed weight, not from the one the checkpoint shipped.
 
     Returns:
         `DiffusionModelStruct`:
@@ -360,6 +367,11 @@ def ptq(  # noqa: C901
             orig_state_dict = collect_activation_orig_weights(model, dist=dist)
     else:
         orig_state_dict = None
+    if probe_weights is not None:
+        # Activation calibration releases its snapshot a layer at a time as it finishes with it,
+        # and the probe runs at the end and needs all of it. A second dictionary over the same
+        # tensors costs nothing and is not affected by that release.
+        probe_weights.update(orig_state_dict if orig_state_dict else collect_activation_orig_weights(model, dist=dist))
     # endregion
     if load_model:
         logger.info(f"* Loading model checkpoint from {load_model_path}")
