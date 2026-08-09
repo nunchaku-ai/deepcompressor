@@ -22,9 +22,20 @@ elements, sixteen moved, and the relative Frobenius difference of the whole tens
 """
 
 import os
-import typing as tp
 
 import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    # `rint` rounds halves to even, which is what `Tensor.round` does; `round` would send them
+    # away from zero and disagree with the path this replaces on every tie.
+    from triton.language.extra.libdevice import rint
+
+    HAS_TRITON = True
+except Exception:  # noqa: BLE001 - any failure to import means the kernel is simply not there
+    HAS_TRITON = False
 
 __all__ = ["fused_round_to_grid", "is_fusion_available"]
 
@@ -38,27 +49,10 @@ over rather than the kernel being wrong.
 
 BLOCK = 1024
 
-_kernel: tp.Any = None
-_unavailable = False
-
-
-def _load() -> bool:
-    """Build the kernel, once, and report whether it is there to be used."""
-    global _kernel, _unavailable
-    if _kernel is not None:
-        return True
-    if _unavailable:
-        return False
-    try:
-        import triton
-        import triton.language as tl
-        from triton.language.extra.libdevice import rint
-    except Exception:
-        _unavailable = True
-        return False
+if HAS_TRITON:
 
     @triton.jit
-    def round_to_grid(
+    def _round_to_grid_kernel(
         x_ptr,
         scale_ptr,
         zero_ptr,
@@ -127,15 +121,12 @@ def _load() -> bool:
         x = tl.minimum(tl.maximum(x, min_value), max_value)
         tl.store(out_ptr + offsets, x, mask=mask)
 
-    _kernel = round_to_grid
-    return True
-
 
 def is_fusion_available() -> bool:
-    """Whether the fused kernel can be built and used."""
+    """Whether the fused kernel is there to be used."""
     if os.environ.get("DEEPCOMPRESSOR_NO_FUSED_QUANT"):
         return False
-    return _load()
+    return HAS_TRITON
 
 
 def _round_to_grid_eagerly(
@@ -206,7 +197,7 @@ def fused_round_to_grid(
     strides = [0] * (MAX_RANK - rank) + list(expanded_scale.stride())
     out = torch.empty_like(tensor, dtype=torch.float32)
     numel = tensor.numel()
-    _kernel[((numel + BLOCK - 1) // BLOCK,)](
+    _round_to_grid_kernel[((numel + BLOCK - 1) // BLOCK,)](
         tensor,
         expanded_scale,
         expanded_zero if expanded_zero is not None else expanded_scale,

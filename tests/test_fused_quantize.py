@@ -149,6 +149,67 @@ class FusionAvailabilityTest(unittest.TestCase):
 
 @unittest.skipUnless(CUDA, "the fusion is only interesting on a device")
 class FusedOnDeviceTest(unittest.TestCase):
+    def test_a_grouped_view_shape_matches_the_separate_operations(self) -> None:
+        """The shape the pipeline actually quantizes through, not a flat two-dimensional one.
+
+        A quantization view shape alternates group counts and group sizes, so it is four or more
+        dimensions deep and the scale is broadcast along the size ones. A kernel that only ever
+        saw a 2-D case would compile once and pass, and then fail the first time a real pass
+        asked it for anything else -- which is exactly what happened.
+        """
+        torch.manual_seed(11)
+        view_shape = torch.Size((4, 8, 3, 16))
+        tensor = torch.randn(view_shape, device="cuda")
+        scale = torch.rand(4, 1, 3, 1, device="cuda") * 0.1 + 0.05
+        dtype = QuantDataType.from_str("sint4")
+        got = rtn_quantize(
+            tensor.clone(),
+            view_shape=view_shape,
+            quant_dtype=dtype,
+            zero_domain=None,
+            scale=scale,
+            zero=torch.zeros(1, device="cuda"),
+        )
+        want = _eager_rtn(
+            tensor.clone(),
+            view_shape=view_shape,
+            quant_dtype=dtype,
+            zero_domain=None,
+            scale=scale,
+            zero=torch.zeros(1, device="cuda"),
+        )
+        self.assertEqual(got.shape, want.shape)
+        differing = (got != want).sum().item()
+        self.assertLess(differing / got.numel(), 1e-3, f"{differing} of {got.numel()} elements moved")
+
+    def test_a_grouped_view_shape_with_a_zero_point_matches(self) -> None:
+        torch.manual_seed(12)
+        view_shape = torch.Size((6, 4, 2, 8))
+        tensor = torch.randn(view_shape, device="cuda")
+        scale = torch.rand(6, 1, 2, 1, device="cuda") * 0.1 + 0.05
+        zero = torch.rand(6, 1, 2, 1, device="cuda")
+        dtype = QuantDataType.from_str("uint4")
+        for domain in (ZeroPointDomain.PreScale, ZeroPointDomain.PostScale):
+            with self.subTest(domain=domain):
+                got = rtn_quantize(
+                    tensor.clone(),
+                    view_shape=view_shape,
+                    quant_dtype=dtype,
+                    zero_domain=domain,
+                    scale=scale,
+                    zero=zero,
+                )
+                want = _eager_rtn(
+                    tensor.clone(),
+                    view_shape=view_shape,
+                    quant_dtype=dtype,
+                    zero_domain=domain,
+                    scale=scale,
+                    zero=zero,
+                )
+                differing = (got != want).sum().item()
+                self.assertLess(differing / got.numel(), 1e-3, f"{differing} elements moved under {domain}")
+
     def test_the_device_result_matches_the_separate_operations(self) -> None:
         torch.manual_seed(9)
         tensor = torch.randn(512, 256, device="cuda")
