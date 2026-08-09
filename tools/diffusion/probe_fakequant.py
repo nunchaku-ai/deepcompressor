@@ -15,6 +15,13 @@ Every checkpoint is measured on every sample and all of it goes into one page, s
 combination is on screen is a dropdown rather than a rerun. A second checkpoint can be put
 beside the first to see which modules a setting actually moved.
 
+Under torchrun the quantization itself is distributed, which is where the time goes and why it
+is worth launching that way. The measurement is not distributed and does not need to be: every
+rank holds a full replica and the probe has no collective in it, so every rank measures the same
+thing. They all do, and only the main process writes -- leaving the other ranks idle instead would
+park them in a collective for the next setting while the main one measures, which is how a run
+dies on a watchdog timeout rather than on anything real.
+
 A checkpoint is rebuilt from the full-precision model rather than patched over the last one.
 Applying a second checkpoint on top of the first would compound its weights onto already
 quantized ones and every number after that would be wrong, and the probe would have no way to
@@ -54,6 +61,14 @@ def _parse_checkpoint(value: str) -> dict[str, str]:
     if not separator:
         label, path = os.path.basename(os.path.dirname(value.rstrip("/"))) or value, value
     return {"id": label, "label": label, "path": path}
+
+
+def _parse_variant(value: str) -> dict[str, tp.Any]:
+    """``label=extra.yaml[,extra2.yaml]`` -- a setting quantized live under extra configuration."""
+    label, separator, configs = value.partition("=")
+    if not separator:
+        raise ValueError(f"--variant wants LABEL=CONFIG[,CONFIG], got {value!r}")
+    return {"id": label, "label": label, "path": "", "configs": [c for c in configs.split(",") if c]}
 
 
 def _thumbnail(dirpath: str, filename: str) -> str:
@@ -103,6 +118,14 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("configs", nargs="+", help="the same configs the quantization run was given")
     parser.add_argument("--checkpoint", action="append", default=[], metavar="LABEL=DIR")
+    parser.add_argument(
+        "--variant",
+        action="append",
+        default=[],
+        metavar="LABEL=CFG[,CFG]",
+        help="a labelled setting: the base configs plus these, quantized live. Repeatable, and "
+        "the way to compare two quantization configurations rather than two saved checkpoints.",
+    )
     parser.add_argument("--sample", action="append", type=int, default=[], help="repeatable; defaults to 0")
     parser.add_argument("--output", default="reports/fakequant-probe.html")
     parser.add_argument("--bins", type=int, default=48)
@@ -114,21 +137,25 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
 
     logger = tools.logging.getLogger(__name__)
     tools.logging.setup(level=tools.logging.INFO)
-    run_config, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs + overrides)
-    assert isinstance(run_config, DiffusionPtqRunConfig)
-    run_config.skip_eval = run_config.skip_gen = True
+    def configure(extra: list[str]) -> DiffusionPtqRunConfig:
+        parsed, _ = DiffusionPtqRunConfig.get_parser().parse_args(args.configs + extra + overrides)
+        assert isinstance(parsed, DiffusionPtqRunConfig)
+        parsed.skip_eval = parsed.skip_gen = True
+        return parsed
 
-    checkpoints = [_parse_checkpoint(value) for value in args.checkpoint] or [
-        {"id": "as configured", "label": "as configured", "path": ""}
-    ]
+    settings = [_parse_variant(value) for value in args.variant]
+    settings += [{**_parse_checkpoint(value), "configs": []} for value in args.checkpoint]
+    settings = settings or [{"id": "as configured", "label": "as configured", "path": "", "configs": []}]
+    base_config = configure([])
     samples = sorted(set(args.sample)) or [0]
     dist = DistributedPtqContext.create()
     combinations: list[Combination] = []
     described_samples: list[dict[str, tp.Any]] = []
     started = time.perf_counter()
 
-    for checkpoint in checkpoints:
-        logger.info(f"* Preparing {checkpoint['label']}")
+    for setting in settings:
+        logger.info(f"* Preparing {setting['label']}")
+        run_config = configure(setting["configs"])
         # Built by the same function the quantization run builds with, because the caches this
         # loads are keyed on the configuration rather than on the model: a model prepared even
         # slightly differently would read a cache written for a different set of modules.
@@ -138,7 +165,7 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
             prepared.model,
             run_config.quant,
             cache=run_config.cache,
-            load_dirpath=checkpoint["path"],
+            load_dirpath=setting["path"],
             save_dirpath="",
             # A diagnostic reads the cache and never writes it. Whatever a probe computes was
             # computed to be looked at once, under whatever overrides the command line carried,
@@ -149,11 +176,11 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
             probe_weights=orig_weights,
         )
         if not described_samples:
-            loader = run_config.quant.calib.build_loader()
-            described_samples = _describe_samples(loader, run_config.quant.calib.path, samples)
+            loader = base_config.quant.calib.build_loader()
+            described_samples = _describe_samples(loader, base_config.quant.calib.path, samples)
             del loader
         for index in samples:
-            logger.info(f"* Probing {checkpoint['label']} on sample {index}")
+            logger.info(f"* Probing {setting['label']} on sample {index}")
             records = probe_fake_quantization(
                 prepared.model,
                 run_config.quant,
@@ -163,21 +190,26 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
                 residency=prepared.residency,
                 streamed_modules=prepared.streamed_blocks,
             )
-            combinations.append(Combination(checkpoint["id"], str(index), records))
+            combinations.append(Combination(setting["id"], str(index), records))
         del prepared, orig_weights
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if not dist.is_main_process:
+        logger.info("* Measured on the main process; nothing to write here")
+        return
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     page = render_html(
         combinations,
-        checkpoints=[{"id": c["id"], "label": c["label"], "path": c["path"]} for c in checkpoints],
+        checkpoints=[{"id": s["id"], "label": s["label"], "path": s["path"]} for s in settings],
         samples=described_samples,
         metadata={
-            "model": run_config.pipeline.name,
-            "calibration": run_config.quant.calib.path,
-            "checkpoints": ", ".join(f"{c['label']} ({c['path'] or 'as configured'})" for c in checkpoints),
+            "model": base_config.pipeline.name,
+            "calibration": base_config.quant.calib.path,
+            "settings": ", ".join(
+                f"{s['label']} ({s['path'] or ', '.join(s['configs']) or 'as configured'})" for s in settings
+            ),
             "samples": ", ".join(str(index) for index in samples),
             "histogram bins": args.bins,
             "probed in": f"{time.perf_counter() - started:.0f}s",

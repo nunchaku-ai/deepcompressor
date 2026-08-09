@@ -295,6 +295,50 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
             return kwargs.pop(name)
         return args[index] if len(args) > index else None
 
+    @staticmethod
+    def _assert_nothing_was_dropped(
+        m: nn.Module,
+        args: tuple[tp.Any, ...],
+        original_kwargs: frozenset[str],
+        converted: ModuleForwardInput,
+        layout: tp.Any,
+    ) -> None:
+        """Refuse to replay a block on fewer arguments than it was called with.
+
+        The reconstruction above trusts the layout to list the block's leading positional
+        parameters in order. That is true of every layout today and nothing enforces it, so this
+        does -- by counting rather than by reading the layout, which is the thing under suspicion.
+
+        A dropped argument is not a crash unless the block happens to require it. When it has a
+        default -- and ``image_rotary_emb`` has one on the Flux, Flux2 and QwenImage blocks -- the
+        replay silently runs the block without it, every calibration measurement is taken on a
+        block in a configuration it will never be in at inference, and the checkpoint that comes
+        out is calibrated for a model that does not exist. Nothing downstream can detect that.
+        Failing here is the whole point: loud and wrong beats quiet and wrong.
+        """
+        missing_positional = len(args) - len(converted.args)
+        # A layout may name an argument that arrived as a keyword, which moves it into a
+        # positional slot; that is a legitimate move and not a loss.
+        relocated = {name for name, _ in layout.args}
+        missing_keyword = original_kwargs - set(converted.kwargs) - relocated
+        if missing_positional <= 0 and not missing_keyword:
+            return
+        raise RuntimeError(
+            f"replaying {type(m).__name__} would drop "
+            + ", ".join(
+                filter(
+                    None,
+                    (
+                        f"{missing_positional} positional argument(s)" if missing_positional > 0 else "",
+                        f"keyword argument(s) {sorted(missing_keyword)}" if missing_keyword else "",
+                    ),
+                )
+            )
+            + f" -- its block replay layout declares {[name for name, _ in layout.args]}, which does not "
+            "account for how it is called. Calibrating on a call the block never receives would go "
+            "unnoticed, so it is refused."
+        )
+
     def _convert_layer_inputs(
         self, m: nn.Module, args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any], save_all: bool = False
     ) -> ModuleForwardInput:
@@ -321,19 +365,35 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         if "res_hidden_states_tuple" in kwargs:
             kwargs["res_hidden_states_tuple"] = None
         assert "hidden_states" not in kwargs or not args, f"Invalid args: {args}"
+        original_kwargs = frozenset(kwargs)
         layout = model_plugin_registry.block_replay_layout(m)
         if layout is None:
             hidden_states = self._take_argument(args, kwargs, "hidden_states", 0)
             return ModuleForwardInput(
                 args=[self._detached(hidden_states) if save_all else MISSING, *args[1:]], kwargs=kwargs
             )
-        return ModuleForwardInput(
+        converted = ModuleForwardInput(
             args=[
                 self._save_argument(self._take_argument(args, kwargs, name, index), source, save_all)
                 for index, (name, source) in enumerate(layout.args)
-            ],
+            ]
+            # A block whose signature is longer than its layout still has to be called with the
+            # rest of it. The layout names the arguments the replay has to *source* -- the streams
+            # it threads from one block to the next -- not every argument the block takes; a
+            # rotary embedding table computed once before the stack and handed down positionally
+            # is neither streamed nor live, it is simply passed through. Dropping it is how a
+            # required argument goes missing at replay, which is at least loud. An argument with a
+            # default disappears silently and the block calibrates against something it will never
+            # be called with, which is worse.
+            #
+            # The tail is taken from where the layout stops, which is the same assumption the
+            # indexing above already makes: a layout lists the block's leading positional
+            # parameters, in order.
+            + [self._save_argument(value, CachedArgument.CARRIED, save_all) for value in args[len(layout.args) :]],
             kwargs=kwargs,
         )
+        self._assert_nothing_was_dropped(m, args, original_kwargs, converted, layout)
+        return converted
 
     def _convert_layer_outputs(self, m: nn.Module, outputs: tp.Any) -> dict[str | int, tp.Any]:
         """Convert layer outputs to dictionary for updating the next layer inputs.
