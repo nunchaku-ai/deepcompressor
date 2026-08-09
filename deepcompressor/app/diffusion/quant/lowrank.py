@@ -154,6 +154,35 @@ def apply_low_rank_branch_task(
     del shared_branch
 
 
+def _assert_branches_are_covered(
+    tasks: list["LowRankBranchTask"],
+    branch_state_dict: dict[str, dict[str, torch.Tensor]],
+    layer_cache: dict[str, IOTensorsCache] | None,
+) -> None:
+    """A loaded branch cache is taken to be complete; check that before relying on it.
+
+    Loading branch settings takes the fast path, which applies them without collecting any
+    activations. That is only valid while the cache covers every branch the model wants. A cache
+    written against a different structure -- a graph transform that fused something differently,
+    a model that has since gained a projection -- covers most of them, and the few it misses fall
+    through to calibration with nothing to calibrate on. The failure that reaches the user is
+    ``eval_inputs should not be None``, several frames away, which says nothing about a stale
+    cache and sends them looking at the calibrator.
+    """
+    if layer_cache or not branch_state_dict:
+        return
+    uncovered = [task.module_name for task in tasks if task.module_name not in branch_state_dict]
+    if not uncovered:
+        return
+    raise RuntimeError(
+        f"the loaded low-rank branch cache does not cover {len(uncovered)} of {len(tasks)} branches "
+        f"in this block -- {', '.join(uncovered[:6])}"
+        f"{' and others' if len(uncovered) > 6 else ''}. It was written against a different model "
+        "structure, and there are no activations to calibrate the rest from because loading a cache "
+        "skips collecting them. Regenerate the branch cache for this configuration."
+    )
+
+
 def execute_low_rank_branch_tasks(
     tasks: list[LowRankBranchTask],
     config: DiffusionQuantConfig,
@@ -165,6 +194,7 @@ def execute_low_rank_branch_tasks(
 ) -> None:
     logger = tools.logging.getLogger(f"{__name__}.WeightQuantSVD")
     dist = dist or get_distributed_runtime(initialize=task_parallel)
+    _assert_branches_are_covered(tasks, branch_state_dict, layer_cache)
 
     if not task_parallel or dist.world_size <= 1:
         for task in tasks:
