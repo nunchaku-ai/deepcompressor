@@ -126,6 +126,14 @@
       .b-w4a16 { background: var(--w4a16); }
       .b-bf16 { background: var(--bf16); color: #0d1117; }
       .share { color: var(--w4a16); font-size: 11px; }
+      /* Said once, at the top, rather than marked on every row. A module no key reaches is a fact
+         about the configuration, not a property of that line in the tree. */
+      .unkeyed { margin: 0 12px 10px; padding: 8px 12px; border: 1px solid #6e2c2c; border-radius: 6px;
+                 background: #2b1416; color: #f0b3b3; font-size: 12px; line-height: 1.55; }
+      .unkeyed b { color: #ff9f9f; }
+      .unkeyed code { color: #ffc9c9; background: #3a1c1f; padding: 0 4px; border-radius: 3px; }
+      .unkeyed .rows { margin-top: 6px; max-height: 11rem; overflow-y: auto; }
+      .unkeyed .rows div { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
       /* A module that only exists because a transform put it there, or that is about to stop
          existing. Warm colour, because it is a deepcompressor artifact and not the model's own. */
       .origin { color: #d29922; font-size: 11px; }
@@ -207,6 +215,7 @@
         </span>
       </div>
     </header>
+    <div id="unkeyed"></div>
     <main>
       <nav id="nav"></nav>
       <div id="stage"></div>
@@ -871,6 +880,107 @@
         event.target.textContent = wide ? "Show detail" : "Hide detail";
       };
 
+      // Every weighted module the configuration never keyed, said once and in words. The tree
+      // shows a tier badge when there is a tier; the absence of one reads like "not looked at
+      // yet", which is exactly the wrong impression for a module that ships in full precision.
+      function reportUnkeyed(payload) {
+        const seen = new Map();
+        const visit = (node) => {
+          if (!node) return;
+          if (node.weighted && node.called !== false && !(node.quant && node.quant.key)) {
+            const shape = /Linear (\d+)→(\d+)/.exec(node.desc || "");
+            seen.set(node.path, {
+              path: node.path,
+              desc: node.desc || node.type,
+              params: shape ? Number(shape[1]) * Number(shape[2]) : 0,
+            });
+          }
+          (node.children || []).forEach(visit);
+        };
+        Object.values(payload.trees || {}).forEach((pair) => visit(pair.after));
+        const host = document.getElementById("unkeyed");
+        if (!seen.size) {
+          host.innerHTML = "";
+          return;
+        }
+        // What feeds a module is what separates the two cases hiding in this list. One is a
+        // projection deliberately left in full precision. The other is fed a constant -- Boogu's
+        // instruct attention still runs the diffusers `to_out` on a `new_zeros`, so it computes
+        // nothing and ships eleven million dead parameters per block. They look identical here
+        // until the producer is named.
+        const producers = new Map();
+        Object.values(payload.flows || {}).forEach((view) => {
+          Object.values(view || {}).forEach((stage) => {
+            Object.values(stage || {}).forEach((graph) => {
+              const label = new Map((graph.nodes || []).map((n) => [n.id, n.label || n.name || n.id]));
+              (graph.edges || []).forEach((edge) => {
+                const to = label.get(edge.to);
+                if (to && !producers.has(to)) producers.set(to, label.get(edge.from));
+              });
+            });
+          });
+        });
+        const CONSTANT = /^(new_zeros|zeros|zeros_like|new_empty|empty|new_full|full)$/;
+        // A flow is drawn per block, so its labels are relative to that block. The tree paths are
+        // absolute, so a lookup has to try the path with each view prefix taken off it.
+        const producerOf = (path) => {
+          if (producers.has(path)) return producers.get(path);
+          for (const view of Object.keys(payload.trees || {})) {
+            if (view !== "__outside__" && path.startsWith(view + ".")) {
+              const relative = path.slice(view.length + 1);
+              if (producers.has(relative)) return producers.get(relative);
+            }
+          }
+          return "";
+        };
+        seen.forEach((item) => {
+          const from = producerOf(item.path);
+          item.from = from || "";
+          item.dead = !!from && CONSTANT.test(from);
+        });
+        const found = [...seen.values()].sort((a, b) => b.params - a.params);
+        const total = found.reduce((sum, item) => sum + item.params, 0);
+        const keys = [...new Set(
+          Object.values(payload.trees || {}).flatMap(function collect(pair) {
+            const out = [];
+            const walk = (n) => {
+              if (!n) return;
+              if (n.quant && n.quant.key) out.push(n.quant.key);
+              (n.children || []).forEach(walk);
+            };
+            walk(pair.after);
+            return out;
+          })
+        )].sort();
+        host.innerHTML =
+          `<b>${found.length} weighted module(s) are named by no quantization key</b> ` +
+          `(${(total / 1e6).toFixed(1)}M parameters). They keep their full-precision weights: no ` +
+          `setting is calibrated for them, no hook is attached, and nothing else on this page or ` +
+          `in the run log says so. Some are deliberate &mdash; the first and last projections ` +
+          `usually are. One fed by a constant is neither deliberate nor a missing setting: it ` +
+          `computes nothing, and quantizing it would calibrate a search against zeros.` +
+          `<div class="rows">${found
+            .map(
+              (item) =>
+                `<div>${esc(item.path)} &mdash; ${esc(item.desc)}` +
+                (item.from ? ` &larr; ${esc(item.from)}` : "") +
+                (item.dead
+                  ? ` <b>[computes on a constant &mdash; dead weight, not a missing setting]</b>`
+                  : "") +
+                `</div>`
+            )
+            .join("")}</div>` +
+          `<div style="margin-top:6px">Keys this model does use: ${keys
+            .map((k) => `<code>${esc(k)}</code>`)
+            .join(" ")}</div>`;
+      }
+
+      function esc(text) {
+        const holder = document.createElement("div");
+        holder.textContent = text == null ? "" : String(text);
+        return holder.innerHTML;
+      }
+
       fetch(`data/${MODEL}.json`)
         .then((response) => {
           if (!response.ok) throw new Error(`${response.status} for data/${MODEL}.json`);
@@ -883,6 +993,7 @@
           document.getElementById("subtitle").textContent = payload.families
             .map((family) => `${family.name} ×${family.count}`)
             .join("   ");
+          reportUnkeyed(payload);
           buildNav();
           draw();
         })

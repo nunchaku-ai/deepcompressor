@@ -30,6 +30,7 @@ from deepcompressor.app.diffusion.quant import (
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
+from deepcompressor.app.diffusion.quant.utils import report_unkeyed_modules
 from deepcompressor.app.diffusion.selectors import expand_selector_args
 from deepcompressor.graph.spec import GraphTransformSpec
 from deepcompressor.graph.transform import prune_graph_transform_sources
@@ -266,6 +267,8 @@ def ptq(  # noqa: C901
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
     load_device = next(model.module.parameters()).device
+
+    report_unkeyed_modules(model, logger)
 
     quant_wgts = config.enabled_wgts
     quant_ipts = config.enabled_ipts
