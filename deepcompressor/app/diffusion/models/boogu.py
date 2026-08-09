@@ -314,6 +314,43 @@ class BooguPlugin(DiffusionModelPlugin):
     automatic_graph_transforms = True
     export_spec = BOOGU_EXPORT_SPEC
 
+    def block_replay_layout(self, module):
+        """Which of a Boogu block's positional arguments are streams, and which are passed through.
+
+        The default layout describes a dual-stream block taking ``hidden_states`` and
+        ``encoder_hidden_states``. Boogu's blocks take neither name and are called entirely
+        positionally, so the default's second entry does not find ``encoder_hidden_states`` among
+        the keywords and falls back to reading position 1 -- which on a Boogu block is the
+        attention mask. It was then recorded as a stream, meaning "absent, the previous block will
+        supply it", and the replay called the block with no mask at all.
+
+        Nothing about that is detectable by counting: the arity is right and every argument is
+        present. It is the labelling that is wrong, and only the model can say what the labels are.
+        """
+        from .base import CachedArgument
+        from .layouts import BlockReplayLayout
+
+        self._ensure_importable()
+        from boogu.models.transformers.transformer_boogu import (
+            BooguImageDoubleStreamTransformerBlock,
+        )
+
+        if isinstance(module, BooguImageDoubleStreamTransformerBlock):
+            # (img, instruct, img_mask, joint_mask, img_rope, rope, temb, enc_lens, lens)
+            return BlockReplayLayout(
+                args=(
+                    ("img_hidden_states", CachedArgument.STREAMED),
+                    ("instruct_hidden_states", CachedArgument.STREAMED),
+                ),
+                outputs=("img_hidden_states", "instruct_hidden_states"),
+            )
+        # Every other Boogu block is (hidden_states, attention_mask, image_rotary_emb, temb) and
+        # returns the one stream it was handed.
+        return BlockReplayLayout(
+            args=(("hidden_states", CachedArgument.STREAMED),),
+            outputs=("hidden_states",),
+        )
+
     @staticmethod
     def _ensure_importable() -> None:
         repo_root = Path(__file__).resolve().parents[4]
