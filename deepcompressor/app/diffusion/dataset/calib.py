@@ -164,6 +164,9 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         tensors: dict[int | str, torch.Tensor],
         cache: TensorsCache,
     ) -> None:
+        # Recorded against the real cache: the filtered copy below is thrown away, and which
+        # streams were one object has to outlive it.
+        self._record_shared_tensors(tensors, cache)
         filtered = self._filter_none_tensors(tensors)
         filtered_cache = TensorsCache(OrderedDict((k, v) for k, v in cache.tensors.items() if k in filtered))
         return super().apply(name, module, filtered, filtered_cache)
@@ -176,6 +179,7 @@ class DiffusionConcatCacheAction(ConcatCacheAction):
         cache: TensorsCache,
     ) -> None:
         self._resolve_deferred_channels(tensors, cache)
+        self._record_shared_tensors(tensors, cache)
         filtered = self._filter_none_tensors(tensors)
         filtered_cache = TensorsCache(OrderedDict((k, v) for k, v in cache.tensors.items() if k in filtered))
         return super().info(name, module, filtered, filtered_cache)

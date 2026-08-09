@@ -58,6 +58,10 @@ def _tensors_cache_to_file_shard(
     if cache is None:
         return None
     return {
+        # Which streams were one tensor is part of the cache, not an incidental detail of the
+        # objects holding it. A shard that leaves it behind reconstructs a cache that still has
+        # the right numbers and can no longer be replayed to a module that checks identity.
+        "aliases": dict(cache.aliases),
         "items": [
             (
                 key,
@@ -128,7 +132,9 @@ def _tensors_cache_from_file_shards(
         items[key] = _tensor_cache_from_file_shards(
             [shard["items"][idx][1] for shard in shards], device=device, memo=memo
         )
-    return TensorsCache(items)
+    # Shards written before this carried no aliases; an absent record is not a claim that the
+    # streams were distinct, so it reads back as "nothing known" rather than as a contradiction.
+    return TensorsCache(items, aliases=shards[0].get("aliases") or {})
 
 
 def _io_cache_from_file_shards(

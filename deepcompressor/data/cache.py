@@ -204,10 +204,24 @@ class TensorsCache:
     """Tensors cache."""
 
     tensors: OrderedDict[str | int, TensorCache]
+    aliases: dict[str | int, str | int]
+    """Streams that were the same tensor when they were captured, each naming the one it shared.
 
-    def __init__(self, tensors: OrderedDict[str | int, TensorCache] | TensorCache) -> None:
+    A module can be handed one tensor under two names -- self-attention is the case that matters,
+    where the query stream and the key/value stream are one object -- and a module can care that
+    they are the same object rather than merely equal. Caching each stream separately and handing
+    back two tensors is enough to break that, so which streams were shared is recorded here and
+    restored when they are extracted.
+    """
+
+    def __init__(
+        self,
+        tensors: OrderedDict[str | int, TensorCache] | TensorCache,
+        aliases: dict[str | int, str | int] | None = None,
+    ) -> None:
         """Post initialization."""
         self.tensors = OrderedDict({0: tensors}) if isinstance(tensors, TensorCache) else tensors
+        self.aliases = dict(aliases or {})
 
     @property
     def num_tensors(self) -> int:
@@ -252,6 +266,17 @@ class TensorsCache:
         for tensor in self.tensors.values():
             tensor.num_samples = num_samples
 
+    def derive(self, tensors: "OrderedDict[str | int, TensorCache] | dict[str | int, TensorCache]") -> "TensorsCache":
+        """A new cache over reworked streams, keeping which of them were one tensor.
+
+        Reshaping, repartitioning and reordering all rebuild the cache around new ``TensorCache``
+        objects. Constructing one directly loses the aliases, and losing them is silent -- the
+        streams still hold the right numbers, so nothing notices until a module that checks
+        identity rather than equality refuses the call, several stages downstream and with no
+        indication of where the record was dropped. Deriving keeps them.
+        """
+        return TensorsCache(OrderedDict(tensors), aliases=self.aliases)
+
     def extract(self, index: int, kwargs: dict[str, tp.Any]) -> ModuleForwardInput:
         """Extract data for binding to module forward.
 
@@ -267,11 +292,42 @@ class TensorsCache:
         """
         _args, _kwargs = [], {}
         _kwargs.update(kwargs)
-        for key, tensor in self.tensors.items():
-            if len(tensor.data) == 0:
-                value = None
-            else:
-                value = tensor.data[index].to(tensor.orig_device, non_blocking=True)
+        extracted: dict[str | int, tp.Any] = {}
+
+        def interchangeable(key: str | int, source: str | int) -> bool:
+            """Whether reading the source instead of the stream itself yields the same tensor.
+
+            The record says the two were one object when they were captured. Everything between
+            then and here -- repartitioning, reshaping, moving -- is applied per stream, so the
+            substitution is only sound while the two are still being carried the same way. They
+            always are; the check is here so that a future divergence degrades into two separate
+            tensors, which is merely the old behaviour, rather than into the wrong tensor under
+            the right name, which nothing would catch.
+            """
+            mine, theirs = self.tensors[key], self.tensors[source]
+            return (
+                len(mine.data) == len(theirs.data)
+                and mine.orig_device == theirs.orig_device
+                and mine.channels_dim == theirs.channels_dim
+            )
+
+        def value_of(key: str | int) -> tp.Any:
+            # An aliased stream resolves to the stream it shared, so the module is handed the same
+            # object it was handed when this was recorded -- not a second tensor holding the same
+            # numbers. A module that checks identity rather than equality can tell the difference,
+            # and at least one does.
+            source = self.aliases.get(key, key)
+            if source != key and not interchangeable(key, source):
+                source = key
+            if source not in extracted:
+                tensor = self.tensors[source]
+                extracted[source] = (
+                    None if len(tensor.data) == 0 else tensor.data[index].to(tensor.orig_device, non_blocking=True)
+                )
+            return extracted[source]
+
+        for key in self.tensors:
+            value = value_of(key)
             if isinstance(key, int):
                 assert len(_args) == key, f"Expected {key} args, but got {len(_args)}"
                 _args.append(value)

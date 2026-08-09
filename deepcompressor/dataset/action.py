@@ -204,6 +204,23 @@ class CacheAction(ABC):
 class ConcatCacheAction(CacheAction):
     """Action for concatenating cached activations for calibration."""
 
+    @staticmethod
+    def _record_shared_tensors(tensors: dict[int | str, torch.Tensor], cache: TensorsCache) -> None:
+        """Note which of these streams are one tensor under two names.
+
+        Recorded at capture because it cannot be recovered afterwards: two caches holding equal
+        numbers say nothing about whether they held one object. Replaying them as two is what
+        breaks a module that fuses its projections only when its inputs are literally shared.
+        """
+        seen: dict[int, int | str] = {}
+        for key in cache.tensors:
+            tensor = tensors.get(key, None) if isinstance(tensors, dict) else tensors[key]
+            if not torch.is_tensor(tensor):
+                continue
+            first = seen.setdefault(id(tensor), key)
+            if first != key:
+                cache.aliases[key] = first
+
     def apply(
         self,
         name: str,
@@ -223,6 +240,7 @@ class ConcatCacheAction(CacheAction):
             cache (`TensorsCache`):
                 Cache.
         """
+        self._record_shared_tensors(tensors, cache)
         for k, c in cache.tensors.items():
             x = tensors.get(k, None) if isinstance(tensors, dict) else tensors[k]
             if x is None:
@@ -254,6 +272,7 @@ class ConcatCacheAction(CacheAction):
             cache (`TensorsCache`):
                 Cache.
         """
+        self._record_shared_tensors(tensors, cache)
         for k, c in cache.tensors.items():
             x = tensors.get(k, None) if isinstance(tensors, dict) else tensors[k]
             if x is None:

@@ -324,7 +324,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             for key, ipt in non_empty_ipts.items()
         }
         empty_ipts = {key: ipt for key, ipt in ipts.items() if len(ipt.data) == 0}
-        parsed_ipts = TensorsCache({**parsed_non_empty, **empty_ipts})
+        parsed_ipts = ipts.derive({**parsed_non_empty, **empty_ipts})
         curr_size = len(next(iter(parsed_non_empty.values())).data)
         assert all(len(ipt.data) == curr_size for ipt in parsed_non_empty.values())
         if set_device and prev_size != curr_size:
@@ -809,7 +809,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             if orig_ipts is None:
                 orig_ipts = ipts
             same_ipts = orig_ipts is ipts
-            orig_ipts = TensorsCache(
+            orig_ipts = orig_ipts.derive(
                 {
                     key: TensorCache(
                         [_reshape_x(x, view_shape=w_view_shapes[0], fn=ipt.reshape) for x in ipt.data],
@@ -831,7 +831,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 if same_ipts:
                     ipts = orig_ipts
                 else:
-                    ipts = TensorsCache(
+                    ipts = ipts.derive(
                         {
                             key: TensorCache(
                                 [_reshape_x(x, view_shape=w_view_shapes[0], fn=ipt.reshape) for x in ipt.data],
