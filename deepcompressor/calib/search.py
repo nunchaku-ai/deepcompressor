@@ -2,6 +2,7 @@
 """Search-based uantization calibrator module."""
 
 import gc
+import os
 import typing as tp
 from abc import ABC, abstractmethod
 from dataclasses import _MISSING_TYPE, MISSING
@@ -557,6 +558,30 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         assert isinstance(output, torch.Tensor), "eval_mod should return a tensor"
         return output
 
+    #: How much a search may spend on holding reference outputs before it recomputes them instead.
+    REFERENCE_BUDGET_BYTES = int(os.environ.get("DEEPCOMPRESSOR_REFERENCE_BUDGET_GIB", "4") or 4) * 2**30
+
+    def _reference_set_exceeds_budget(self, reference: torch.Tensor, num_samples: int) -> bool:
+        """Whether keeping one of these per sample would cost more than recomputing them.
+
+        Measured from the first reference the search computes anyway, so deciding costs nothing.
+        The alternative is one recomputation per candidate per sample -- the same tensor for more
+        arithmetic -- which is worth it only when the memory is genuinely large. A stage whose
+        outputs are small keeps them and pays neither.
+        """
+        if self.REFERENCE_BUDGET_BYTES <= 0 or num_samples <= 1:
+            return False
+        total = reference.numel() * reference.element_size() * num_samples
+        if total <= self.REFERENCE_BUDGET_BYTES:
+            return False
+        self.logger.debug(
+            "+ streaming reference outputs: %d x %.1f MiB would be %.1f GiB",
+            num_samples,
+            reference.numel() * reference.element_size() / 2**20,
+            total / 2**30,
+        )
+        return True
+
     def _eval_stream_ref_output(
         self,
         eval_module: nn.Module,
@@ -865,11 +890,28 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 for i in self.local_sample_ids(num_eval_samples):
                     ipt = orig_ipts.extract(i, eval_kwargs)
                     y = self._eval_module_output(eval_module, ipt)
+                    # The first reference says how big the whole set would be. Deciding here rather
+                    # than from a forward of its own is what keeps the cost of the decision at zero:
+                    # this reference had to be computed either way.
+                    if not orig_opts and self._reference_set_exceeds_budget(y, num_eval_samples):
+                        stream_ref = True
+                        del ipt, y
+                        break
                     orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
                     del ipt, y
                 for p, s in _state_dict:
                     p.data = s
-                del orig_wgts, orig_ipts, _state_dict
+                if stream_ref:
+                    # Give up on keeping them and recompute instead. The weights are back to what
+                    # the search is measuring; orig_wgts still holds the originals, which is what
+                    # the streaming reference swaps in.
+                    orig_opts = None
+                    if orig_wgts is None:
+                        orig_wgts = [(p, p.data) for p in wgts]
+                    else:
+                        orig_wgts = [(p, w.to(device=p.data.device, non_blocking=True)) for p, w in orig_wgts]
+                else:
+                    del orig_wgts, orig_ipts, _state_dict
         else:
             raise ValueError(f"Unknown objective {self.objective}")
         gc.collect()
