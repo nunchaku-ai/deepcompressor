@@ -16,6 +16,20 @@ Streaming costs little. A block's parameters move to the device in well under th
 block takes to run on a calibration batch, so with the residency held across a whole layer
 visit the transfer is paid once per block per pass and is small beside the forwards.
 
+What it buys, measured: Klein-9B truncated to 5.6B parameters, against a device budget capped
+at 8.56 GiB, runs out of memory without this at a peak of 8.41 GiB and completes with it at a
+peak of 5.60 GiB.
+
+What it costs, measured: the results are not bit-identical to a resident run, and cannot be.
+Moving a block allocates it afresh, so its alignment differs and cuBLAS may pick a different
+algorithm and sum in a different order. The cached activations come out identical, and so do
+the candidates the smoothing search picks in twenty-one groups out of twenty-two; in the
+twenty-second a pair of near-tied candidates swap places, because the objective itself moves by
+up to 1.5% under that arithmetic noise while the two candidates sit 0.15% apart. Comparing the
+resulting weights makes that look far worse than it is -- one module came out 17.6% further
+from its original weight -- but weight distance is not what the search minimises. By the
+objective it does minimise, the two runs land on equally good answers.
+
 The one thing that makes this delicate is that ``Module.to`` does not move everything a block
 owns. A low-rank branch is attached by ``as_hook().register(module)``, which registers a
 forward hook holding the branch; the branch is never a child module, so a plain ``.to`` would
