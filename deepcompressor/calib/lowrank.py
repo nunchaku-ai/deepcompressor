@@ -11,10 +11,25 @@ from ..nn.patch.lowrank import FINAL_QUALITY, SEARCH_QUALITY, LowRankBranch
 from ..quantizer.processor import Quantizer
 from ..utils import math, tools
 from ..utils.config import KeyEnableConfig
+from ..utils.distributed import get_distributed_runtime
 from .config import QuantLowRankCalibConfig, SearchBasedCalibObjective
 from .search import SearchBasedCalibrator
 
-__all__ = ["QuantLowRankCalibrator"]
+__all__ = ["QuantLowRankCalibrator", "get_local_low_rank_sample_ids"]
+
+
+def get_local_low_rank_sample_ids(num_samples: int, rank: int, world_size: int) -> list[int]:
+    """The calibration samples this rank evaluates, contiguous and covering every sample once.
+
+    Every rank works its own share out rather than being told, so the split is the same on all of
+    them without a message. The remainder goes to the earlier ranks, which keeps the largest share
+    one sample above the smallest whatever the counts are.
+    """
+    if world_size <= 1:
+        return list(range(num_samples))
+    base, remainder = divmod(num_samples, world_size)
+    start = rank * base + min(rank, remainder)
+    return list(range(start, start + base + (1 if rank < remainder else 0)))
 
 
 class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowRankBranch]):
@@ -53,6 +68,13 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
         )
         assert self.needs_quant, "The tensor should be quantized."
         self.num_iters = config.num_iters
+        self._dist = get_distributed_runtime(initialize=False)
+        # Which axis this search divides along is settled by whoever is running the branches,
+        # because it depends on the shape of the whole block's work and not on this one search.
+        # Until told, every rank evaluates every sample, which is the behaviour without any of
+        # this and is always correct.
+        self._parallel_axis: str = "task"
+        self._num_eval_samples = 0
 
     @property
     def population_size(self) -> int:
@@ -76,6 +98,51 @@ class QuantLowRankCalibrator(SearchBasedCalibrator[QuantLowRankCalibConfig, LowR
     def is_last_iter(self) -> bool:
         """Check if the current iteration is the last one."""
         return self.iter == self.num_iters - 1
+
+    def use_sample_axis(self, enabled: bool) -> None:
+        """Divide this search's calibration samples across ranks, or stop doing so.
+
+        Set by the caller, because whether it is the right axis depends on the whole block: the
+        alternative is giving each rank a different projection group, and a group that dominates
+        the block makes that the slower of the two. The two cannot be combined -- dividing by
+        group puts the ranks in different searches, and this one needs them in the same search at
+        the same point to add their errors together.
+        """
+        self._parallel_axis = "sample" if enabled else "task"
+
+    def plan_parallelism(self, num_eval_batches: int) -> None:
+        """Record what the sample split will be checked against."""
+        self._num_eval_samples = num_eval_batches
+        if self._parallel_axis == "sample":
+            self.logger.debug(
+                "+ dividing %d calibration samples over %d ranks", num_eval_batches, self._dist.world_size
+            )
+
+    def local_sample_ids(self, num_samples: int) -> list[int]:
+        """Which calibration samples this rank evaluates."""
+        if self._parallel_axis != "sample":
+            return list(range(num_samples))
+        if num_samples != self._num_eval_samples:
+            # The axis was chosen against a sample count the loops then disagreed with, so the
+            # split this would hand out is not the one that was checked to be safe.
+            raise RuntimeError(
+                f"the sample axis was planned for {self._num_eval_samples} calibration samples "
+                f"but the search is iterating {num_samples}"
+            )
+        return get_local_low_rank_sample_ids(num_samples, self._dist.rank, self._dist.world_size)
+
+    def reduce_error(self, error: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Add this rank's share of the error to every other rank's.
+
+        The error is a sum over samples and nothing else -- the branch is factorised from the
+        weights, and ``_tell`` only uses the error to pick the winner and to stop -- so the totals
+        agree with the serial value and with each other. That is what lets every rank choose the
+        same branch, and stop on the same iteration, without comparing notes afterwards. Ranks
+        that disagreed about stopping would deadlock at the next collective.
+        """
+        if self._parallel_axis != "sample":
+            return error
+        return [self._dist.sum_tensor_(value.contiguous()) for value in error]
 
     def _reset(self, x_wgts: list[torch.Tensor | nn.Parameter], **kwargs) -> None:  # noqa: C901
         """Reset the calibrator.

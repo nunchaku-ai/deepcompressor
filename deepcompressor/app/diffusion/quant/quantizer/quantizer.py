@@ -242,17 +242,28 @@ class DiffusionWeightQuantizer(DiffusionQuantizer):
         eval_kwargs: dict[str, tp.Any] | None = None,
         orig_inputs: TensorsCache | None = None,
         orig_eval_inputs: TensorsCache | None = None,
+        sample_parallel: bool = False,
     ) -> LowRankBranch:
-        """Calibrate the quantization low-rank branch."""
+        """Calibrate the quantization low-rank branch.
+
+        Args:
+            sample_parallel (`bool`, *optional*, defaults to `False`):
+                Whether this search divides its calibration samples across ranks. Decided by
+                whoever scheduled the block, because it depends on the shape of the whole block's
+                work rather than on this one search, and because it is only valid when every rank
+                is running this same search at the same time.
+        """
         if weights is None:
             weights = [module.weight for module in modules]
         stream_ref = any(getattr(module, "is_fused_swiglu_fc1", False) for module in modules)
-        return QuantLowRankCalibrator(
+        calibrator = QuantLowRankCalibrator(
             config=self.low_rank,
             w_quantizer=self,
             x_quantizer=input_quantizer,
             develop_dtype=self.develop_dtype,
-        ).calibrate(
+        )
+        calibrator.use_sample_axis(sample_parallel)
+        return calibrator.calibrate(
             x_wgts=weights,
             x_acts=inputs,
             x_mods=modules,

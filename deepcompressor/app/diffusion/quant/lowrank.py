@@ -20,6 +20,7 @@ from ..nn.struct import DiffusionBlockStruct, DiffusionModuleStruct
 from .config import DiffusionQuantConfig
 from .file_cache import make_file_cache_dir, remove_file_cache_dir
 from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
+from .lowrank_parallel import choose_low_rank_parallel_axis, low_rank_parallel_axis_override
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 
 __all__ = [
@@ -106,12 +107,15 @@ def calibrate_low_rank_branch_task(
     task: LowRankBranchTask,
     config: DiffusionQuantConfig,
     layer_cache: dict[str, IOTensorsCache] | None,
+    *,
+    sample_parallel: bool = False,
 ) -> dict[str, torch.Tensor]:
     config_wgts = config.wgts
     if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(task.module_key):
         config_wgts = config.extra_wgts
     quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=task.module_key)
     return quantizer.calibrate_low_rank(
+        sample_parallel=sample_parallel,
         input_quantizer=DiffusionActivationQuantizer(config.ipts, key=task.module_key, channels_dim=task.channels_dim),
         modules=task.modules,
         inputs=layer_cache[task.input_cache_name].inputs if layer_cache else None,
@@ -152,6 +156,21 @@ def apply_low_rank_branch_task(
         module.weight.data.sub_(shared_branch.get_effective_weight().view(module.weight.data.shape))
         shared_branch.as_hook().register(module)
     del shared_branch
+
+
+def _num_eval_samples(layer_cache: dict[str, IOTensorsCache] | None, tasks: list["LowRankBranchTask"]) -> int:
+    """How many calibration samples a branch search would evaluate over.
+
+    Read from the cache the search will actually iterate, because the axis has to be chosen
+    against the same count the split is later checked against.
+    """
+    if not layer_cache or not tasks:
+        return 0
+    cache = layer_cache.get(tasks[0].eval_cache_name)
+    inputs = getattr(cache, "inputs", None)
+    if inputs is None or not len(inputs):
+        return 0
+    return len(inputs.front().data)
 
 
 def _assert_branches_are_covered(
@@ -195,6 +214,35 @@ def execute_low_rank_branch_tasks(
     logger = tools.logging.getLogger(f"{__name__}.WeightQuantSVD")
     dist = dist or get_distributed_runtime(initialize=task_parallel)
     _assert_branches_are_covered(tasks, branch_state_dict, layer_cache)
+
+    # Which axis divides this block. Handing out groups is the obvious one and is what happens
+    # unless a single group is too large a share of the block for that to work -- on a block whose
+    # feed-forward dominates it, three ranks finish early and wait for the fourth. Dividing the
+    # calibration samples instead has every rank run every group, which is slower per group and
+    # faster per block.
+    axis = choose_low_rank_parallel_axis(
+        task_parallel=task_parallel,
+        world_size=dist.world_size,
+        task_costs=[sum(module.weight.numel() for module in task.modules) for task in tasks],
+        num_samples=_num_eval_samples(layer_cache, tasks),
+        override=low_rank_parallel_axis_override(),
+    )
+    if axis == "sample" and tasks:
+        logger.debug(
+            "- dividing %d calibration samples over %d ranks; every rank calibrates all %d branches",
+            _num_eval_samples(layer_cache, tasks),
+            dist.world_size,
+            len(tasks),
+        )
+        for task in tasks:
+            if task.module_name not in branch_state_dict:
+                branch_state_dict[task.module_name] = calibrate_low_rank_branch_task(
+                    task, config, layer_cache, sample_parallel=True
+                )
+                gc.collect()
+                torch.cuda.empty_cache()
+            apply_low_rank_branch_task(task, config, branch_state_dict)
+        return
 
     if not task_parallel or dist.world_size <= 1:
         for task in tasks:
