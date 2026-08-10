@@ -25,6 +25,9 @@ from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
 from .sharding import gptq_task_parallel_enabled, iter_layer_activations
+from deepcompressor.nn.patch.linear import ShiftedLinear
+
+from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
@@ -408,6 +411,7 @@ def quantize_diffusion_weights(
     return_with_scale_state_dict: bool = False,
     branch_only: bool = False,
     dist: DistributedRuntime | None = None,
+    checkpoints: "dict[str, StageCheckpoint] | None" = None,
 ) -> tuple[
     dict[str, dict[str, torch.Tensor | float | None]],
     dict[str, dict[str, torch.Tensor]],
@@ -437,7 +441,6 @@ def quantize_diffusion_weights(
         ]`:
             The state dict of the weight quantizers, the state dict of the low-rank branches, and the scale state dict.
     """
-    logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
@@ -445,81 +448,248 @@ def quantize_diffusion_weights(
     quantizer_state_dict = quantizer_state_dict or {}
     branch_state_dict = branch_state_dict or {}
 
-    if config.wgts.enabled_low_rank and (not config.wgts.low_rank.compensate or config.wgts.low_rank.num_iters > 1):
-        logger.info("* Adding low-rank branches to weights")
-        tools.logging.Formatter.indent_inc()
-        with tools.logging.redirect_tqdm():
-            if branch_state_dict:
-                for _, layer in tqdm(
-                    model.get_named_layers(skip_pre_modules=True, skip_post_modules=True).items(),
-                    desc="adding low-rank branches",
-                    leave=False,
-                    dynamic_ncols=True,
-                ):
-                    calibrate_diffusion_block_low_rank_branch(
-                        layer=layer, config=config, branch_state_dict=branch_state_dict
-                    )
-            else:
-                for _, (layer, layer_cache, layer_kwargs) in tqdm(
-                    iter_layer_activations(
-                        model,
-                        config,
-                        needs_inputs_fn=get_needs_inputs_fn(model, config),
-                        skip_pre_modules=True,
-                        skip_post_modules=True,
-                        cache_prefix="lowrank",
-                    ),
-                    desc="calibrating low-rank branches",
-                    leave=False,
-                    total=model.num_blocks,
-                    dynamic_ncols=True,
-                ):
-                    calibrate_diffusion_block_low_rank_branch(
-                        layer=layer,
-                        config=config,
-                        branch_state_dict=branch_state_dict,
-                        layer_cache=layer_cache,
-                        layer_kwargs=layer_kwargs,
-                    )
-        tools.logging.Formatter.indent_dec()
-
+    checkpoints = checkpoints or {}
+    calibrate_diffusion_low_rank_branches(
+        model, config, branch_state_dict=branch_state_dict, checkpoint=checkpoints.get("lowrank")
+    )
     if branch_only:
         return quantizer_state_dict, branch_state_dict, {}
+    calibrate_diffusion_weight_quantizers(
+        model, config, quantizer_state_dict=quantizer_state_dict, checkpoint=checkpoints.get("wgts-range")
+    )
+    scale_state_dict = apply_diffusion_weight_quantization(
+        model,
+        config,
+        quantizer_state_dict=quantizer_state_dict,
+        return_with_scale_state_dict=return_with_scale_state_dict,
+        dist=dist,
+        checkpoint=checkpoints.get("gptq"),
+    )
+    return quantizer_state_dict, branch_state_dict, scale_state_dict
 
-    skip_pre_modules = all(key in config.wgts.skips for key in model.get_prev_module_keys())
-    skip_post_modules = all(key in config.wgts.skips for key in model.get_post_module_keys())
+
+def _skips(model: DiffusionModelStruct, config: DiffusionQuantConfig) -> tuple[bool, bool]:
+    """Whether the modules before and after the blocks are skipped, which sets the pass length."""
+    return (
+        all(key in config.wgts.skips for key in model.get_prev_module_keys()),
+        all(key in config.wgts.skips for key in model.get_post_module_keys()),
+    )
+
+
+@torch.inference_mode()
+def calibrate_diffusion_low_rank_branches(
+    model: DiffusionModelStruct,
+    config: DiffusionQuantConfig,
+    branch_state_dict: dict[str, dict[str, torch.Tensor]],
+    checkpoint: "StageCheckpoint | None" = None,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Fit a low-rank branch to what each projection's weight quantizer will lose.
+
+    One pass over the blocks. Separated from the passes that follow because it finishes on its
+    own: what it produces is complete once the last block is done, and nothing later changes it.
+
+    With a checkpoint, each block's branches are kept as the block finishes and a later run skips
+    the blocks already done. Skipping is not free -- the pass still runs the model forward, because
+    a block is calibrated on what the blocks before it produced -- but the forward is minutes where
+    the search is hours, which is the whole difference between resuming and starting again.
+    """
+    logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
+    low_rank = config.wgts.low_rank
+    if not (config.wgts.enabled_low_rank and (not low_rank.compensate or low_rank.num_iters > 1)):
+        return branch_state_dict
+    # A checkpoint that covers every block is a complete branch state, and the pass below takes
+    # the same path it takes for a cache loaded from anywhere else.
+    if checkpoint is not None and len(checkpoint.completed) >= model.num_blocks:
+        branch_state_dict.update(checkpoint.load_all())
+    logger.info("* Adding low-rank branches to weights")
+    tools.logging.Formatter.indent_inc()
     with tools.logging.redirect_tqdm():
-        if not quantizer_state_dict:
-            if config.wgts.needs_calib_data:
-                iterable = iter_layer_activations(
+        if branch_state_dict:
+            for _, layer in tqdm(
+                model.get_named_layers(skip_pre_modules=True, skip_post_modules=True).items(),
+                desc="adding low-rank branches",
+                leave=False,
+                dynamic_ncols=True,
+            ):
+                calibrate_diffusion_block_low_rank_branch(
+                    layer=layer, config=config, branch_state_dict=branch_state_dict
+                )
+        else:
+            if checkpoint is not None and checkpoint.completed:
+                logger.info("- Resuming after %d block(s) already calibrated", len(checkpoint.completed))
+            for name, (layer, layer_cache, layer_kwargs) in tqdm(
+                iter_layer_activations(
                     model,
                     config,
                     needs_inputs_fn=get_needs_inputs_fn(model, config),
-                    skip_pre_modules=skip_pre_modules,
-                    skip_post_modules=skip_post_modules,
-                    cache_prefix="wgts-range",
-                )
-            else:
-                iterable = map(  # noqa: C417
-                    lambda kv: (kv[0], (kv[1], {}, {})),
-                    model.get_named_layers(
-                        skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules
-                    ).items(),
-                )
-            for _, (layer, layer_cache, layer_kwargs) in tqdm(
-                iterable,
-                desc="calibrating weight quantizers",
+                    skip_pre_modules=True,
+                    skip_post_modules=True,
+                    cache_prefix="lowrank",
+                ),
+                desc="calibrating low-rank branches",
                 leave=False,
-                total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
+                total=model.num_blocks,
                 dynamic_ncols=True,
             ):
-                update_diffusion_block_weight_quantizer_state_dict(
+                if checkpoint is not None and checkpoint.has(name):
+                    # Already searched, on a previous run. The branches still have to be attached
+                    # -- the blocks after this one are calibrated on what this one now produces.
+                    branch_state_dict.update(checkpoint.load(name))
+                    calibrate_diffusion_block_low_rank_branch(
+                        layer=layer, config=config, branch_state_dict=branch_state_dict
+                    )
+                    continue
+                known = set(branch_state_dict)
+                calibrate_diffusion_block_low_rank_branch(
                     layer=layer,
                     config=config,
-                    quantizer_state_dict=quantizer_state_dict,
+                    branch_state_dict=branch_state_dict,
                     layer_cache=layer_cache,
                     layer_kwargs=layer_kwargs,
                 )
+                if checkpoint is not None:
+                    checkpoint.record(
+                        name, {key: value for key, value in branch_state_dict.items() if key not in known}
+                    )
+    tools.logging.Formatter.indent_dec()
+    return branch_state_dict
+
+
+@torch.inference_mode()
+def calibrate_diffusion_weight_quantizers(
+    model: DiffusionModelStruct,
+    config: DiffusionQuantConfig,
+    quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
+    checkpoint: "StageCheckpoint | None" = None,
+) -> dict[str, dict[str, torch.Tensor | float | None]]:
+    """Settle each weight quantizer's range. A second pass, and complete on its own.
+
+    Nothing here changes the model, so a block that a previous run settled is skipped outright --
+    unlike the passes on either side, which have to reapply what they skip.
+    """
+    if quantizer_state_dict:
+        return quantizer_state_dict
+    if checkpoint is not None:
+        quantizer_state_dict.update(checkpoint.load_all())
+        if checkpoint.completed:
+            tools.logging.getLogger(f"{__name__}.WeightQuant").info(
+                "- Resuming after %d block(s) already settled", len(checkpoint.completed)
+            )
+    skip_pre_modules, skip_post_modules = _skips(model, config)
+    with tools.logging.redirect_tqdm():
+        if config.wgts.needs_calib_data:
+            iterable = iter_layer_activations(
+                model,
+                config,
+                needs_inputs_fn=get_needs_inputs_fn(model, config),
+                skip_pre_modules=skip_pre_modules,
+                skip_post_modules=skip_post_modules,
+                cache_prefix="wgts-range",
+            )
+        else:
+            iterable = map(  # noqa: C417
+                lambda kv: (kv[0], (kv[1], {}, {})),
+                model.get_named_layers(
+                    skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules
+                ).items(),
+            )
+        for name, (layer, layer_cache, layer_kwargs) in tqdm(
+            iterable,
+            desc="calibrating weight quantizers",
+            leave=False,
+            total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
+            dynamic_ncols=True,
+        ):
+            if checkpoint is not None and checkpoint.has(name):
+                continue
+            known = set(quantizer_state_dict)
+            update_diffusion_block_weight_quantizer_state_dict(
+                layer=layer,
+                config=config,
+                quantizer_state_dict=quantizer_state_dict,
+                layer_cache=layer_cache,
+                layer_kwargs=layer_kwargs,
+            )
+            if checkpoint is not None:
+                checkpoint.record(
+                    name, {key: value for key, value in quantizer_state_dict.items() if key not in known}
+                )
+    return quantizer_state_dict
+
+
+def _collect_block_weights(
+    layer: DiffusionModuleStruct | DiffusionBlockStruct,
+    scales: dict[str, torch.Tensor | float | None],
+) -> dict[str, tp.Any]:
+    """What a block looks like once it has been quantized: its weights, and its scales.
+
+    Kept on the host. The weights are the point -- this pass replaces them, so unlike the passes
+    before it there is no setting to recompute them from, and a block that is not kept has to be
+    quantized again from its activations.
+    """
+    weights = {}
+    for _key, module_name, module, _parent, _field in layer.named_key_modules():
+        module = module.linear if isinstance(module, ShiftedLinear) else module
+        if getattr(module, "weight", None) is not None:
+            weights[module_name] = module.weight.data.detach().to("cpu", copy=True)
+    return {"weights": weights, "scales": dict(scales)}
+
+
+def _restore_block_weights(
+    layer: DiffusionModuleStruct | DiffusionBlockStruct,
+    kept: dict[str, tp.Any],
+) -> dict[str, torch.Tensor | float | None]:
+    """Put a block that a previous run quantized back the way it left it.
+
+    The blocks after this one are quantized on activations that come through this one, so a
+    resumed run has to restore it before going on -- skipping it entirely would calibrate the
+    rest of the model against weights it will never be run with.
+    """
+    weights = kept["weights"]
+    restored = 0
+    for _key, module_name, module, _parent, _field in layer.named_key_modules():
+        module = module.linear if isinstance(module, ShiftedLinear) else module
+        saved = weights.get(module_name)
+        if saved is None or getattr(module, "weight", None) is None:
+            continue
+        if tuple(saved.shape) != tuple(module.weight.shape):
+            raise RuntimeError(
+                f"the checkpoint holds a {tuple(saved.shape)} weight for {module_name}, but the "
+                f"module is {tuple(module.weight.shape)}; the model is not the one it was written for"
+            )
+        module.weight.data.copy_(saved.to(device=module.weight.device, dtype=module.weight.dtype))
+        restored += 1
+    if restored != len(weights):
+        raise RuntimeError(
+            f"the checkpoint holds {len(weights)} weights for this block but {restored} were "
+            "restored; the block's modules are not the ones it was written for"
+        )
+    return kept["scales"]
+
+
+@torch.inference_mode()
+def apply_diffusion_weight_quantization(
+    model: DiffusionModelStruct,
+    config: DiffusionQuantConfig,
+    quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
+    return_with_scale_state_dict: bool = False,
+    dist: DistributedRuntime | None = None,
+    checkpoint: "StageCheckpoint | None" = None,
+) -> dict[str, torch.Tensor | float | None]:
+    """Replace every weight with its quantized value, running GPTQ where it is enabled.
+
+    The third pass, and the one that changes the model: a block is quantized on activations that
+    came through the blocks already quantized before it, which is why it cannot be merged with
+    either pass above.
+
+    Its checkpoint holds the quantized weights themselves, not settings. The passes before it can
+    recompute a block from a setting; this one replaces what it would have recomputed from, so
+    keeping a block means keeping what it produced. That costs the size of the model on disk and
+    is worth it for the same reason as the others: a neighbour taking the card at the fortieth
+    block of forty-six otherwise costs all forty.
+    """
+    dist = dist or get_distributed_runtime(initialize=False)
+    skip_pre_modules, skip_post_modules = _skips(model, config)
     scale_state_dict: dict[str, torch.Tensor | float | None] = {}
     if config.wgts.enabled_gptq:
         iterable = iter_layer_activations(
@@ -535,14 +705,17 @@ def quantize_diffusion_weights(
             lambda kv: (kv[0], (kv[1], {}, {})),
             model.get_named_layers(skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules).items(),
         )
-    for _, (layer, layer_cache, _) in tqdm(
+    for name, (layer, layer_cache, _) in tqdm(
         iterable,
         desc="quantizing weights",
         leave=False,
         total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
         dynamic_ncols=True,
     ):
-        layer_scale_state_dict = quantize_diffusion_block_weights(
+        if checkpoint is not None and checkpoint.has(name):
+            scale_state_dict.update(_restore_block_weights(layer, checkpoint.load(name)))
+            continue
+        layer_scales = quantize_diffusion_block_weights(
             layer=layer,
             config=config,
             layer_cache=layer_cache,
@@ -550,8 +723,10 @@ def quantize_diffusion_weights(
             return_with_scale_state_dict=return_with_scale_state_dict,
             dist=dist,
         )
-        scale_state_dict.update(layer_scale_state_dict)
-    return quantizer_state_dict, branch_state_dict, scale_state_dict
+        scale_state_dict.update(layer_scales)
+        if checkpoint is not None:
+            checkpoint.record(name, _collect_block_weights(layer, layer_scales))
+    return scale_state_dict
 
 
 @torch.inference_mode()

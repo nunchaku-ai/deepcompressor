@@ -22,6 +22,7 @@ from ..nn.struct import (
 )
 from .config import DiffusionQuantConfig
 from .sharding import iter_layer_activations
+from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 
 __all__ = ["smooth_diffusion"]
@@ -228,6 +229,7 @@ def smooth_diffusion(
     model: nn.Module | DiffusionModelStruct,
     config: DiffusionQuantConfig,
     smooth_cache: dict[str, torch.Tensor] | None = None,
+    checkpoint: "StageCheckpoint | None" = None,
 ) -> dict[str, torch.Tensor]:
     """Smooth the diffusion model.
 
@@ -249,11 +251,19 @@ def smooth_diffusion(
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
     smooth_cache = smooth_cache or {}
+    # A checkpoint covering every block is a complete cache, and the pass takes the same path it
+    # takes for one loaded from anywhere else.
+    if checkpoint is not None and not smooth_cache and len(checkpoint.completed) >= model.num_blocks:
+        smooth_cache.update(checkpoint.load_all())
     if config.smooth.enabled_proj and smooth_cache:
         assert smooth_cache.get("proj.fuse_when_possible", True) == config.smooth.proj.fuse_when_possible
     if not smooth_cache:
+        if checkpoint is not None and checkpoint.completed:
+            tools.logging.getLogger(__name__).info(
+                "- Resuming after %d block(s) already smoothed", len(checkpoint.completed)
+            )
         with tools.logging.redirect_tqdm():
-            for _, (layer, layer_cache, layer_kwargs) in tqdm(
+            for name, (layer, layer_cache, layer_kwargs) in tqdm(
                 iter_layer_activations(
                     model,
                     config,
@@ -267,6 +277,15 @@ def smooth_diffusion(
                 total=model.num_blocks,
                 dynamic_ncols=True,
             ):
+                if checkpoint is not None and checkpoint.has(name):
+                    # Already searched. The scale still has to be divided out of this block, or
+                    # the blocks after it are smoothed against activations it never produced.
+                    smooth_cache.update(checkpoint.load(name))
+                    smooth_diffusion_layer(
+                        layer=layer, config=config, smooth_cache=smooth_cache, layer_kwargs=layer_kwargs
+                    )
+                    continue
+                known = set(smooth_cache)
                 smooth_diffusion_layer(
                     layer=layer,
                     config=config,
@@ -274,6 +293,10 @@ def smooth_diffusion(
                     layer_cache=layer_cache,
                     layer_kwargs=layer_kwargs,
                 )
+                if checkpoint is not None:
+                    checkpoint.record(
+                        name, {key: value for key, value in smooth_cache.items() if key not in known}
+                    )
     else:
         for layer in model.block_structs:
             smooth_diffusion_layer(layer=layer, config=config, smooth_cache=smooth_cache)

@@ -30,6 +30,7 @@ from deepcompressor.app.diffusion.quant import (
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
+from deepcompressor.app.diffusion.quant.stage_checkpoint import StageCheckpoint
 from deepcompressor.app.diffusion.quant.utils import report_unkeyed_modules
 from deepcompressor.app.diffusion.selectors import expand_selector_args
 from deepcompressor.graph.spec import GraphTransformSpec
@@ -217,6 +218,43 @@ def prune_configured_graph_transform_sources(
     )
 
 
+def build_stage_checkpoints(
+    resume_dirpath: str,
+    config: DiffusionQuantConfig,
+    dist: DistributedPtqContext,
+) -> dict[str, StageCheckpoint]:
+    """One checkpoint per calibration pass, all under one directory.
+
+    The fingerprint is the cache key the configuration already computes for its stages, which is
+    exactly the question a resumed run needs answered: were the finished blocks produced by this
+    quantization, or a different one. Reusing it means the two cannot drift apart.
+
+    Args:
+        resume_dirpath (`str`):
+            Where to keep them. Empty disables the whole mechanism.
+        config (`DiffusionQuantConfig`):
+            The quantization configuration, read for its fingerprint.
+        dist (`DistributedPtqContext`):
+            Which rank this is; only the main one writes.
+
+    Returns:
+        `dict[str, StageCheckpoint]`:
+            Keyed by pass name -- ``smooth``, ``lowrank``, ``wgts-range``, ``gptq``.
+    """
+    if not resume_dirpath:
+        return {}
+    fingerprint = "|".join(config.generate_dirnames()) if hasattr(config, "generate_dirnames") else repr(config)
+    return {
+        stage: StageCheckpoint(
+            os.path.join(resume_dirpath, stage),
+            fingerprint,
+            enabled=True,
+            is_main_process=dist.is_main_process,
+        )
+        for stage in ("smooth", "lowrank", "wgts-range", "gptq")
+    }
+
+
 def ptq(  # noqa: C901
     model: DiffusionModelStruct,
     config: DiffusionQuantConfig,
@@ -228,6 +266,7 @@ def ptq(  # noqa: C901
     cache_read_only: bool = False,
     dist: DistributedPtqContext | None = None,
     probe_weights: dict[str, torch.Tensor] | None = None,
+    resume_dirpath: str = "",
 ) -> DiffusionModelStruct:
     """Post-training quantization of a diffusion model.
 
@@ -250,6 +289,10 @@ def ptq(  # noqa: C901
             Whether to use the shared cache only for loading.
         dist (`DistributedPtqContext` or `None`, *optional*, defaults to `None`):
             Shared distributed orchestration context.
+        resume_dirpath (`str`, *optional*, defaults to `""`):
+            Where each calibration pass leaves the blocks it finishes, so that a run interrupted
+            part way through resumes instead of starting again. Empty keeps the old behaviour, in
+            which a pass produces nothing until its last block.
         probe_weights (`dict[str, torch.Tensor]` or `None`, *optional*, defaults to `None`):
             A dictionary to fill with the weights as they stood just before quantization, for a
             probe to compare the quantized model against afterwards. Filled after smoothing,
@@ -276,6 +319,9 @@ def ptq(  # noqa: C901
     quant_acts = quant_ipts or quant_opts
     quant = quant_wgts or quant_acts
 
+    stage_checkpoints = build_stage_checkpoints(resume_dirpath, config, dist)
+    if stage_checkpoints:
+        logger.info("* Resumable: keeping finished blocks under %s", resume_dirpath)
     load_model_path, load_path, save_path = "", None, None
     if load_dirpath:
         load_path = DiffusionQuantCacheConfig(
@@ -342,7 +388,7 @@ def ptq(  # noqa: C901
                 logger.info(f"- Using {smooth_num_samples} samples for smooth calibration")
                 config.calib.num_samples = smooth_num_samples
             try:
-                smooth_cache = smooth_diffusion(model, config)
+                smooth_cache = smooth_diffusion(model, config, checkpoint=stage_checkpoints.get("smooth"))
             finally:
                 config.calib.num_samples = orig_num_samples
             if cache and not cache_read_only and cache.path.smooth:
@@ -422,6 +468,7 @@ def ptq(  # noqa: C901
             return_with_scale_state_dict=bool(save_dirpath),
             branch_only=branch_only,
             dist=dist.runtime,
+            checkpoints=stage_checkpoints,
         )
         if not branch_only and not quantizer_load_from and cache and not cache_read_only and cache.dirpath.wgts:
             logger.info(f"- Saving weight settings to {cache.path.wgts}")
