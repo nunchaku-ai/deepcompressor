@@ -124,8 +124,16 @@ def _quantize_key_module_weight(
     quantizer_state_dict: dict[str, dict[str, torch.Tensor | float | None]],
     layer_cache: dict[str, IOTensorsCache],
     return_with_quant: bool,
+    row_shard: tuple[int, int] | None = None,
 ):
-    """Quantize one key module's weight without touching the module."""
+    """Quantize one key module's weight without touching the module.
+
+    ``row_shard`` names ``(rank, world_size)`` and asks for only that rank's share of the output
+    rows. GPTQ eliminates along the input dimension and propagates each column's error into the
+    columns after it, so that axis is serial; the output rows never read one another, so they are
+    not. Only the GPTQ kernel takes it -- for anything else the whole weight is quantized, which
+    is what the caller expects when it does not ask for a share.
+    """
     logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
     module_key, module_name, module = task.key, task.name, task.module
     logger.debug("- Quantizing %s.weight", module_name)
@@ -137,11 +145,13 @@ def _quantize_key_module_weight(
     logger.debug("  + scale_dtype: %s", str(config_wgts.scale_dtypes))
     quantizer = DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key)
     quantizer.load_state_dict(quantizer_state_dict[module_name], device=module.weight.device)
+    extra = {"row_shard": row_shard} if row_shard is not None else {}
     return quantizer.quantize(
         module.weight.data,
         inputs=layer_cache[task.input_cache_name].inputs.front() if layer_cache else None,
         return_with_dequant=True,
         return_with_quant=return_with_quant,
+        **extra,
     )
 
 
@@ -186,6 +196,31 @@ def _collect_scale_state_dict(
     return scale_state_dict
 
 
+def _gather_row_shards(task: ProjectionGroup, local: torch.Tensor, dist: DistributedRuntime) -> torch.Tensor:
+    """Put a weight back together from the row shares the ranks each quantized.
+
+    Broadcast rather than an all-gather because that is the primitive at hand, and the traffic is
+    the same: every rank sends its own piece once. The shapes are exchanged first because an
+    uneven split gives the earlier ranks one more row group than the later ones, and a receiver
+    has to allocate before it can receive.
+    """
+    local = local.contiguous()
+    shapes = dist.all_gather_object(tuple(local.shape))
+    pieces = []
+    for rank, shape in enumerate(shapes):
+        piece = local if rank == dist.rank else torch.empty(shape, dtype=local.dtype, device=local.device)
+        dist.broadcast_tensor_(piece, src=rank)
+        pieces.append(piece)
+    gathered = torch.cat(pieces, dim=0)
+    weight = task.module.weight
+    if gathered.shape != weight.shape or gathered.dtype != weight.dtype:
+        raise RuntimeError(
+            f"Row shards of {task.name} rebuilt a {tuple(gathered.shape)} {gathered.dtype} weight, "
+            f"but the module holds {tuple(weight.shape)} {weight.dtype}."
+        )
+    return gathered
+
+
 def _quantize_block_weights_across_ranks(
     name: str,
     tasks: list[ProjectionGroup],
@@ -220,11 +255,46 @@ def _quantize_block_weights_across_ranks(
     # so if anyone wants the scales then everyone has to compute them.
     collect_scales = any(wants_scales for _, wants_scales in peers)
 
-    owners = greedy_task_assignments([task.module.weight.numel() for task in tasks], dist.world_size)
-    owner_by_index = {index: assignment.rank for assignment in owners for index in assignment.indexes}
+    costs = [task.module.weight.numel() for task in tasks]
+    # A module larger than a rank's fair share is the block's floor: handing it to one rank leaves
+    # the others waiting however many there are. Those get split by output rows across every rank
+    # instead, and the rest are packed as before.
+    fair_share = sum(costs) / dist.world_size if dist.world_size else 0
+    split_indexes = [index for index, cost in enumerate(costs) if cost > fair_share] if dist.world_size > 1 else []
+    packed_indexes = [index for index in range(len(tasks)) if index not in set(split_indexes)]
+    if split_indexes:
+        logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
+        logger.debug(
+            "- splitting %d module(s) of %s by output rows across %d ranks; packing the other %d",
+            len(split_indexes),
+            name,
+            dist.world_size,
+            len(packed_indexes),
+        )
+
+    owners = greedy_task_assignments([costs[index] for index in packed_indexes], dist.world_size)
+    owner_by_index = {
+        packed_indexes[position]: assignment.rank
+        for assignment in owners
+        for position in assignment.indexes
+    }
     local_results = {
-        index: _quantize_key_module_weight(tasks[index], config, quantizer_state_dict, layer_cache, collect_scales)
-        for index in owners[dist.rank].indexes
+        packed_indexes[position]: _quantize_key_module_weight(
+            tasks[packed_indexes[position]], config, quantizer_state_dict, layer_cache, collect_scales
+        )
+        for position in owners[dist.rank].indexes
+    }
+    # Every rank takes a share of each split module, so these are computed by all of them.
+    row_shards = {
+        index: _quantize_key_module_weight(
+            tasks[index],
+            config,
+            quantizer_state_dict,
+            layer_cache,
+            collect_scales,
+            row_shard=(dist.rank, dist.world_size),
+        )
+        for index in split_indexes
     }
     gc.collect()
     torch.cuda.empty_cache()
@@ -232,6 +302,14 @@ def _quantize_block_weights_across_ranks(
     local_scales: dict[str, torch.Tensor | float | None] = {}
     for index, task in enumerate(tasks):
         module = task.module
+        if index in row_shards:
+            result = row_shards.pop(index)
+            qweight = _gather_row_shards(task, result.data, dist)
+            if collect_scales:
+                local_scales.update(_collect_scale_state_dict(f"{task.name}.weight", config, result))
+            del result
+            _apply_quantized_weight(task, config, qweight)
+            continue
         result = local_results.pop(index, None)
         if result is None:
             qweight = torch.empty_like(module.weight.data, memory_format=torch.contiguous_format)

@@ -79,6 +79,8 @@ class QuantGptqKernel(BaseQuantKernel):
         inputs: TensorCache,
         quant_range: QuantRange | None = None,
         range_bound: RangeBound | None = None,
+        row_groups: slice | None = None,
+        row_shard: tuple[int, int] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Quantize the tensor.
@@ -122,6 +124,8 @@ class QuantGptqKernel(BaseQuantKernel):
             inputs=inputs,
             quant_range=quant_range,
             range_bound=range_bound,
+            row_groups=row_groups,
+            row_shard=row_shard,
         )
 
 
@@ -138,6 +142,8 @@ def gptq_quantize(  # noqa: C901
     inputs: TensorCache,
     quant_range: QuantRange | None = None,
     range_bound: RangeBound | None = None,
+    row_groups: slice | None = None,
+    row_shard: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Quantize the tensor using the GPTQ quantization kernel.
 
@@ -160,10 +166,31 @@ def gptq_quantize(  # noqa: C901
             The quantization range.
         range_bound (`RangeBound` or `None`, *optional*, defaults to `None`):
             The range bound.
+        row_groups (`slice` or `None`, *optional*, defaults to `None`):
+            Which of the weight's output row groups to quantize, or all of them.
+
+            The elimination runs along the input dimension, and the error of a column is
+            propagated into every column after it -- so that axis cannot be divided. The output
+            dimension can: the Cholesky factor is built from the inputs alone and is read-only
+            here, and the per-column update is an outer product of a per-row error against one
+            shared row of that factor. No row reads another row, so quantizing a slice of them
+            gives exactly what quantizing all of them would have given for those rows.
+
+            That is what lets one weight be spread over several ranks. A block whose feed-forward
+            is half its weight bounds the whole block at about twice the serial time no matter how
+            many ranks it is given, because the largest module is one rank's serial work; splitting
+            that module by rows removes the bound. The Cholesky is recomputed per slice rather than
+            shared, which costs nothing in wall time because the slices run at the same moment.
+
+        row_shard (`tuple[int, int]` or `None`, *optional*, defaults to `None`):
+            ``(rank, world_size)``, as an alternative to naming the rows outright. The grouping is
+            known here and not by the caller, so the split is worked out here -- identically on
+            every rank, which is what lets the pieces be exchanged without also exchanging the
+            boundaries.
 
     Returns:
         `torch.Tensor`:
-            The quantized tensor in the shape of ``view_shape``.
+            The quantized tensor in the shape of ``view_shape``, or of this rank's share of it.
     """
     view_tensor = tensor.view(view_shape)
     view_shape = view_tensor.shape  # remove any -1 in the view_shape
@@ -232,6 +259,28 @@ def gptq_quantize(  # noqa: C901
     del hessian, hessian_diag, hessian_diag_mean, num_inv_tries
     # endregion
     # region step 6: quantize the tensor
+    if row_shard is not None:
+        # The caller says which rank it is; the grouping is known here and nowhere else, so the
+        # split is worked out here too. Contiguous, remainder to the earlier ranks, and computed
+        # identically on every rank so the pieces line up without being exchanged.
+        assert row_groups is None, "give either a row slice or a shard, not both"
+        _rank, _world = row_shard
+        _base, _extra = divmod(num_row_groups, _world)
+        _start = _rank * _base + min(_rank, _extra)
+        row_groups = slice(_start, _start + _base + (1 if _rank < _extra else 0))
+    if row_groups is not None:
+        # Narrowed here because this is where the row axis is one dimension: the tensor is
+        # (#g0 * gs0, columns) and the scale is (#g0, 1, groups), so a slice of row groups is a
+        # slice of the first dimension of each -- taken together so they stay in step.
+        first, last, _ = row_groups.indices(num_row_groups)
+        reshaped_tensor = reshaped_tensor[first * row_group_size : last * row_group_size]
+        reshaped_scale = reshaped_scale[first:last]
+        if not zero_is_number:
+            reshaped_zero = reshaped_zero[first:last]
+        num_row_groups = last - first
+        # The shape the result is folded back into names the row-group count, so it has to be
+        # narrowed with everything else or the fold at the end reads a count that no longer holds.
+        view_shape = torch.Size((num_row_groups,) + tuple(view_shape[1:]))
     qtensor = torch.zeros_like(reshaped_tensor)
     for c_start in range(0, num_columns, gptq_config.block_size):
         c_end = min(c_start + gptq_config.block_size, num_columns)
