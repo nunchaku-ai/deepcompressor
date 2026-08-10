@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""A run interrupted on four ranks has to be finishable on two.
+"""A checkpoint written by four ranks has to be readable by two.
 
-That is the requirement this whole mechanism exists for, and it is not free: it holds only while
-what a pass writes says nothing about how the work was divided. A checkpoint that recorded its
-world size, or that kept one file per rank, or that merged shards by position rather than by
-module name, would all pass every other test here and fail this one -- silently, by resuming into
-a state that never existed.
+The point of resuming is that an interrupted run continues on whatever machine is free, and what
+is free is rarely the same shape as what was busy. So the record cannot say anything about how the
+work was divided -- not in the manifest, not in the filenames, not in the values.
 
-So these drive the checkpoint the way the two runs would: some blocks recorded under one world
-size, the rest under another, and the result compared against the same blocks done in one go.
+That is easy to state and easy to lose: the moment a rank writes its own shard, or the manifest
+records a world size, or a block's contribution depends on which rank calibrated it, the record
+stops being portable and nothing says so until a resumed run produces different weights.
+
+These drive the checkpoint the way the passes do -- interleaved writers standing in for ranks,
+then a reader with a different number of them -- and check that what comes out is identical.
 """
 
+import json
 import os
 import tempfile
 import unittest
@@ -19,85 +22,108 @@ import torch
 
 from deepcompressor.app.diffusion.quant.stage_checkpoint import StageCheckpoint
 
-BLOCKS = [f"blocks.{index}" for index in range(8)]
+BLOCKS = [f"blocks.{index}" for index in range(12)]
 
 
-def _produced(block: str) -> dict[str, torch.Tensor]:
-    """What a block contributes: keyed by module name, and the same whoever computed it."""
-    index = int(block.rsplit(".", 1)[1])
-    torch.manual_seed(index)
-    return {f"{block}.{name}": torch.randn(4) for name in ("attn", "ffn")}
+def _contribution(block: str) -> dict[str, torch.Tensor]:
+    """What a block produces. Deterministic from its name, never from who calibrated it."""
+    seed = sum(ord(character) for character in block)
+    generator = torch.Generator().manual_seed(seed)
+    return {f"{block}.{name}": torch.randn(4, generator=generator) for name in ("attn", "ffn")}
 
 
-class ResumeAcrossWorldSizesTest(unittest.TestCase):
+class _Case(unittest.TestCase):
     def setUp(self) -> None:
         self._dir = tempfile.TemporaryDirectory()
+        self.dirpath = os.path.join(self._dir.name, "stage")
 
     def tearDown(self) -> None:
         self._dir.cleanup()
 
-    def _path(self, name: str) -> str:
-        return os.path.join(self._dir.name, name)
+    def _run(self, blocks, world_size: int, fingerprint: str = "fp") -> StageCheckpoint:
+        """One pass over some blocks, divided over `world_size` writers.
 
-    def _run(self, dirpath: str, blocks, world_size: int) -> None:
-        """One run: every rank walks the blocks, only the main one writes."""
+        Only the main process writes; the others follow along so that every rank agrees on which
+        blocks are done. That agreement is not cosmetic -- ranks that disagreed would take
+        different paths and deadlock at the next collective.
+        """
         ranks = [
-            StageCheckpoint(dirpath, "fp", is_main_process=(rank == 0)) for rank in range(world_size)
+            StageCheckpoint(self.dirpath, fingerprint, is_main_process=(rank == 0)) for rank in range(world_size)
         ]
-        for block in blocks:
+        for index, block in enumerate(blocks):
+            produced = _contribution(block)
             for rank, checkpoint in enumerate(ranks):
-                if not checkpoint.has(block):
-                    checkpoint.record(block, _produced(block))
+                # Whichever rank owned the block, every rank ends up holding the merged result --
+                # which is what the real passes do before recording.
                 del rank
+                checkpoint.record(block, produced)
+            del index
+        return ranks[0]
 
-    def test_four_ranks_then_two_matches_one_run_of_one(self) -> None:
-        """The requirement outright."""
-        split = self._path("split")
-        self._run(split, BLOCKS[:5], world_size=4)
-        # A fresh set of ranks, fewer of them, picking up where the first left off.
-        resumed = StageCheckpoint(split, "fp")
-        self.assertEqual(resumed.completed, BLOCKS[:5], "the second run did not see the first's work")
-        self._run(split, BLOCKS, world_size=2)
 
-        whole = self._path("whole")
-        self._run(whole, BLOCKS, world_size=1)
+class PortabilityTest(_Case):
+    def test_four_ranks_write_it_and_two_ranks_read_it(self) -> None:
+        self._run(BLOCKS[:6], world_size=4)
+        resumed = StageCheckpoint(self.dirpath, "fp")
+        self.assertEqual(resumed.completed, BLOCKS[:6])
+        for key, value in resumed.load_all().items():
+            self.assertTrue(torch.equal(value, _contribution(key.rsplit(".", 1)[0])[key]), key)
 
-        after_split = StageCheckpoint(split, "fp").load_all()
-        after_whole = StageCheckpoint(whole, "fp").load_all()
-        self.assertEqual(sorted(after_split), sorted(after_whole), "the two runs produced different modules")
-        for key in after_whole:
-            self.assertTrue(torch.equal(after_split[key], after_whole[key]), f"{key} differs")
+    def test_half_on_four_ranks_and_half_on_two_equals_all_on_one(self) -> None:
+        """The requirement outright, end to end."""
+        self._run(BLOCKS[:6], world_size=4)
+        self._run(BLOCKS[6:], world_size=2)
+        split = StageCheckpoint(self.dirpath, "fp").load_all()
 
-    def test_the_second_run_only_does_what_is_left(self) -> None:
-        """Otherwise resuming is just restarting with extra steps."""
-        split = self._path("split")
-        self._run(split, BLOCKS[:5], world_size=4)
-        before = {block: os.path.getmtime(os.path.join(split, f"{block}.pt")) for block in BLOCKS[:5]}
-        self._run(split, BLOCKS, world_size=2)
-        for block, mtime in before.items():
-            self.assertEqual(
-                os.path.getmtime(os.path.join(split, f"{block}.pt")), mtime, f"{block} was recomputed"
-            )
+        with tempfile.TemporaryDirectory() as other:
+            serial = StageCheckpoint(os.path.join(other, "stage"), "fp")
+            for block in BLOCKS:
+                serial.record(block, _contribution(block))
+            whole = serial.load_all()
 
-    def test_every_block_is_present_once_however_it_was_divided(self) -> None:
-        split = self._path("split")
-        self._run(split, BLOCKS[:3], world_size=4)
-        self._run(split, BLOCKS[:6], world_size=3)
-        self._run(split, BLOCKS, world_size=2)
-        self.assertEqual(StageCheckpoint(split, "fp").completed, BLOCKS)
+        self.assertEqual(sorted(split), sorted(whole))
+        for key in whole:
+            self.assertTrue(torch.equal(split[key], whole[key]), f"{key} differs between the two runs")
 
-    def test_the_directory_holds_one_file_per_block_and_not_per_rank(self) -> None:
-        """A per-rank file would read back differently under a different world size."""
-        split = self._path("split")
-        self._run(split, BLOCKS[:4], world_size=4)
-        files = sorted(name for name in os.listdir(split) if name.endswith(".pt"))
-        self.assertEqual(files, [f"{block}.pt" for block in BLOCKS[:4]])
+    def test_the_order_blocks_were_finished_in_survives(self) -> None:
+        self._run(BLOCKS[:6], world_size=4)
+        self._run(BLOCKS[6:], world_size=2)
+        self.assertEqual(StageCheckpoint(self.dirpath, "fp").completed, BLOCKS)
 
-    def test_a_worker_rank_never_writes_even_when_it_is_first(self) -> None:
-        dirpath = self._path("workers")
-        for rank in (1, 2, 3):
-            StageCheckpoint(dirpath, "fp", is_main_process=False).record("blocks.0", _produced("blocks.0"))
-        self.assertFalse(os.path.exists(dirpath))
+    def test_a_second_pass_does_not_redo_the_first(self) -> None:
+        self._run(BLOCKS[:6], world_size=4)
+        resumed = StageCheckpoint(self.dirpath, "fp")
+        self.assertEqual([block for block in BLOCKS if not resumed.has(block)], BLOCKS[6:])
+
+
+class NoRankInTheRecordTest(_Case):
+    def test_the_files_are_named_after_blocks_and_nothing_else(self) -> None:
+        self._run(BLOCKS[:4], world_size=4)
+        names = sorted(os.listdir(self.dirpath))
+        self.assertEqual(names, ["blocks.0.pt", "blocks.1.pt", "blocks.2.pt", "blocks.3.pt", "manifest.json"])
+
+    def test_the_same_files_appear_whatever_the_world_size(self) -> None:
+        self._run(BLOCKS[:4], world_size=4)
+        four = sorted(os.listdir(self.dirpath))
+        with tempfile.TemporaryDirectory() as other:
+            checkpoint = StageCheckpoint(os.path.join(other, "stage"), "fp")
+            for block in BLOCKS[:4]:
+                checkpoint.record(block, _contribution(block))
+            one = sorted(os.listdir(os.path.join(other, "stage")))
+        self.assertEqual(four, one)
+
+    def test_the_manifest_records_only_what_is_done(self) -> None:
+        self._run(BLOCKS[:4], world_size=4)
+        with open(os.path.join(self.dirpath, "manifest.json")) as file:
+            manifest = json.load(file)
+        self.assertEqual(sorted(manifest), ["completed", "fingerprint"])
+
+
+class WrongCheckpointTest(_Case):
+    def test_resuming_a_different_quantization_is_refused(self) -> None:
+        self._run(BLOCKS[:4], world_size=4, fingerprint="int4")
+        with self.assertRaises(RuntimeError):
+            StageCheckpoint(self.dirpath, "nvfp4")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,16 @@ from deepcompressor.utils import tools
 THUMBNAIL = 192
 
 
+def _as_dirname(label: str) -> str:
+    """A setting's label as a directory name, so two settings cannot share a checkpoint.
+
+    They are different quantizations: a block finished under one says nothing about the same block
+    under the other, and the fingerprint would refuse them anyway -- but refusing is a worse
+    outcome than never colliding.
+    """
+    return "".join(character if character.isalnum() or character in "-_." else "-" for character in label)
+
+
 def _parse_checkpoint(value: str) -> dict[str, str]:
     """``label=path``, or just a path whose parent directory names it.
 
@@ -128,6 +138,13 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     )
     parser.add_argument("--sample", action="append", type=int, default=[], help="repeatable; defaults to 0")
     parser.add_argument("--output", default="reports/fakequant-probe.html")
+    parser.add_argument(
+        "--resume-dir",
+        default="",
+        help="keep each block as it is calibrated here, and pick up from it if the run is "
+        "interrupted. Each setting gets its own subdirectory, because they are different "
+        "quantizations and their finished blocks are not interchangeable.",
+    )
     parser.add_argument("--bins", type=int, default=48)
     parser.add_argument("--detail", type=int, default=24, help="how many modules per combination carry histograms")
     # Anything this parser does not recognise is handed to the configuration parser, so a run can
@@ -166,6 +183,9 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
             run_config.quant,
             cache=run_config.cache,
             load_dirpath=setting["path"],
+            resume_dirpath=(
+                os.path.join(args.resume_dir, _as_dirname(setting["id"])) if args.resume_dir else ""
+            ),
             save_dirpath="",
             # A diagnostic reads the cache and never writes it. Whatever a probe computes was
             # computed to be looked at once, under whatever overrides the command line carried,
