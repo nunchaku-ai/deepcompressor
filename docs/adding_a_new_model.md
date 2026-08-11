@@ -84,6 +84,13 @@ python -m deepcompressor.app.diffusion.ptq \
   --model <model> --format nvfp4 --recipe w4a4-svd-gptq --preset accurate
 ```
 
+The ordered table in `deepcompressor/app/diffusion/quant/layers.py` decides every layer on its own;
+`quant.layers` rules are read after it and win. There is no second place to list a layer, so per-section
+`skips` lists in a model YAML are ignored. One role has no entry in the table: if your block layout
+passes `mod` or `add_mod`, or your struct assigns `mod_key` itself, then your model has modules under
+`transformer_mod` and your YAML has to say what they get. Nothing else does, and without a rule they
+are quantized like the body.
+
 If the model is exported to Nunchaku, write a `ModelExportSpec` under
 `deepcompressor/backend/nunchaku/specs/` and assign it to the plugin's `export_spec`. That assignment
 is the whole enrolment: the converter asks the plugins what can be exported and keeps no list of its

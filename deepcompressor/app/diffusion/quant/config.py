@@ -2,7 +2,6 @@
 """Quantization config."""
 
 import os
-import typing as tp
 from dataclasses import dataclass, field
 
 import torch
@@ -495,26 +494,30 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
             dict[str, bool]: The organized flags.
         """
         key_map = type(self)._key_map
-        if self.layers or self.recipe:
-            body_tier = "w4a16" if self.recipe == "w4a16-gptq" else "w4a4"
-            decisions = expand_layer_overrides(key_map, self.layers, body_tier=body_tier)
+        # The ordered role table decides every skip list, always and on its own. It is not gated on
+        # a configuration opting in, because then whether a layer is quantized would depend on
+        # whether some unrelated rule happens to be present; and it replaces rather than extends the
+        # lists a configuration file wrote, so that the table is the one place to read. A
+        # configuration says what it wants differently by adding a `layers` rule, not by listing
+        # keys a second time.
+        body_tier = "w4a16" if self.recipe == "w4a16-gptq" else "w4a4"
+        decisions = expand_layer_overrides(key_map, self.layers, body_tier=body_tier)
 
-            def disabled(field: str) -> list[str]:
-                return sorted(key for key, decision in decisions.items() if not getattr(decision, field))
+        def disabled(field: str) -> list[str]:
+            return sorted(key for key, decision in decisions.items() if not getattr(decision, field))
 
-            def apply_rules(existing: list[str], resolved: tp.Iterable[str]) -> list[str]:
-                return sorted(set(resolved) if self.layers else set(existing) | set(resolved))
-
-            self.wgts.skips = apply_rules(self.wgts.skips, disabled("wgts"))
-            self.ipts.skips = apply_rules(self.ipts.skips, disabled("ipts"))
-            if self.enabled_opts:
-                self.opts.skips = apply_rules(self.opts.skips, disabled("opts"))
+        if self.wgts is not None:
+            self.wgts.skips = disabled("wgts")
             if self.wgts.low_rank is not None:
-                self.wgts.low_rank.skips = apply_rules(self.wgts.low_rank.skips, disabled("svd"))
+                self.wgts.low_rank.skips = disabled("svd")
             if self.wgts.kernel_gptq is not None:
-                self.wgts.kernel_gptq.skips = apply_rules(self.wgts.kernel_gptq.skips, disabled("gptq"))
-            if self.smooth is not None and self.smooth.proj is not None:
-                self.smooth.proj.skips = apply_rules(self.smooth.proj.skips, disabled("smooth"))
+                self.wgts.kernel_gptq.skips = disabled("gptq")
+        if self.ipts is not None:
+            self.ipts.skips = disabled("ipts")
+        if self.opts is not None and self.enabled_opts:
+            self.opts.skips = disabled("opts")
+        if self.smooth is not None and self.smooth.proj is not None:
+            self.smooth.proj.skips = disabled("smooth")
         wgts_skip_set, ipts_skip_set, opts_skip_set = set(), set(), set()
         if self.wgts is not None:
             wgts_skips = []

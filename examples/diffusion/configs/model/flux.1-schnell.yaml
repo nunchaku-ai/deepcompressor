@@ -6,8 +6,6 @@ eval:
   guidance_scale: 0
   protocol: fmeuler{num_steps}-g{guidance_scale}
 quant:
-  layers:
-  - {match: "role:transformer_mod", tier: w4a4}
   calib:
     batch_size: 16
   wgts:
@@ -19,30 +17,12 @@ quant:
     low_rank:
       sample_batch_size: 32
       sample_size: -1
-    skips: 
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - down_sample
-    - up_sample
   ipts:
     calib_range:
       element_batch_size: 64
       sample_batch_size: 32
       element_size: 512
       sample_size: -1
-    skips: 
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - transformer_norm
-    - transformer_add_norm
-    - down_sample
-    - up_sample
   opts:
     calib_range:
       element_batch_size: 64

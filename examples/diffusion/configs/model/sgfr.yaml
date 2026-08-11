@@ -9,8 +9,6 @@ eval:
   guidance_scale: 1.0
   protocol: fmeuler{num_steps}-g{guidance_scale}
 quant:
-  layers:
-  - {match: "role:transformer_mod", tier: w4a4}
   calib:
     data: sgfr
     path: datasets/{dtype}/{model}/{protocol}/{data}/s512

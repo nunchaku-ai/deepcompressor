@@ -80,7 +80,11 @@ def _builtin_layer_overrides(body_tier: str = "w4a4") -> tuple[LayerQuantOverrid
         LayerQuantOverride(match="role:ffn_add", tier=body_tier),
         LayerQuantOverride(match="role:transformer_norm", tier="w4a16"),
         LayerQuantOverride(match="role:transformer_add_norm", tier="w4a16"),
-        LayerQuantOverride(match="role:transformer_mod", tier="w4a16"),
+        # `transformer_mod` is deliberately absent. Only a model that keeps its modulation outside
+        # the norms has modules under that role, and both that do say what they want in their own
+        # configuration. A default here would name the role in every model's skip lists, including
+        # the models that have nothing under it, and the skip lists are what caches are named after.
+        # A plugin that wires up `mod` has to add its own rule.
     )
 
 
