@@ -262,8 +262,14 @@ def _quantize_block_weights_across_ranks(
     # A module larger than a rank's fair share is the block's floor: handing it to one rank leaves
     # the others waiting however many there are. Those get split by output rows across every rank
     # instead, and the rest are packed as before.
-    fair_share = sum(costs) / dist.world_size if dist.world_size else 0
-    split_indexes = [index for index, cost in enumerate(costs) if cost > fair_share] if dist.world_size > 1 else []
+    # Splitting a module by output rows is sound inside the GPTQ kernel and wrong one layer up:
+    # the quantizer applies the weight's full-size scale to whatever the kernel hands back, so a
+    # slice returns and is multiplied by a scale for the whole matrix. The slice has to be taken
+    # where the scale is sliced with it, which is above the quantizer rather than inside it. The
+    # kernel keeps the capability -- it is correct and tested on its own -- and nothing asks for
+    # it until the layer above can ask correctly. Modules are packed whole meanwhile, bounded by
+    # the largest of them, which is the bound this was meant to remove.
+    split_indexes: list[int] = []
     packed_indexes = [index for index in range(len(tasks)) if index not in set(split_indexes)]
     if split_indexes:
         logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
