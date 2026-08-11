@@ -680,5 +680,45 @@ class NothingHappenedTest(unittest.TestCase):
         self.assertIn("z", packed["err"], "without the mark the drawing cannot tell this range is invented")
 
 
+class ThinningTest(unittest.TestCase):
+    """A module without a card carries four numbers, whatever figures exist.
+
+    The rule used to be a list of figures to remove, which is a rule that fails silently every
+    time a figure is added: the new one is kept for every module in the model, and the page grows
+    by megabytes that nothing draws.
+    """
+
+    def _payload(self, count: int = 40) -> dict:
+        modules = [
+            {
+                "n": f"block.{index}",
+                "w": {"e": 0.1, "db": 20.0, "cos": 0.99, "mx": 0.5, "ref": {"c": [1]}, "err": {"c": [1]},
+                      "j": {"c": [1]}, "ch": [0.1], "something_added_later": [1, 2, 3]},
+            }
+            for index in range(count)
+        ]
+        return {"metadata": {}, "checkpoints": [], "samples": [], "pairs": {"a": {"0": {"modules": modules}}}}
+
+    def _thinned(self, **kwargs) -> list[dict]:
+        from deepcompressor.nn.probe_report import thin_payload
+
+        return thin_payload(self._payload(), **kwargs)["pairs"]["a"]["0"]["modules"]
+
+    def test_a_module_without_a_card_keeps_only_its_scalars(self) -> None:
+        self.assertEqual(sorted(self._thinned(detail=4)[10]["w"]), ["cos", "db", "e", "mx"])
+
+    def test_a_figure_nobody_thought_of_is_dropped_too(self) -> None:
+        """The point of stating the rule as what to keep."""
+        self.assertNotIn("something_added_later", self._thinned(detail=4)[10]["w"])
+
+    def test_the_ones_with_cards_keep_everything(self) -> None:
+        kept = self._thinned(detail=4)[0]["w"]
+        for field in ("ref", "err", "j", "ch", "something_added_later"):
+            self.assertIn(field, kept)
+
+    def test_a_named_module_keeps_its_figures_wherever_it_ranks(self) -> None:
+        kept = self._thinned(detail=1, detail_match=r"block\.37$")[37]["w"]
+        self.assertIn("j", kept)
+
 if __name__ == "__main__":
     unittest.main()

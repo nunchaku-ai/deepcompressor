@@ -637,17 +637,29 @@ def _thin_records(
     return {
         **pair,
         "modules": [
-            module if index in keep else _without_histograms(module) for index, module in enumerate(modules)
+            module if index in keep else _without_figures(module) for index, module in enumerate(modules)
         ],
     }
 
 
-def _without_histograms(module: dict[str, tp.Any]) -> dict[str, tp.Any]:
+SCALARS = ("e", "db", "cos", "mx")
+"""What every module carries whether or not it gets a card: relative error, decibels, cosine, and
+the largest single error. Four numbers, and the table and the profile are drawn from them."""
+
+
+def _without_figures(module: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    """Keep the scalars, drop everything else.
+
+    Stated as what to keep rather than what to drop. It used to name the two histograms to remove,
+    which meant a figure added later was kept for every module in the model by default -- and it
+    was: the first two figures added after that carried 2.2 MiB of a 2.8 MiB page for modules that
+    have no card to draw them on. A list of four scalars does not have that failure mode.
+    """
     stripped = dict(module)
     for field in ("w", "i", "o"):
         comparison = stripped.get(field)
         if isinstance(comparison, dict):
-            stripped[field] = {key: value for key, value in comparison.items() if key not in ("ref", "err")}
+            stripped[field] = {key: value for key, value in comparison.items() if key in SCALARS}
     return stripped
 
 
