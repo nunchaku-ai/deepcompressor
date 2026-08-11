@@ -255,6 +255,13 @@ def smooth_diffusion(
     # takes for one loaded from anywhere else.
     if checkpoint is not None and not smooth_cache and len(checkpoint.completed) >= model.num_blocks:
         smooth_cache.update(checkpoint.load_all())
+        if config.smooth.enabled_proj:
+            # Restored here because it belongs to the stage rather than to any block: it is
+            # written once at the end of the pass, so no block's record contains it and a cache
+            # rebuilt from the blocks alone would be missing it. What it guards against -- a
+            # cache built under a different setting -- the checkpoint's fingerprint already
+            # refuses, and over the whole configuration rather than this one flag.
+            smooth_cache.setdefault("proj.fuse_when_possible", config.smooth.proj.fuse_when_possible)
     if config.smooth.enabled_proj and smooth_cache:
         assert smooth_cache.get("proj.fuse_when_possible", True) == config.smooth.proj.fuse_when_possible
     if not smooth_cache:

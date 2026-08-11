@@ -582,8 +582,14 @@ def calibrate_diffusion_weight_quantizers(
                 "- Resuming after %d block(s) already settled", len(checkpoint.completed)
             )
     skip_pre_modules, skip_post_modules = _skips(model, config)
+    layers = model.get_named_layers(skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules)
+    # Activations are collected by running the model, which is the expensive half of this pass --
+    # and it is pure waste when every block is going to be skipped. A resumed run used to pay it
+    # in full to arrive at a loop that did nothing, so a stage that was finished still cost the
+    # forward over every block of it.
+    needs_activations = config.wgts.needs_calib_data and not _checkpoint_covers(checkpoint, layers)
     with tools.logging.redirect_tqdm():
-        if config.wgts.needs_calib_data:
+        if needs_activations:
             iterable = iter_layer_activations(
                 model,
                 config,
@@ -593,12 +599,7 @@ def calibrate_diffusion_weight_quantizers(
                 cache_prefix="wgts-range",
             )
         else:
-            iterable = map(  # noqa: C417
-                lambda kv: (kv[0], (kv[1], {}, {})),
-                model.get_named_layers(
-                    skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules
-                ).items(),
-            )
+            iterable = map(lambda kv: (kv[0], (kv[1], {}, {})), layers.items())  # noqa: C417
         for name, (layer, layer_cache, layer_kwargs) in tqdm(
             iterable,
             desc="calibrating weight quantizers",
@@ -621,6 +622,16 @@ def calibrate_diffusion_weight_quantizers(
                     name, {key: value for key, value in quantizer_state_dict.items() if key not in known}
                 )
     return quantizer_state_dict
+
+
+def _checkpoint_covers(checkpoint: "StageCheckpoint | None", names: "tp.Iterable[str]") -> bool:
+    """Whether a previous run finished every layer this pass would visit.
+
+    Asked by name rather than by count. The count a pass visits is the blocks plus whichever of
+    the pre- and post-modules it does not skip, and that arithmetic is written out in three places
+    already; a name that is present is present whatever the arithmetic says.
+    """
+    return checkpoint is not None and all(checkpoint.has(name) for name in names)
 
 
 def _collect_block_weights(
@@ -697,7 +708,10 @@ def apply_diffusion_weight_quantization(
     dist = dist or get_distributed_runtime(initialize=False)
     skip_pre_modules, skip_post_modules = _skips(model, config)
     scale_state_dict: dict[str, torch.Tensor | float | None] = {}
-    if config.wgts.enabled_gptq:
+    layers = model.get_named_layers(skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules)
+    # Restoring a checkpointed block writes weights the checkpoint already holds, and reads no
+    # activations to do it -- so a run that restores every block has nothing to collect them for.
+    if config.wgts.enabled_gptq and not _checkpoint_covers(checkpoint, layers):
         iterable = iter_layer_activations(
             model,
             config,
@@ -707,10 +721,7 @@ def apply_diffusion_weight_quantization(
             cache_prefix="gptq",
         )
     else:
-        iterable = map(  # noqa: C417
-            lambda kv: (kv[0], (kv[1], {}, {})),
-            model.get_named_layers(skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules).items(),
-        )
+        iterable = map(lambda kv: (kv[0], (kv[1], {}, {})), layers.items())  # noqa: C417
     for name, (layer, layer_cache, _) in tqdm(
         iterable,
         desc="quantizing weights",

@@ -13,6 +13,7 @@ it, and that a checkpoint from a different configuration is refused rather than 
 import json
 import os
 import tempfile
+import types
 import unittest
 
 import torch
@@ -141,6 +142,90 @@ class RankIndependenceTest(_Case):
             text = file.read().lower()
         for word in ("rank", "world", "gpu", "device"):
             self.assertNotIn(word, text, f"the manifest records {word}")
+
+
+def _struct(num_blocks: int):
+    """A model struct that knows only how many blocks it has, which is all a resume asks it."""
+    from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
+
+    class _Struct(DiffusionModelStruct):
+        @property
+        def num_blocks(self) -> int:
+            return num_blocks
+
+        @property
+        def block_structs(self) -> list:
+            return []
+
+        def get_prev_module_keys(self) -> list[str]:
+            return []
+
+        def get_post_module_keys(self) -> list[str]:
+            return []
+
+        def _get_iter_block_activations_args(self, *args, **kwargs):
+            raise AssertionError("a resumed pass should not be collecting activations")
+
+    return object.__new__(_Struct)
+
+
+class StageWideEntryTest(unittest.TestCase):
+    """A cache rebuilt from a checkpoint has to be the cache, not most of it.
+
+    The smoothing cache carries one entry that is not a block's: whether projections were fused,
+    written once after the last block. No block's record contains it, so a cache rebuilt from the
+    records alone arrives without it -- and the pass then reads the default, compares it against
+    the setting, and stops the run on an assertion. Which is the checkpoint being wrong about what
+    it holds, not the setting being wrong.
+    """
+
+    def _resume(self, fuse: bool, held: dict) -> dict:
+        from deepcompressor.app.diffusion.quant.smooth import smooth_diffusion
+
+        model = _struct(len(held))
+        config = types.SimpleNamespace(
+            smooth=types.SimpleNamespace(
+                enabled_attn=False,
+                enabled_proj=True,
+                proj=types.SimpleNamespace(fuse_when_possible=fuse),
+            )
+        )
+        with tempfile.TemporaryDirectory() as dirpath:
+            checkpoint = StageCheckpoint(dirpath, "f")
+            for name, payload in held.items():
+                checkpoint.record(name, payload)
+            return smooth_diffusion(model, config, checkpoint=StageCheckpoint(dirpath, "f"))
+
+    def test_the_entry_comes_back_when_the_cache_is_rebuilt(self) -> None:
+        for fuse in (True, False):
+            with self.subTest(fuse=fuse):
+                cache = self._resume(fuse, {"blocks.0": {"a": torch.ones(2)}})
+                self.assertEqual(cache["proj.fuse_when_possible"], fuse)
+
+    def test_the_blocks_come_back_too(self) -> None:
+        """The entry is restored beside what the checkpoint holds, not instead of it."""
+        cache = self._resume(False, {"blocks.0": {"a": torch.ones(2)}, "blocks.1": {"b": torch.zeros(2)}})
+        self.assertEqual(sorted(k for k in cache if not k.startswith("proj.")), ["a", "b"])
+
+    def test_a_run_that_does_not_smooth_projections_gains_nothing(self) -> None:
+        """Nothing reads the entry then, and inventing it would be inventing a fact."""
+        from deepcompressor.app.diffusion.quant.smooth import smooth_diffusion
+
+        model = _struct(1)
+        config = types.SimpleNamespace(
+            smooth=types.SimpleNamespace(
+                enabled_attn=False,
+                enabled_proj=False,
+                proj=types.SimpleNamespace(fuse_when_possible=False),
+            )
+        )
+        with tempfile.TemporaryDirectory() as dirpath:
+            checkpoint = StageCheckpoint(dirpath, "f")
+            checkpoint.record("blocks.0", {"a": torch.ones(2)})
+            cache = smooth_diffusion(
+                model, config, checkpoint=StageCheckpoint(dirpath, "f")
+            )
+        self.assertNotIn("proj.fuse_when_possible", cache)
 
 
 if __name__ == "__main__":
