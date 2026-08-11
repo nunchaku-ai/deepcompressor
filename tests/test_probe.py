@@ -10,16 +10,29 @@ import torch.nn as nn
 
 from deepcompressor.nn.patch.lowrank import LowRankBranch
 from deepcompressor.nn.probe import Comparison, Distribution, FakeQuantProbe, describe_hooks, unwrap_weight_module
-from deepcompressor.nn.probe_report import Combination, render_html, render_json, summarize
+from deepcompressor.nn.probe_report import (
+    Combination,
+    build_payload,
+    render_html,
+    render_json,
+    render_payload,
+    summarize,
+    thin_payload,
+)
+from deepcompressor.quantizer.processor import Quantizer
 from deepcompressor.utils.hooks.branch import AccumBranchHook
 
 
-class _RoundToStep:
-    """A stand-in for a quantizer: rounds onto a fixed grid, and can be turned off."""
+class _RoundToStep(Quantizer):
+    """A stand-in for a quantizer: rounds onto a fixed grid, and can be turned off.
+
+    It is a real ``Quantizer`` because the probe now sorts hooks by what they process, and a
+    stand-in that is not one would be testing the wrong branch of that decision.
+    """
 
     def __init__(self, step: float, enabled: bool = True) -> None:
-        self.step, self.enabled, self.key = step, enabled, "x"
-        self.config = None
+        super().__init__(None, key="x")
+        self.step, self.enabled = step, enabled
 
     def is_enabled(self) -> bool:
         return self.enabled
@@ -32,6 +45,30 @@ class _RoundToStep:
 
     def process(self, tensor: torch.Tensor) -> torch.Tensor:
         return torch.round(tensor / self.step) * self.step
+
+
+class _ScaleDown:
+    """A stand-in for smoothing: divides the input by the scale the weight was multiplied by.
+
+    Not a quantizer, and the difference is the whole point. Its counterpart lives in the weight,
+    so the two are one operation split in half -- a reference forward that runs the weight
+    without this is not the module, it is the module times the scale.
+    """
+
+    def __init__(self, scale: torch.Tensor) -> None:
+        self.scale = scale
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def get_input_packager(self):
+        return None
+
+    def get_output_packager(self):
+        return None
+
+    def process(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor / self.scale
 
 
 def _model(seed: int = 0) -> nn.Sequential:
@@ -206,7 +243,14 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual(len(model[0]._forward_hooks), 0, "a probe hook was left behind")
 
     def test_a_low_rank_branch_shows_up_as_the_compensation_it_is(self) -> None:
-        """The branch is supposed to buy back what the weight quantizer lost."""
+        """The branch is part of the weight, so the weight row has to count it.
+
+        The extreme case makes the point: move the whole matrix into a full-rank branch and leave
+        zeros behind. Nothing was approximated -- the module applies exactly what it applied
+        before -- so the weight error is zero. Reading the stored tensor on its own would call
+        that a total loss, which is how a 42.8% weight error was once reported for a quantizer
+        that costs 9.9%.
+        """
         model = _model()
         originals = _originals(model)
         with torch.no_grad():
@@ -217,8 +261,36 @@ class MeasurementTest(unittest.TestCase):
         with FakeQuantProbe(_keyed(model), originals) as probe:
             model(torch.randn(4, 16))
         record = probe.records["0"]
-        self.assertAlmostEqual(record.weight.rel_l2, 1.0, places=4, msg="the weight was zeroed")
+        self.assertLess(record.weight.rel_l2, 1e-4, "the branch was not counted as part of the weight")
         self.assertLess(record.output.rel_l2, 1e-2, "a full-rank branch restores the output the weight lost")
+        # What the stored tensor alone would have said, which is the number the report used to
+        # carry. Stated here so the difference between the two is on the record.
+        stored = (model[0].weight.detach() - originals["0.weight"]).norm() / originals["0.weight"].norm()
+        self.assertAlmostEqual(stored.item(), 1.0, places=4)
+
+    def test_a_partial_branch_leaves_the_quantizer_error_behind(self) -> None:
+        """The usual case: the branch takes some of the matrix, the rest is quantized.
+
+        What must survive is the quantizer's error and only that -- the split itself is not a
+        loss, however much of the matrix it moves.
+        """
+        model = _model()
+        originals = _originals(model)
+        whole = originals["0.weight"]
+        with torch.no_grad():
+            low_rank = LowRankBranch(16, 16, rank=4, weight=whole)
+            taken = low_rank.get_effective_weight()
+            # The residual, rounded onto a coarse grid: this is the only approximation here.
+            residual = whole - taken
+            model[0].weight.data = torch.round(residual / 0.05) * 0.05
+        AccumBranchHook(low_rank).register(model[0])
+        with FakeQuantProbe(_keyed(model), originals) as probe:
+            model(torch.randn(4, 16))
+        expected = ((model[0].weight.detach() + taken) - whole).norm() / whole.norm()
+        self.assertAlmostEqual(probe.records["0"].weight.rel_l2, expected.item(), places=5)
+        # And the split alone, which is most of what the stored tensor differs by, is not error.
+        split = (residual - whole).norm() / whole.norm()
+        self.assertGreater(split.item(), expected.item() * 2, "the split has to dominate for this to mean anything")
 
     def test_a_module_with_no_original_weight_is_noted_rather_than_dropped(self) -> None:
         model = _model()
@@ -242,6 +314,58 @@ class MeasurementTest(unittest.TestCase):
 
         shifted = ShiftedLinear(4, 4, shift=0.5)
         self.assertIs(unwrap_weight_module(shifted), shifted.linear)
+
+
+class CoverageTest(unittest.TestCase):
+    """A quantized weight is quantization, and it attaches nothing to say so.
+
+    Weight-only quantization writes the quantized weight into the module and leaves it otherwise
+    untouched. By hook count that is indistinguishable from a module nothing was done to -- which
+    is how a real report came to announce seventy-six correctly quantized projections as running
+    in full precision. Only the weight tells the two apart.
+    """
+
+    def test_a_weight_only_quantized_module_counts_as_covered(self) -> None:
+        model = _model()
+        originals = _originals(model)
+        with torch.no_grad():
+            model[0].weight.data = torch.round(model[0].weight.data / 0.05) * 0.05
+        with FakeQuantProbe(_keyed(model), originals) as probe:
+            model(torch.randn(4, 16))
+        record = probe.records["0"]
+        self.assertEqual(record.num_quantizing_hooks, 0, "weight quantization attaches nothing")
+        self.assertTrue(record.weight_is_quantized)
+        self.assertTrue(record.is_quantized, "a quantized weight was reported as full precision")
+
+    def test_a_module_nothing_was_done_to_is_still_uncovered(self) -> None:
+        model = _model()
+        with FakeQuantProbe(_keyed(model), _originals(model)) as probe:
+            model(torch.randn(4, 16))
+        record = probe.records["1"]
+        self.assertFalse(record.weight_is_quantized)
+        self.assertFalse(record.is_quantized)
+
+    def test_hooks_alone_still_count(self) -> None:
+        """Activations quantized, weight untouched -- covered, by the other mechanism."""
+        from deepcompressor.utils.hooks.processor import ProcessHook
+
+        model = _model()
+        ProcessHook(_RoundToStep(0.25)).register(model[0])
+        with FakeQuantProbe(_keyed(model), _originals(model)) as probe:
+            model(torch.randn(4, 16))
+        record = probe.records["0"]
+        self.assertFalse(record.weight_is_quantized)
+        self.assertTrue(record.is_quantized)
+
+    def test_the_summary_no_longer_blames_a_weight_only_module(self) -> None:
+        model = _model()
+        originals = _originals(model)
+        with torch.no_grad():
+            model[0].weight.data = torch.round(model[0].weight.data / 0.05) * 0.05
+        with FakeQuantProbe(_keyed(model), originals) as probe:
+            model(torch.randn(4, 16))
+        summary = summarize(probe.records)
+        self.assertEqual(summary["unhooked"], ["1"], "the weight-only module was reported uncovered")
 
 
 class ReportTest(unittest.TestCase):
@@ -294,26 +418,41 @@ class ReportTest(unittest.TestCase):
 
     def test_every_probed_combination_is_in_the_payload(self) -> None:
         records = self._records()
-        page = self._page([Combination("a", "0", records), Combination("b", "1", records)])
-        self.assertIn('"a\\u241f0"', page)
-        self.assertIn('"b\\u241f1"', page)
+        payload = self._payload(self._page([Combination("a", "0", records), Combination("b", "1", records)]))
+        self.assertEqual(sorted(payload["pairs"]), ["a", "b"])
+        self.assertEqual(sorted(payload["pairs"]["a"]), ["0"])
+        self.assertEqual(sorted(payload["pairs"]["b"]), ["1"])
+
+    def test_the_payload_is_reachable_without_decoding_a_separator(self) -> None:
+        """The failure this shape exists to prevent, stated as the property that prevents it.
+
+        The keys used to be a checkpoint and a sample joined by U+241F. Opened as a file that is
+        unambiguous; served over HTTP without a charset the page is read as latin-1, the separator
+        comes back as three characters, every lookup misses, and a page full of data renders as
+        "this combination was not probed". Nesting has no separator to get wrong.
+        """
+        page = self._page()
+        payload = self._payload(page)
+        for key in payload["pairs"]:
+            self.assertTrue(key.isascii(), f"a non-ascii key would have to survive decoding: {key!r}")
+        self.assertIn("charset", page, "the page should also say what it is encoded as")
 
     def test_the_payload_flags_the_module_nothing_is_attached_to(self) -> None:
         """The alarm is drawn by the script, so what the test can check is what it is drawn from."""
         payload = self._payload(self._page())
-        pair = payload["pairs"]["a␟0"]
+        pair = payload["pairs"]["a"]["0"]
         self.assertEqual(pair["summary"]["unhooked"], ["1"])
 
     def test_histograms_are_kept_only_where_they_will_be_looked_at(self) -> None:
         """All the scalars, few of the histograms -- a page carrying every one would not open."""
         payload = self._payload(self._page(detail=1))
-        modules = payload["pairs"]["a␟0"]["modules"]
+        modules = payload["pairs"]["a"]["0"]["modules"]
         self.assertEqual(len(modules), 2, "every module keeps its scalars")
         self.assertIn("ref", modules[0]["o"], "the worst module keeps its histograms")
         self.assertNotIn("ref", modules[1]["o"], "the rest do not")
 
     def test_the_modules_are_packed_worst_first(self) -> None:
-        errors = [m["o"]["e"] for m in self._payload(self._page())["pairs"]["a␟0"]["modules"]]
+        errors = [m["o"]["e"] for m in self._payload(self._page())["pairs"]["a"]["0"]["modules"]]
         self.assertEqual(errors, sorted(errors, reverse=True))
 
     @staticmethod
@@ -328,6 +467,217 @@ class ReportTest(unittest.TestCase):
             json_path, html_path = write_probe_report(self._records(), dirpath, metadata={"model": "test"})
             self.assertTrue(json.loads(open(json_path).read())["summary"])
             self.assertIn('id="checkpoint"', open(html_path).read())
+
+
+class RedrawTest(unittest.TestCase):
+    _records = ReportTest._records
+    _payload = staticmethod(ReportTest._payload)
+
+    """Measuring and drawing are separate, and only the first one is expensive.
+
+    Every question about how the page should look -- which modules keep histograms, how many, what
+    the table shows -- used to be answered by quantizing the model again, because the answer was
+    baked in while the measurements were being taken. It costs hours and it re-measures numbers
+    that have not changed. So the run writes down everything it measured, and the page is drawn
+    from that file as many times as the page needs changing.
+    """
+
+    def _measurements(self, combinations=None) -> dict:
+        combinations = combinations or [Combination("a", "0", self._records())]
+        return json.loads(
+            json.dumps(
+                build_payload(
+                    combinations,
+                    checkpoints=[{"id": c.checkpoint, "label": c.checkpoint} for c in combinations],
+                    samples=[{"id": c.sample, "label": c.sample} for c in combinations],
+                    metadata={"model": "test"},
+                )
+            )
+        )
+
+    def test_what_is_kept_carries_every_histogram(self) -> None:
+        """Otherwise a redraw could only ever narrow the selection, never widen it."""
+        modules = self._measurements()["pairs"]["a"]["0"]["modules"]
+        self.assertTrue(modules)
+        for module in modules:
+            self.assertIn("ref", module["o"], f"{module['n']} was kept without its histograms")
+
+    def test_a_page_drawn_from_the_file_matches_one_drawn_from_the_records(self) -> None:
+        """The file is not a lesser copy: the same page comes out of either side."""
+        records = self._records()
+        combination = Combination("a", "0", records)
+        direct = render_html(
+            [combination],
+            checkpoints=[{"id": "a", "label": "a"}],
+            samples=[{"id": "0", "label": "0"}],
+            metadata={"model": "test"},
+            detail=1,
+        )
+        redrawn = render_payload(thin_payload(self._measurements([combination]), detail=1))
+        self.assertEqual(redrawn, direct)
+
+    def test_the_selection_can_be_widened_without_measuring_again(self) -> None:
+        """The thing this is for: ask for more of the page, pay nothing for it."""
+        measurements = self._measurements()
+        narrow = self._payload(render_payload(thin_payload(measurements, detail=1)))
+        wide = self._payload(render_payload(thin_payload(measurements, detail=99)))
+        self.assertNotIn("ref", narrow["pairs"]["a"]["0"]["modules"][1]["o"])
+        self.assertIn("ref", wide["pairs"]["a"]["0"]["modules"][1]["o"])
+
+    def test_a_module_can_be_asked_for_by_name_on_a_redraw(self) -> None:
+        """What is worst and what an experiment is about are rarely the same modules."""
+        payload = self._payload(
+            render_payload(thin_payload(self._measurements(), detail=0, detail_match="^1$"))
+        )
+        modules = {module["n"]: module for module in payload["pairs"]["a"]["0"]["modules"]}
+        self.assertIn("ref", modules["1"]["o"], "the named module should have kept its histograms")
+        self.assertNotIn("ref", modules["0"]["o"], "and nothing else should have")
+
+    def test_thinning_leaves_every_scalar_alone(self) -> None:
+        measurements = self._measurements()
+        thinned = thin_payload(measurements, detail=0)
+        for name in ("summary", "modules"):
+            self.assertEqual(
+                len(thinned["pairs"]["a"]["0"][name]), len(measurements["pairs"]["a"]["0"][name])
+            )
+        for before, after in zip(
+            measurements["pairs"]["a"]["0"]["modules"], thinned["pairs"]["a"]["0"]["modules"], strict=True
+        ):
+            self.assertEqual(after["n"], before["n"])
+            self.assertEqual(after["o"]["e"], before["o"]["e"])
+
+    def test_thinning_does_not_reach_back_into_what_was_kept(self) -> None:
+        """The file is redrawn from more than once, so a redraw must not consume it."""
+        measurements = self._measurements()
+        render_payload(thin_payload(measurements, detail=0))
+        self.assertIn("ref", measurements["pairs"]["a"]["0"]["modules"][0]["o"])
+
+
+class SmoothingIsNotQuantizationTest(unittest.TestCase):
+    """Smoothing applied as a hook is part of the module, not an approximation of it.
+
+    When it cannot be folded into the preceding operator the weight is scaled up by ``s`` and a
+    hook divides the input by ``s``. Reading that hook as quantization costs twice: it is named
+    as one in the inventory, and it is silenced for the reference forward -- which then computes
+    ``(W diag(s)) x`` instead of ``W x`` and reports the modules with the largest scales as the
+    ones that lost the most. The real ones, on the model this was found on, were the projections
+    after a SwiGLU, where ``s`` is largest.
+    """
+
+    def setUp(self) -> None:
+        from deepcompressor.utils.hooks.processor import ProcessHook
+
+        torch.manual_seed(11)
+        self.scale = torch.linspace(1.0, 40.0, 8)
+        self.module = nn.Linear(8, 4, bias=False)
+        self.plain = self.module.weight.data.clone()
+        # The pair: the weight carries the scale, the hook takes it back out.
+        self.module.weight.data = self.plain * self.scale
+        ProcessHook(_ScaleDown(self.scale), is_output=False).register(self.module)
+        self.orig = {"m.weight": self.module.weight.data.clone()}
+        self.inputs = torch.randn(4, 8)
+        self.ProcessHook = ProcessHook
+
+    def _probe(self):
+        with FakeQuantProbe([("k", "m", self.module)], self.orig) as probe:
+            self.module(self.inputs)
+        return probe.records["m"]
+
+    def test_it_is_not_called_a_quantizer(self) -> None:
+        (info,) = describe_hooks(self.module)
+        self.assertFalse(info.quantizing, "smoothing was counted as quantization")
+        self.assertNotIn("quantizer", info.kind)
+
+    def test_a_module_with_only_smoothing_shows_no_error(self) -> None:
+        """Nothing was approximated, so there is nothing to report."""
+        record = self._probe()
+        self.assertAlmostEqual(record.output.rel_l2, 0.0, places=6)
+        self.assertFalse(record.is_quantized)
+
+    def test_the_scale_is_not_charged_to_the_quantizer(self) -> None:
+        """With a quantizer on top, the error reported has to be the quantizer's alone."""
+        # The grid has to be fine against the input *after* the scale is divided out -- the last
+        # channels come out around 0.025, and a coarser grid would flatten them and be measured
+        # doing it, which is the quantizer working rather than the scale leaking.
+        self.ProcessHook(_RoundToStep(0.001), is_output=False).register(self.module)
+        record = self._probe()
+        self.assertLess(
+            record.output.rel_l2,
+            0.1,
+            "the smoothing scale is being reported as quantization error",
+        )
+        self.assertLess(record.input.rel_l2, 0.1, "the input row is charged for the smoothing")
+        self.assertGreater(record.output.rel_l2, 0.0, "the quantizer did nothing, so nothing was measured")
+
+    def test_without_the_fix_the_error_would_be_enormous(self) -> None:
+        """What the bug looked like, stated as the number that gave it away.
+
+        Silencing the scale hook leaves the reference computing the scaled weight against the
+        raw input. This is the same comparison the probe used to make, and it reads as the
+        module having lost nearly all of its output.
+        """
+        reference = torch.nn.functional.linear(self.inputs, self.plain * self.scale)
+        actual = torch.nn.functional.linear(self.inputs / self.scale, self.plain * self.scale)
+        rel = (actual - reference).norm() / reference.norm()
+        self.assertGreater(rel.item(), 0.5, "the scale has to matter for this test to mean anything")
+
+
+class NothingHappenedTest(unittest.TestCase):
+    """A module quantization never touched should be the quietest thing on the page.
+
+    ``Distribution.of`` gives a constant tensor an invented range so that nothing downstream has
+    to special-case it. The drawing does have to: an all-zero error otherwise arrives as every
+    element in one bin, which normalises to a full-height bar, and its invented half-unit joins
+    the shared axis and pushes the real data into a corner. The module that was left alone ends
+    up looking like the alarming one.
+    """
+
+    def _packed(self, quantized: torch.Tensor, reference: torch.Tensor) -> dict:
+        from deepcompressor.nn.probe_report import _pack_comparison
+
+        return _pack_comparison(Comparison.of(quantized, reference), histograms=True)
+
+    def test_an_untouched_tensor_is_marked_rather_than_binned(self) -> None:
+        values = torch.randn(64)
+        packed = self._packed(values, values)
+        self.assertEqual(packed["e"], 0.0)
+        self.assertIn("z", packed["err"], "an all-zero error was packed as if it were a distribution")
+        self.assertEqual(packed["err"]["z"], 0.0)
+
+    def test_the_values_beside_it_are_left_alone(self) -> None:
+        """Only the degenerate side is marked; the reference is real data and keeps its range."""
+        values = torch.randn(64)
+        packed = self._packed(values, values)
+        self.assertNotIn("z", packed["ref"])
+        self.assertAlmostEqual(packed["ref"]["lo"], values.min().item(), places=5)
+
+    def test_a_real_error_is_not_marked(self) -> None:
+        values = torch.randn(64)
+        packed = self._packed(torch.round(values / 0.2) * 0.2, values)
+        self.assertNotIn("z", packed["err"])
+
+    def test_a_constant_tensor_is_marked_on_whichever_side_it_is(self) -> None:
+        """A zeroed weight is degenerate on the values side, and for the same reason.
+
+        This one is real: the model this was built for has eight projections fed by new_zeros,
+        and their weights and outputs are constant. Neither side is data, so there is nothing to
+        take an axis from and the card should stay blank rather than invent one.
+        """
+        zeros = torch.zeros(64)
+        packed = self._packed(zeros, zeros)
+        self.assertIn("z", packed["ref"])
+        self.assertIn("z", packed["err"])
+
+    def test_the_invented_range_never_reaches_the_axis(self) -> None:
+        """The half-unit around a constant is an implementation detail, not a measurement.
+
+        It is what the axis used to read ``[-0.500, 0.500]`` from on a weight whose values only
+        span a tenth of that.
+        """
+        values = torch.randn(64) * 0.05
+        packed = self._packed(values, values)
+        self.assertEqual(packed["err"]["lo"], -0.5)
+        self.assertIn("z", packed["err"], "without the mark the drawing cannot tell this range is invented")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ Nothing is kept. The tensors involved are far too large to hold for a whole mode
 and the bin counts are taken as each tensor passes and the tensor is dropped.
 """
 
+import re
 import typing as tp
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -50,6 +51,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn as nn
 
+from ..quantizer.processor import Quantizer
 from ..utils.hooks.branch import AccumBranchHook
 from ..utils.hooks.hook import Hook
 from ..utils.hooks.processor import ProcessHook
@@ -102,11 +104,29 @@ def _quantizer_detail(processor: tp.Any) -> str:
     return key or "/".join(dtypes)
 
 
+def _readable(name: str) -> str:
+    """``ActivationSmoother`` -> ``activation smoother``."""
+    return re.sub(r"(?<!^)(?=[A-Z])", " ", name).lower()
+
+
 def _describe_hook(hook: tp.Any, stage: str) -> HookInfo:
     """Say what a single registered callback is."""
     if isinstance(hook, ProcessHook):
         is_output = hook.post and not hook.pre
         processor = hook.processor
+        if not isinstance(processor, Quantizer):
+            # A processor that is not a quantizer is part of the module's arithmetic rather than
+            # an approximation of it -- a smoothing scale is the one that matters, and its
+            # counterpart is already folded into the weight. Naming it a quantizer overstates
+            # what quantization did, and silencing it for the reference forward would compare
+            # the module against something it never was.
+            return HookInfo(
+                kind=_readable(type(processor).__name__),
+                stage=stage,
+                detail="",
+                active=hook.activated and processor.is_enabled(),
+                quantizing=False,
+            )
         return HookInfo(
             kind="output quantizer" if is_output else "input quantizer",
             stage=stage,
@@ -272,6 +292,47 @@ class Comparison:
         )
 
 
+def _effective_weight(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
+    """The stored weight plus whatever its low-rank branches add back.
+
+    A branch is a second matrix applied to the same input and summed into the same output, so as
+    far as the module's arithmetic goes it is part of the weight. Leaving it out reports the
+    residual against the whole matrix, which measures how much was moved into the branch rather
+    than anything quantization did.
+
+    Args:
+        module (`nn.Module`):
+            The module, read for the branch hooks attached to it.
+        weight (`torch.Tensor`):
+            The weight as stored, already detached.
+
+    Returns:
+        `torch.Tensor`:
+            The weight the module effectively applies.
+    """
+    flat = weight.view(weight.shape[0], -1)
+    total = None
+    seen: set[int] = set()
+    for registry in (module._forward_pre_hooks, module._forward_hooks):
+        for hook in registry.values():
+            # A branch is pre and post at once, so it appears in both registries as one object.
+            if not isinstance(hook, AccumBranchHook) or id(hook) in seen:
+                continue
+            seen.add(id(hook))
+            branch = hook.branch
+            if branch is None or not getattr(hook, "activated", False):
+                continue
+            dense = branch.get_effective_weight()
+            if dense is None or dense.shape != flat.shape:
+                continue
+            # The branch scales its output, so the matrix it is equivalent to is scaled with it.
+            dense = dense.to(device=flat.device, dtype=flat.dtype) * getattr(branch, "alpha", 1.0)
+            total = dense if total is None else total + dense
+    if total is None:
+        return weight
+    return (flat + total).view(weight.shape)
+
+
 @dataclass
 class ModuleProbe:
     """Everything the probe learned about one module."""
@@ -290,6 +351,27 @@ class ModuleProbe:
     def num_quantizing_hooks(self) -> int:
         """How many of the attached hooks are actually fake-quantizing this module."""
         return sum(1 for hook in self.hooks if hook.quantizing and hook.active)
+
+    @property
+    def weight_is_quantized(self) -> bool:
+        """Whether the weight itself was replaced with a quantized one.
+
+        Weight quantization is not a hook. The quantized weight is written into the module and the
+        module is otherwise untouched, so a projection quantized to four bits with its activations
+        left alone carries no hooks at all -- indistinguishable, by hook count, from one nothing
+        was done to. Only the weight says which it is.
+        """
+        return self.weight is not None and self.weight.rel_l2 > 0
+
+    @property
+    def is_quantized(self) -> bool:
+        """Whether anything about this module's arithmetic was quantized.
+
+        Either of the two mechanisms counts. Hooks quantize the activations and add the low-rank
+        branch; the weight is replaced in place. A module reached by neither is the one that ships
+        in full precision, and it is the only one worth reporting as uncovered.
+        """
+        return self.num_quantizing_hooks > 0 or self.weight_is_quantized
 
 
 # endregion
@@ -335,6 +417,7 @@ class FakeQuantProbe:
         self._raw: dict[int, tuple[tuple, dict, torch.Tensor | None]] = {}
         self._names: dict[int, tuple[str, str]] = {}
         self._busy = False
+        self._reference_input: torch.Tensor | None = None
 
     # region installation
 
@@ -372,6 +455,9 @@ class FakeQuantProbe:
 
     def _after(self, module: nn.Module, args: tuple, kwargs: dict, output: tp.Any) -> None:
         if self._busy:
+            # The reference forward. Nothing to measure, but this is the one place the input as
+            # the module's arithmetic saw it can be read.
+            self._reference_input = _first_tensor(args, kwargs)
             return None
         raw = self._raw.pop(id(module), None)
         record = self.records.get(self._names[id(module)][1])
@@ -402,17 +488,26 @@ class FakeQuantProbe:
             return
         orig = orig.to(device=weight.device, dtype=weight.dtype)
 
-        record.weight = Comparison.of(weight.detach(), orig, bins=self.bins)
+        record.weight = Comparison.of(_effective_weight(module, weight.detach()), orig, bins=self.bins)
 
         effective_input = _first_tensor(*effective)
-        if raw_input is not None and effective_input is not None and raw_input.shape == effective_input.shape:
-            record.input = Comparison.of(effective_input, raw_input, bins=self.bins)
 
         quantized_output = _first_tensor([output] if torch.is_tensor(output) else list(output or ()), {})
         if quantized_output is None:
             record.note = "the output is not a tensor"
             return
+        self._reference_input = None
         reference = _first_tensor([self._reference(module, weight, orig, raw_args, raw_kwargs)], {})
+        # Whatever the reference forward was handed, which is the input with the smoothing applied
+        # and the quantizers off. Falling back to the raw input keeps a module with no non-quantizing
+        # hook reading exactly as it did.
+        reference_input = self._reference_input if self._reference_input is not None else raw_input
+        if (
+            reference_input is not None
+            and effective_input is not None
+            and reference_input.shape == effective_input.shape
+        ):
+            record.input = Comparison.of(effective_input, reference_input, bins=self.bins)
         if reference is not None and reference.shape == quantized_output.shape:
             record.output = Comparison.of(quantized_output, reference, bins=self.bins)
         else:
@@ -441,17 +536,22 @@ class FakeQuantProbe:
 
     @contextmanager
     def _paused(self, module: nn.Module) -> tp.Iterator[None]:
-        """Silence every hook on a module, including this probe's own, for one forward.
+        """Silence the hooks that make the module fake-quantized, and only those.
 
         The quantization hooks are silenced by their own switch. This probe's are not hooks in
         that sense -- they are plain callbacks -- so they are silenced by the reentrancy flag,
         which also stops the reference forward from being measured as if it were a real one.
+
+        What is left running is everything that belongs to the module rather than to the
+        approximation of it. A smoothing hook divides the input by the same scale the weight was
+        multiplied by, so silencing it would leave the reference off by that scale -- and the
+        modules with the largest scales would be reported as the most broken.
         """
         silenced = [
             hook
             for registry in (module._forward_pre_hooks, module._forward_hooks)
             for hook in registry.values()
-            if isinstance(hook, Hook) and hook.activated
+            if isinstance(hook, Hook) and hook.activated and _describe_hook(hook, "pre").quantizing
         ]
         for hook in silenced:
             hook.deactivate()
