@@ -32,6 +32,7 @@ import argparse
 import base64
 import gc
 import io
+import json
 import os
 import sys
 import time
@@ -43,7 +44,7 @@ from deepcompressor.app.diffusion.config import DiffusionPtqRunConfig
 from deepcompressor.app.diffusion.dist import DistributedPtqContext
 from deepcompressor.app.diffusion.probe import probe_fake_quantization
 from deepcompressor.app.diffusion.ptq import prepare_denoiser, ptq
-from deepcompressor.nn.probe_report import Combination, render_html
+from deepcompressor.nn.probe_report import Combination, build_payload, render_payload, thin_payload
 from deepcompressor.utils import tools
 
 THUMBNAIL = 192
@@ -126,7 +127,13 @@ def _describe_samples(loader, dirpath: str, wanted: list[int]) -> list[dict[str,
 
 def main() -> None:  # noqa: C901 -- a driver, and linear
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("configs", nargs="+", help="the same configs the quantization run was given")
+    # Optional rather than required because --redraw draws a page from numbers already on disk,
+    # and asking for the model's configs to do that would be asking for something unused.
+    parser.add_argument(
+        "configs",
+        nargs="*",
+        help="the same configs the quantization run was given; not needed with --redraw",
+    )
     parser.add_argument("--checkpoint", action="append", default=[], metavar="LABEL=DIR")
     parser.add_argument(
         "--variant",
@@ -139,6 +146,14 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     parser.add_argument("--sample", action="append", type=int, default=[], help="repeatable; defaults to 0")
     parser.add_argument("--output", default="reports/fakequant-probe.html")
     parser.add_argument(
+        "--redraw",
+        default="",
+        metavar="MEASUREMENTS.json",
+        help="draw the page from measurements a previous run wrote beside its report, and probe "
+        "nothing. Every run writes that file; changing how the page looks is then a second's "
+        "work rather than another quantization of the model.",
+    )
+    parser.add_argument(
         "--resume-dir",
         default="",
         help="keep each block as it is calibrated here, and pick up from it if the run is "
@@ -147,10 +162,25 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     )
     parser.add_argument("--bins", type=int, default=48)
     parser.add_argument("--detail", type=int, default=24, help="how many modules per combination carry histograms")
+    parser.add_argument(
+        "--detail-match",
+        default="",
+        metavar="REGEX",
+        help="modules matching this always carry histograms, whatever their error ranks. What is "
+        "worst and what an experiment is about are rarely the same modules.",
+    )
     # Anything this parser does not recognise is handed to the configuration parser, so a run can
     # be pointed at a different setting the same way a quantization run is -- and, more to the
     # point, so it can be made to match a cache that was written under different settings.
     args, overrides = parser.parse_known_args()
+
+    if not args.configs and not args.redraw:
+        parser.error("configs are required unless --redraw is given")
+    if args.redraw:
+        # Before the model, the configs, and the distributed runtime, because none of them are
+        # needed to draw a page from numbers that are already on disk.
+        _write_page(json.load(open(args.redraw)), args)
+        return
 
     logger = tools.logging.getLogger(__name__)
     tools.logging.setup(level=tools.logging.INFO)
@@ -219,8 +249,7 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     if not dist.is_main_process:
         logger.info("* Measured on the main process; nothing to write here")
         return
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    page = render_html(
+    payload = build_payload(
         combinations,
         checkpoints=[{"id": s["id"], "label": s["label"], "path": s["path"]} for s in settings],
         samples=described_samples,
@@ -234,11 +263,29 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
             "histogram bins": args.bins,
             "probed in": f"{time.perf_counter() - started:.0f}s",
         },
-        detail=args.detail,
     )
+    _write_page(payload, args)
+
+
+def _write_page(payload: dict, args: argparse.Namespace) -> None:
+    """Write the page, and beside it everything the page was drawn from.
+
+    The measurements are kept whole -- every histogram, for every module -- while the page carries
+    only the ones it draws. That is the point of writing both: what the page should show is a
+    question that gets asked several times, and it should not cost a run of the model each time.
+    """
+    logger = tools.logging.getLogger(__name__)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    measurements = os.path.splitext(args.output)[0] + ".measurements.json"
+    with open(measurements, "w") as f:
+        json.dump(payload, f, separators=(",", ":"))
     with open(args.output, "w") as f:
-        f.write(page)
+        f.write(render_payload(thin_payload(payload, detail=args.detail, detail_match=args.detail_match)))
     logger.info(f"* Wrote {args.output} ({os.path.getsize(args.output) / 2**20:.1f} MiB)")
+    logger.info(
+        f"* Kept the measurements in {measurements} "
+        f"({os.path.getsize(measurements) / 2**20:.1f} MiB); redraw with --redraw {measurements}"
+    )
 
 
 if __name__ == "__main__":

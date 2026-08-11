@@ -34,11 +34,20 @@ hide the only thing the comparison is for.
 
 import html
 import json
+import re
 import typing as tp
 
 from ..nn.probe import Comparison, ModuleProbe
 
-__all__ = ["render_json", "render_html", "summarize", "Combination"]
+__all__ = [
+    "render_json",
+    "render_html",
+    "build_payload",
+    "thin_payload",
+    "render_payload",
+    "summarize",
+    "Combination",
+]
 
 
 class Combination(tp.NamedTuple):
@@ -60,7 +69,10 @@ def summarize(records: dict[str, ModuleProbe]) -> dict[str, tp.Any]:
         `dict[str, Any]`:
             Counts, the hook inventory, and the error quantiles.
     """
-    unhooked = sorted(name for name, record in records.items() if record.num_quantizing_hooks == 0)
+    # Not by hook count. A weight quantizer replaces the weight in place and attaches
+    # nothing, so a projection quantized to four bits with its activations untouched has no
+    # hooks -- and counting hooks alone reported seventy-six of those as full precision.
+    unquantized = sorted(name for name, record in records.items() if not record.is_quantized)
     unmeasured = sorted(name for name, record in records.items() if record.output is None)
     inventory: dict[str, int] = {}
     for record in records.values():
@@ -68,8 +80,8 @@ def summarize(records: dict[str, ModuleProbe]) -> dict[str, tp.Any]:
             inventory[hook.kind] = inventory.get(hook.kind, 0) + 1
     return {
         "num_modules": len(records),
-        "num_unhooked": len(unhooked),
-        "unhooked": unhooked,
+        "num_unhooked": len(unquantized),
+        "unhooked": unquantized,
         "num_unmeasured": len(unmeasured),
         "unmeasured": unmeasured,
         "hook_inventory": dict(sorted(inventory.items(), key=lambda item: -item[1])),
@@ -153,6 +165,10 @@ def _pack_comparison(comparison: Comparison | None, histograms: bool) -> dict[st
                 "hi": _round(distribution.upper, 6),
                 "rms": _round(distribution.rms, 8),
             }
+            if distribution.minimum == distribution.maximum:
+                # One value, so the binning range around it was invented and nothing about it
+                # should reach the axis or the bars. The usual case is an error of exactly zero.
+                packed[tag]["z"] = _round(distribution.minimum, 8)
     return packed
 
 
@@ -163,6 +179,7 @@ def _pack_module(record: ModuleProbe, histograms: bool) -> dict[str, tp.Any]:
         "t": record.kind,
         "s": record.shape,
         "q": record.num_quantizing_hooks,
+        "wq": record.weight_is_quantized,
         "h": [
             {"k": hook.kind, "s": hook.stage, "d": hook.detail, "a": hook.active, "q": hook.quantizing}
             for hook in record.hooks
@@ -174,20 +191,17 @@ def _pack_module(record: ModuleProbe, histograms: bool) -> dict[str, tp.Any]:
     }
 
 
-def _pack_records(records: dict[str, ModuleProbe], detail: int) -> dict[str, tp.Any]:
-    """Pack one combination, keeping histograms only where they will be looked at.
+def _pack_records(records: dict[str, ModuleProbe]) -> dict[str, tp.Any]:
+    """Pack one combination whole, every histogram included, ordered worst first.
 
-    Every module carries its scalars, which are small and are what the table and the profile are
-    drawn from. Histograms are a few hundred numbers each and there are six per module, so they
-    are kept for the worst few -- the ones that get a card -- and dropped for the rest. A page
-    that carried all of them for a nine-billion-parameter model would be tens of megabytes and
-    would open like one.
+    Nothing is dropped here. What a page can afford to carry is a question about the page, and it
+    is answered in :func:`thin_payload` -- keeping it out of the packing is what lets a report be
+    redrawn from a file instead of from another run of the model.
     """
     ordered = sorted(records.values(), key=lambda record: -(record.output.rel_l2 if record.output else -1.0))
-    detailed = {id(record) for record in ordered[: max(detail, 0)]}
     return {
         "summary": _plain(summarize(records)),
-        "modules": [_pack_module(record, id(record) in detailed) for record in ordered],
+        "modules": [_pack_module(record, True) for record in ordered],
     }
 
 
@@ -320,18 +334,32 @@ function bars(parent, dist, lo, hi, colour, width, height, opacity) {
 
 // The values that were quantized against the errors made on them, on ONE axis. Separate axes
 // would make a catastrophic error and a negligible one look identical.
+// A distribution of one repeated value -- an error of exactly zero, almost always -- was given
+// an invented range so the rest of the pipeline would not have to know. Here it has to be known:
+// its range is not data and its single bin would normalise to full height.
+function isFlat(dist) { return dist && dist.z !== undefined; }
+
 function pairedHistogram(cmp, width = 420, height = 92) {
   const node = svg(width, height + 16, "values against errors");
   if (!cmp || !cmp.ref) { node.setAttribute("opacity", "0.3"); return node; }
-  const lo = Math.min(cmp.ref.lo, cmp.err.lo), hi = Math.max(cmp.ref.hi, cmp.err.hi);
+  const edges = [];
+  if (!isFlat(cmp.ref)) edges.push(cmp.ref.lo, cmp.ref.hi);
+  if (!isFlat(cmp.err)) edges.push(cmp.err.lo, cmp.err.hi);
+  if (!edges.length) { node.setAttribute("opacity", "0.3"); return node; }
+  const lo = Math.min(...edges), hi = Math.max(...edges);
   const span = hi > lo ? hi - lo : 1;
-  bars(node, cmp.ref, lo, lo + span, getCSS("--ref"), width, height, 0.55);
-  bars(node, cmp.err, lo, lo + span, getCSS("--err"), width, height, 0.85);
+  if (!isFlat(cmp.ref)) bars(node, cmp.ref, lo, lo + span, getCSS("--ref"), width, height, 0.55);
+  if (!isFlat(cmp.err)) bars(node, cmp.err, lo, lo + span, getCSS("--err"), width, height, 0.85);
   const zero = (0 - lo) / span * width;
   if (zero >= 0 && zero <= width) line(node, zero, 0, zero, height);
   line(node, 0, height, width, height);
   text(node, 0, height + 12, fmt(lo));
   text(node, width, height + 12, fmt(hi), "end");
+  // Say in words what is missing, rather than leave the reader to notice an absence.
+  if (isFlat(cmp.err)) {
+    text(node, width / 2, height + 12, cmp.err.z === 0 ? "no error" : `error is ${fmt(cmp.err.z)} everywhere`,
+         "middle");
+  }
   return node;
 }
 
@@ -377,10 +405,14 @@ function el(tag, cls, contents) {
   return node;
 }
 
-function combination() { return DATA.pairs[$("checkpoint").value + "␟" + $("sample").value]; }
+function pairFor(checkpoint, sample) {
+  const bySample = DATA.pairs[checkpoint];
+  return bySample ? bySample[sample] : undefined;
+}
+function combination() { return pairFor($("checkpoint").value, $("sample").value); }
 function comparison() {
   const other = $("against").value;
-  return other ? DATA.pairs[other + "␟" + $("sample").value] : null;
+  return other ? pairFor(other, $("sample").value) : null;
 }
 
 // --- panels ---------------------------------------------------------------
@@ -399,7 +431,8 @@ function renderCards(pair) {
     `<div class="card${warn ? " warn" : ""}"><span class="value">${esc(value)}</span>` +
     `<span class="label">${esc(label)}</span><span class="hint">${esc(hint)}</span></div>`).join("");
   $("alarm").innerHTML = s.num_unhooked
-    ? `<p class="note">${s.num_unhooked} module(s) have no active quantizing hook and will run in full ` +
+    ? `<p class="note">${s.num_unhooked} module(s) are quantized by neither a hook nor a replaced ` +
+      `weight, and will run in full ` +
       `precision: <code>${esc(s.unhooked.slice(0, 12).join(", "))}${s.unhooked.length > 12 ? " …" : ""}</code></p>`
     : "";
 }
@@ -430,7 +463,8 @@ function moduleCard(module) {
   card.appendChild(el("h3", null, esc(module.n)));
   card.appendChild(el("p", "meta",
     `${esc(module.t)} &middot; ${module.s.join("×") || "–"} &middot; key <code>${esc(module.k)}</code>` +
-    ` &middot; ${module.q} quantizing hook(s) of ${module.h.length}`));
+    ` &middot; ${module.q} quantizing hook(s) of ${module.h.length}` +
+    (module.wq ? " &middot; weight quantized in place" : "")));
   const hooks = el("ul", "hooks", module.h.map((h) =>
     `<li class="${h.a ? "on" : "off"}"><b>${esc(h.k)}</b> <span class="stage">${esc(h.s)}</span> ` +
     `${esc(h.d)}${h.a ? "" : " <i>(inactive)</i>"}</li>`).join("") || '<li class="off">nothing attached</li>');
@@ -464,14 +498,17 @@ function renderCards2(pair) {
 
 function renderTable(pair, other) {
   const byName = other ? Object.fromEntries(other.modules.map((m) => [m.n, m])) : null;
-  const head = `<thead><tr><th>module</th><th class="num">quant hooks</th><th class="num">weight</th>` +
+  const head =
+    `<thead><tr><th>module</th>` +
+    `<th class="num" title="hooks attached, and +w when the weight was replaced">quantized by</th>` +
+    `<th class="num">weight</th>` +
     `<th class="num">input</th><th class="num">output</th>` +
     (byName ? `<th class="num">output (b)</th><th class="num">ratio</th>` : "") + `</tr></thead>`;
   const rows = pair.modules.map((m) => {
     const b = byName ? byName[m.n] : null;
     const ratio = b && b.o && m.o && b.o.e > 0 ? (m.o.e / b.o.e) : null;
     return `<tr class="pick" data-module="${esc(m.n)}"><td><code>${esc(m.n)}</code></td>` +
-      `<td class="num ${m.q === 0 ? "bad" : ""}">${m.q}</td>` +
+      `<td class="num ${m.q === 0 && !m.wq ? "bad" : ""}">${m.q}${m.wq ? "+w" : ""}</td>` +
       `<td class="num">${m.w ? pct(m.w.e) : "–"}</td><td class="num">${m.i ? pct(m.i.e) : "–"}</td>` +
       `<td class="num">${m.o ? pct(m.o.e) : "–"}</td>` +
       (byName ? `<td class="num">${b && b.o ? pct(b.o.e) : "–"}</td>` +
@@ -531,6 +568,89 @@ def _options(entries: list[dict[str, tp.Any]], blank: str = "") -> str:
     return "".join(pieces)
 
 
+def _nested_pairs(combinations: "tp.Sequence[Combination]") -> dict[str, dict[str, tp.Any]]:
+    """Group the probed combinations by checkpoint and then by sample."""
+    nested: dict[str, dict[str, tp.Any]] = {}
+    for combination in combinations:
+        nested.setdefault(combination.checkpoint, {})[combination.sample] = _pack_records(combination.records)
+    return nested
+
+
+def build_payload(
+    combinations: tp.Sequence["Combination"],
+    checkpoints: list[dict[str, tp.Any]],
+    samples: list[dict[str, tp.Any]],
+    metadata: dict[str, tp.Any] | None = None,
+) -> dict[str, tp.Any]:
+    """Everything that was measured, in the shape the page reads, before anything is dropped.
+
+    This is the expensive half's whole output. Written out beside the report, it is what a later
+    run of :func:`render_payload` redraws from -- so a change to the page costs a second instead
+    of the hours it takes to quantize a model again to ask it the same questions.
+    """
+    return {
+        "metadata": metadata or {},
+        "checkpoints": checkpoints,
+        "samples": samples,
+        # Nested rather than keyed on a joined string. The separator used to be U+241F, which is
+        # unambiguous in a file and worthless over HTTP: served without a charset the page is read
+        # as latin-1, the separator comes back as three characters, every lookup misses, and the
+        # page renders "this combination was not probed" for data that is right there. Nesting has
+        # no separator to decode.
+        "pairs": _nested_pairs(combinations),
+    }
+
+
+def thin_payload(
+    payload: dict[str, tp.Any], *, detail: int = 24, detail_match: str = ""
+) -> dict[str, tp.Any]:
+    """Drop the histograms the page will not draw, and leave every scalar alone.
+
+    Every module carries its scalars, which are small and are what the table and the profile are
+    drawn from. Histograms are a few hundred numbers each and there are six per module, so they
+    are kept for a few and dropped for the rest. A page that carried all of them for a
+    nine-billion-parameter model would be tens of megabytes and would open like one.
+
+    Which few is the question. Ranking by error answers "what is worst", which is the right
+    question when the report is a health check and the wrong one when it is an experiment: a
+    change that made a hundred modules slightly worse puts none of them near the top, and the
+    modules the experiment is about are exactly the ones that do not stand out. ``detail_match``
+    names them outright, by pattern, so they are kept whatever they rank.
+    """
+    always = re.compile(detail_match) if detail_match else None
+    thinned = dict(payload)
+    thinned["pairs"] = {
+        checkpoint: {sample: _thin_records(pair, detail, always) for sample, pair in by_sample.items()}
+        for checkpoint, by_sample in payload.get("pairs", {}).items()
+    }
+    return thinned
+
+
+def _thin_records(
+    pair: dict[str, tp.Any], detail: int, always: "re.Pattern[str] | None"
+) -> dict[str, tp.Any]:
+    """One combination, thinned. The modules arrive worst first, so the top of the list is kept."""
+    modules = pair.get("modules", [])
+    keep = set(range(min(max(detail, 0), len(modules))))
+    if always is not None:
+        keep |= {index for index, module in enumerate(modules) if always.search(module["n"])}
+    return {
+        **pair,
+        "modules": [
+            module if index in keep else _without_histograms(module) for index, module in enumerate(modules)
+        ],
+    }
+
+
+def _without_histograms(module: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    stripped = dict(module)
+    for field in ("w", "i", "o"):
+        comparison = stripped.get(field)
+        if isinstance(comparison, dict):
+            stripped[field] = {key: value for key, value in comparison.items() if key not in ("ref", "err")}
+    return stripped
+
+
 def render_html(
     combinations: tp.Sequence[Combination],
     checkpoints: list[dict[str, tp.Any]],
@@ -538,6 +658,7 @@ def render_html(
     metadata: dict[str, tp.Any] | None = None,
     *,
     detail: int = 24,
+    detail_match: str = "",
 ) -> str:
     """Render every probed combination as one self-contained, selectable HTML page.
 
@@ -554,26 +675,49 @@ def render_html(
         detail (`int`, *optional*, defaults to `24`):
             How many of the worst modules per combination carry histograms. Every module carries
             its scalars regardless, so the table and the profile are always complete.
+        detail_match (`str`, *optional*, defaults to `""`):
+            A regular expression naming modules that carry histograms whatever they rank. What is
+            worst and what an experiment is about are rarely the same modules -- a change that
+            barely moves the error puts nothing near the top -- so the ones being studied are
+            asked for by name.
 
     Returns:
         `str`:
             The page, complete and needing nothing else.
     """
-    payload = {
-        "metadata": metadata or {},
-        "checkpoints": checkpoints,
-        "samples": samples,
-        "pairs": {
-            f"{combination.checkpoint}␟{combination.sample}": _pack_records(combination.records, detail)
-            for combination in combinations
-        },
-    }
+    return render_payload(
+        thin_payload(
+            build_payload(combinations, checkpoints, samples, metadata),
+            detail=detail,
+            detail_match=detail_match,
+        )
+    )
+
+
+def render_payload(payload: dict[str, tp.Any]) -> str:
+    """Draw the page from a payload, having measured nothing.
+
+    The half of the report that is cheap. Given the file :func:`build_payload` wrote, this redraws
+    the page as many times as the page needs changing, without a model, a GPU, or a checkpoint.
+
+    Args:
+        payload (`dict[str, Any]`):
+            What :func:`build_payload` produced, thinned or not.
+
+    Returns:
+        `str`:
+            The page, complete and needing nothing else.
+    """
+    metadata = payload.get("metadata") or {}
+    checkpoints = payload.get("checkpoints") or []
+    samples = payload.get("samples") or []
     facts = "".join(
         f"<tr><th>{html.escape(str(key))}</th><td><code>{html.escape(str(value))}</code></td></tr>"
-        for key, value in (metadata or {}).items()
+        for key, value in metadata.items()
     )
     script = _SCRIPT.replace("__PAYLOAD__", json.dumps(payload, separators=(",", ":")))
-    return f"""<title>Fake quantization probe</title>
+    return f"""<meta charset="utf-8">
+<title>Fake quantization probe</title>
 <style>{_STYLE}</style>
 <h1>Fake quantization probe</h1>
 <p class="lede">One forward pass over one calibration sample. Every module is run twice &mdash; as it now
