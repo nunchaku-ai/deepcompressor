@@ -11,6 +11,7 @@ from tqdm import tqdm
 from deepcompressor.app.diffusion.dist import greedy_task_assignments
 from deepcompressor.data.cache import IOTensorsCache
 from deepcompressor.data.zero import ZeroPointDomain
+from deepcompressor.nn.patch.linear import ShiftedLinear
 from deepcompressor.nn.patch.lowrank import FINAL_QUALITY, LowRankBranch
 from deepcompressor.utils import tools
 from deepcompressor.utils.distributed import DistributedRuntime, get_distributed_runtime
@@ -25,8 +26,6 @@ from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
 from .sharding import gptq_task_parallel_enabled, iter_layer_activations
-from deepcompressor.nn.patch.linear import ShiftedLinear
-
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 

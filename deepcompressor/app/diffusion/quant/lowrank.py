@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Low-rank branch calibration tasks for diffusion models."""
 
-from dataclasses import dataclass
 import gc
 import typing as tp
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -19,8 +19,12 @@ from ..nn.grouping import iter_projection_groups
 from ..nn.struct import DiffusionBlockStruct, DiffusionModuleStruct
 from .config import DiffusionQuantConfig
 from .file_cache import make_file_cache_dir, remove_file_cache_dir
-from .lowrank_parallel import get_local_task_indexes, merge_branch_shards
-from .lowrank_parallel import choose_low_rank_parallel_axis, low_rank_parallel_axis_override
+from .lowrank_parallel import (
+    choose_low_rank_parallel_axis,
+    get_local_task_indexes,
+    low_rank_parallel_axis_override,
+    merge_branch_shards,
+)
 from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 
 __all__ = [
