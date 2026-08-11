@@ -158,6 +158,18 @@ def _pack_comparison(comparison: Comparison | None, histograms: bool) -> dict[st
         "mx": _round(comparison.max_abs, 6),
     }
     if histograms:
+        if comparison.joint is not None:
+            joint = comparison.joint
+            packed["j"] = {
+                "lo": _round(joint.lower, 6),
+                "hi": _round(joint.upper, 6),
+                "c": joint.counts,
+                "l": joint.low,
+                "m": joint.middle,
+                "u": joint.high,
+            }
+        if comparison.channels is not None:
+            packed["ch"] = comparison.channels
         for tag, distribution in (("ref", comparison.reference), ("err", comparison.error)):
             packed[tag] = {
                 "c": distribution.counts,
@@ -260,6 +272,7 @@ ul.hooks li { font-size:.72rem; border:1px solid var(--line); border-radius:999p
 ul.hooks li.off { color:var(--muted); text-decoration:line-through; }
 ul.hooks .stage { color:var(--muted); }
 .swatch { display:inline-block; width:.6rem; height:.6rem; border-radius:2px; vertical-align:baseline; }
+td.plot svg { margin-right:10px; vertical-align:top; }
 .swatch.ref { background:var(--ref); } .swatch.err { background:var(--err); } .swatch.alt { background:var(--alt); }
 .empty { color:var(--muted); font-style:italic; }
 code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.95em; overflow-wrap:anywhere; }
@@ -334,6 +347,92 @@ function bars(parent, dist, lo, hi, colour, width, height, opacity) {
 
 // The values that were quantized against the errors made on them, on ONE axis. Separate axes
 // would make a catastrophic error and a negligible one look identical.
+// A column holding a handful of a tensor's values has percentiles that say more about the tail of
+// the distribution than about the quantizer. Drawn faintly rather than dropped, so a gap in the
+// values reads as a gap rather than as a missing measurement.
+const SUPPORT = 0.01;
+
+// Defined beside its use in the paired histogram further down; a distribution of one repeated
+// value has an invented range, and neither figure should draw one.
+
+function polygon(parent, points, colour, opacity) {
+  const node = document.createElementNS(NS, "polygon");
+  node.setAttribute("points", points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" "));
+  node.setAttribute("fill", colour); node.setAttribute("opacity", opacity);
+  parent.appendChild(node);
+}
+
+function polyline(parent, points, colour) {
+  const node = document.createElementNS(NS, "polyline");
+  node.setAttribute("points", points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" "));
+  node.setAttribute("fill", "none"); node.setAttribute("stroke", colour); node.setAttribute("stroke-width", "1.5");
+  parent.appendChild(node);
+}
+
+// The error against the value it was made on. Three failures that share a marginal histogram are
+// three shapes here: a band of constant width is a uniform quantizer doing its job, a band that
+// opens outwards is clipping, and a band whose middle follows -value is values collapsing to zero.
+function errorBand(cmp, width = 260, height = 92) {
+  const node = svg(width, height + 16, "error against value");
+  const j = cmp && cmp.j;
+  if (!j) { node.setAttribute("opacity", "0.3"); return node; }
+  if (isFlat(cmp.err)) {
+    // Nothing was approximated, so there is no band. Said rather than drawn as a line on zero,
+    // which is what a band of width nothing looks like and reads as a measurement.
+    line(node, 0, height, width, height);
+    text(node, width / 2, height + 12, "no error", "middle");
+    return node;
+  }
+  const total = j.c.reduce((a, b) => a + b, 0), floor = total * SUPPORT;
+  const kept = j.c.map((count) => count >= floor);
+  const lows = j.l.filter((_, i) => kept[i]), highs = j.u.filter((_, i) => kept[i]);
+  if (!lows.length) { node.setAttribute("opacity", "0.3"); return node; }
+  const top = Math.max(...highs, 0), bottom = Math.min(...lows, 0);
+  const span = top > bottom ? top - bottom : 1;
+  const xSpan = j.hi > j.lo ? j.hi - j.lo : 1;
+  const X = (i) => (i + 0.5) / j.c.length * width;
+  const Y = (v) => height - (v - bottom) / span * height;
+  // One shape per run of supported columns, so a hole in the values is not bridged.
+  let run = [];
+  const flush = () => {
+    if (run.length > 1) {
+      polygon(node, run.map((i) => [X(i), Y(j.u[i])]).concat(run.slice().reverse().map((i) => [X(i), Y(j.l[i])])),
+              getCSS("--err"), 0.35);
+      polyline(node, run.map((i) => [X(i), Y(j.m[i])]), getCSS("--err"));
+    }
+    run = [];
+  };
+  j.c.forEach((_, i) => { if (kept[i]) run.push(i); else flush(); });
+  flush();
+  const zero = Y(0);
+  if (zero >= 0 && zero <= height) line(node, 0, zero, width, zero);
+  line(node, 0, height, width, height);
+  text(node, 0, height + 12, fmt(j.lo));
+  text(node, width, height + 12, fmt(j.hi), "end");
+  text(node, width / 2, height + 12, `error \u00b1${fmt(Math.max(top, -bottom))}`, "middle");
+  return node;
+}
+
+// One scale per channel means a channel is what succeeds or fails, and a figure over the whole
+// tensor averages however many independent quantizers it has. Sorted, because the question is how
+// many are bad and how bad: a flat line is even, a line with a cliff on the left is a few ruined
+// channels -- which is the failure smoothing exists to prevent.
+function channelCurve(cmp, width = 150, height = 92) {
+  const node = svg(width, height + 16, "per-channel error, worst first");
+  const values = cmp && cmp.ch;
+  if (!values || !values.length) { node.setAttribute("opacity", "0.3"); return node; }
+  const top = Math.max(...values, 1e-12);
+  const X = (i) => i / Math.max(values.length - 1, 1) * width;
+  const Y = (v) => height - v / top * height;
+  polygon(node, [[0, height]].concat(values.map((v, i) => [X(i), Y(v)])).concat([[width, height]]),
+          getCSS("--ref"), 0.45);
+  polyline(node, values.map((v, i) => [X(i), Y(v)]), getCSS("--ref"));
+  line(node, 0, height, width, height);
+  text(node, 0, height + 12, `worst ${pct(top)}`);
+  text(node, width, height + 12, `median ${pct(values[Math.floor(values.length / 2)])}`, "end");
+  return node;
+}
+
 // A distribution of one repeated value -- an error of exactly zero, almost always -- was given
 // an invented range so the rest of the pipeline would not have to know. Here it has to be known:
 // its range is not data and its single bin would normalise to full height.
@@ -473,8 +572,11 @@ function moduleCard(module) {
 
   const table = el("table", "scalars",
     '<thead><tr><th></th><th class="num">rel L2</th><th class="num">SNR</th><th class="num">cosine</th>' +
-    '<th class="num">max err</th><th>values <span class="swatch ref"></span> vs errors ' +
-    '<span class="swatch err"></span></th></tr></thead>');
+    '<th class="num">max err</th>' +
+    '<th title="the error against the value it was made on, then per channel worst first, ' +
+    'then the two distributions">error vs value &middot; per channel &middot; ' +
+    'values <span class="swatch ref"></span> vs errors <span class="swatch err"></span>' +
+    '</th></tr></thead>');
   const body = document.createElement("tbody");
   [["weight", module.w], ["input", module.i], ["output", module.o]].forEach(([label, cmp]) => {
     const row = document.createElement("tr");
@@ -482,7 +584,12 @@ function moduleCard(module) {
       ? `<th>${label}</th><td class="num">${pct(cmp.e)}</td><td class="num">${cmp.db.toFixed(1)} dB</td>` +
         `<td class="num">${cmp.cos.toFixed(6)}</td><td class="num">${fmt(cmp.mx)}</td><td class="plot"></td>`
       : `<th>${label}</th><td class="empty" colspan="5">not measured</td>`;
-    if (cmp) row.lastElementChild.appendChild(pairedHistogram(cmp));
+    if (cmp) {
+      const cell = row.lastElementChild;
+      cell.appendChild(errorBand(cmp));
+      cell.appendChild(channelCurve(cmp));
+      cell.appendChild(pairedHistogram(cmp, 200));
+    }
     body.appendChild(row);
   });
   table.appendChild(body);

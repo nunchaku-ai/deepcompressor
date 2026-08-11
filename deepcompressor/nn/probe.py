@@ -241,6 +241,101 @@ class Distribution:
 
 
 @dataclass
+class Joint:
+    """How wide the error is at each value, which is what the error being a function looks like.
+
+    One column per bin of the values, and in each the middle of the errors made there and the
+    range around it. A marginal error histogram is this summed along the value axis, which is
+    where the difference between a quantizer working and a quantizer clipping goes.
+    """
+
+    bins: int
+    lower: float
+    upper: float
+    counts: list[int]
+    """How many values fell in each column, so an empty one is not drawn as a flat band."""
+    low: list[float]
+    """The tenth percentile of the errors in each column."""
+    middle: list[float]
+    """The median."""
+    high: list[float]
+    """The ninetieth percentile."""
+
+    @classmethod
+    def of(cls, error: torch.Tensor, reference: torch.Tensor, bins: int = 32) -> "Joint":
+        """Bin the values, and take the spread of the errors made in each bin."""
+        lower, upper = reference.min().item(), reference.max().item()
+        if not (lower < upper):
+            lower, upper = lower - 0.5, upper + 0.5
+        column = _bin_index(reference, lower, upper, bins)
+        counts = torch.bincount(column, minlength=bins)
+        # Sorted by error inside each column: sort by error, then stably by column, so each
+        # column's slice of the result is its own errors in order and a quantile is an index.
+        order = torch.argsort(error)
+        order = order[torch.argsort(column[order], stable=True)]
+        ordered = error[order]
+        starts = torch.cat([torch.zeros(1, dtype=counts.dtype, device=counts.device), counts.cumsum(0)[:-1]])
+
+        def quantile(fraction: float) -> list[float]:
+            offset = ((counts - 1).clamp_min(0) * fraction).round().long()
+            picked = ordered[(starts + offset).clamp_max(max(ordered.numel() - 1, 0))]
+            return [
+                _drawn(value) if count > 0 else 0.0
+                for value, count in zip(picked.tolist(), counts.tolist(), strict=True)
+            ]
+
+        return cls(
+            bins=bins,
+            lower=lower,
+            upper=upper,
+            counts=[int(count) for count in counts.tolist()],
+            low=quantile(0.1),
+            middle=quantile(0.5),
+            high=quantile(0.9),
+        )
+
+
+def _drawn(value: float) -> float:
+    """Round to what a figure a hundred pixels tall can distinguish.
+
+    These arrays are the bulk of the page -- four numbers per column of the band, one per channel
+    point, for every module that carries figures and every setting being compared. Six decimals of
+    each was several megabytes of digits below the resolution of the thing drawing them.
+    """
+    return float(f"{value:.4g}")
+
+
+def _bin_index(tensor: torch.Tensor, lower: float, upper: float, bins: int) -> torch.Tensor:
+    """Which bin each element falls in, with everything outside the range pinned to the edges."""
+    scaled = (tensor - lower) / (upper - lower) * bins
+    return scaled.floor().clamp_(0, bins - 1).long()
+
+
+def _channel_errors(
+    quantized: torch.Tensor, reference: torch.Tensor, dim: int, points: int = 64
+) -> list[float]:
+    """Each channel's relative error, worst first, thinned to something a page can draw.
+
+    The tensor is quantized by one scale per channel or per group of them, so a channel is the
+    unit that succeeds or fails. Sorted rather than left in channel order because the question is
+    how many are bad and how bad, not which index they sit at -- and sorted, a healthy tensor is
+    a flat line and a tensor with a handful of ruined channels is a flat line with a spike on the
+    left, which is a shape rather than a number to compare.
+    """
+    channels = reference.movedim(dim, 0).reshape(reference.shape[dim], -1).float()
+    errors = (quantized - reference).movedim(dim, 0).reshape(reference.shape[dim], -1).float()
+    norms = channels.norm(dim=1)
+    relative = errors.norm(dim=1) / norms.clamp_min(torch.finfo(torch.float32).tiny)
+    relative = torch.where(norms > 0, relative, torch.zeros_like(relative))
+    ordered = relative.sort(descending=True).values
+    if ordered.numel() <= points:
+        return [_drawn(value) for value in ordered.tolist()]
+    # Evenly spaced, both ends kept: the worst channel is the whole point of the left end.
+    picks = torch.linspace(0, ordered.numel() - 1, points).round().long()
+    return [_drawn(value) for value in ordered[picks].tolist()]
+
+
+@dataclass
 class Comparison:
     """How far a quantized tensor is from the one it stands in for."""
 
@@ -256,9 +351,19 @@ class Comparison:
     """The values that were quantized."""
     error: Distribution
     """The errors made on them."""
+    joint: Joint | None = None
+    """The errors against the values, which is the pair the marginals came from."""
+    channels: list[float] | None = None
+    """Each channel's relative error, worst first, thinned."""
 
     @classmethod
-    def of(cls, quantized: torch.Tensor, reference: torch.Tensor, bins: int = 64) -> "Comparison":
+    def of(
+        cls,
+        quantized: torch.Tensor,
+        reference: torch.Tensor,
+        bins: int = 64,
+        channels_dim: int | None = None,
+    ) -> "Comparison":
         """Compare a quantized tensor against its reference.
 
         Args:
@@ -268,13 +373,23 @@ class Comparison:
                 The tensor it stands in for, of the same shape.
             bins (`int`, *optional*, defaults to `64`):
                 How many bins to divide each distribution into.
+            channels_dim (`int` or `None`, *optional*, defaults to `None`):
+                Which dimension indexes channels, or `None` to skip the per-channel figures. The
+                tensor is quantized by one scale per channel or per group of them, so this is the
+                axis along which a quantizer succeeds or fails.
 
         Returns:
             `Comparison`:
                 The comparison.
         """
-        quantized = quantized.detach().reshape(-1).float()
-        reference = reference.detach().reshape(-1).float()
+        quantized, reference = quantized.detach(), reference.detach()
+        channel_errors = (
+            _channel_errors(quantized.float(), reference.float(), channels_dim)
+            if channels_dim is not None and reference.ndim > 1
+            else None
+        )
+        quantized = quantized.reshape(-1).float()
+        reference = reference.reshape(-1).float()
         error = quantized - reference
         reference_norm = reference.norm().item()
         error_norm = error.norm().item()
@@ -289,7 +404,18 @@ class Comparison:
             snr_db=-20.0 * torch.log10(torch.tensor(max(rel_l2, 1e-12))).item(),
             reference=Distribution.of(reference, bins=bins),
             error=Distribution.of(error, bins=bins),
+            joint=Joint.of(error, reference),
+            channels=channel_errors,
         )
+
+
+def _channels_dim(tensor: torch.Tensor) -> int:
+    """Which axis of an activation indexes channels.
+
+    Last for anything token-shaped, which is every module here; second for the four-dimensional
+    case, where the layout is images and the channels sit in front of the spatial axes.
+    """
+    return 1 if tensor.ndim == 4 else -1
 
 
 def _effective_weight(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
@@ -488,7 +614,9 @@ class FakeQuantProbe:
             return
         orig = orig.to(device=weight.device, dtype=weight.dtype)
 
-        record.weight = Comparison.of(_effective_weight(module, weight.detach()), orig, bins=self.bins)
+        record.weight = Comparison.of(
+            _effective_weight(module, weight.detach()), orig, bins=self.bins, channels_dim=0
+        )
 
         effective_input = _first_tensor(*effective)
 
@@ -507,9 +635,13 @@ class FakeQuantProbe:
             and effective_input is not None
             and reference_input.shape == effective_input.shape
         ):
-            record.input = Comparison.of(effective_input, reference_input, bins=self.bins)
+            record.input = Comparison.of(
+                effective_input, reference_input, bins=self.bins, channels_dim=_channels_dim(reference_input)
+            )
         if reference is not None and reference.shape == quantized_output.shape:
-            record.output = Comparison.of(quantized_output, reference, bins=self.bins)
+            record.output = Comparison.of(
+                quantized_output, reference, bins=self.bins, channels_dim=_channels_dim(reference)
+            )
         else:
             record.note = "the reference output does not match the quantized output in shape"
 

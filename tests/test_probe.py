@@ -680,6 +680,143 @@ class NothingHappenedTest(unittest.TestCase):
         self.assertIn("z", packed["err"], "without the mark the drawing cannot tell this range is invented")
 
 
+class JointFigureTest(unittest.TestCase):
+    """Two quantizers can be equally wrong and wrong in unrelated ways.
+
+    ``rel_l2`` is one number and the marginal error histogram is close to the same number drawn
+    out; neither says whether the error is spread evenly over the values or piled onto the few
+    largest ones. That is the difference between a quantizer working as designed and a quantizer
+    clipping, and it only appears against the values.
+    """
+
+    SIZE = 8192
+
+    def setUp(self) -> None:
+        torch.manual_seed(4)
+        self.values = torch.randn(self.SIZE)
+
+    @staticmethod
+    def _widths(comparison, support: float = 0.01) -> list[float]:
+        """The band's width in each column that carries enough values to have one.
+
+        A column holding two of eight thousand samples has a tenth and a ninetieth percentile
+        that are the same number, and a width of zero there says nothing about the quantizer --
+        it says the tail of a normal distribution is thin. The drawing has the same problem and
+        the same answer.
+        """
+        joint = comparison.joint
+        floor = sum(joint.counts) * support
+        return [
+            high - low
+            for low, high, count in zip(joint.low, joint.high, joint.counts, strict=True)
+            if count >= floor
+        ]
+
+    def _matched_pair(self):
+        """A clipped tensor and an evenly noised one with the same error norm."""
+        clipped = self.values.clamp(-1.2, 1.2)
+        error_norm = (clipped - self.values).norm()
+        noise = torch.randn(self.SIZE)
+        noise = noise * (error_norm / noise.norm())
+        return Comparison.of(clipped, self.values), Comparison.of(self.values + noise, self.values)
+
+    def test_the_two_failures_report_the_same_number(self) -> None:
+        """The premise: the scalar cannot be what tells them apart."""
+        clipping, spread = self._matched_pair()
+        self.assertAlmostEqual(clipping.rel_l2, spread.rel_l2, places=5)
+
+    def test_clipping_opens_outwards_and_even_noise_does_not(self) -> None:
+        """The shape the two make. Clipping is quiet in the middle and grows at both ends."""
+        clipping, spread = self._matched_pair()
+        for comparison, name in ((clipping, "clipping"), (spread, "even noise")):
+            widths = self._widths(comparison)
+            middle = widths[len(widths) // 2]
+            edges = max(widths[0], widths[-1])
+            with self.subTest(name):
+                if name == "clipping":
+                    self.assertGreater(edges, middle * 10, "clipping should widen towards the edges")
+                else:
+                    self.assertLess(edges, middle * 3, "even noise should be about as wide everywhere")
+
+    def test_a_working_quantizer_is_a_band_of_constant_width(self) -> None:
+        """Rounding onto a grid bounds the error by half a step, whatever the value."""
+        step = 0.25
+        comparison = Comparison.of(torch.round(self.values / step) * step, self.values)
+        self.assertLessEqual(comparison.max_abs, step / 2 + 1e-6)
+        widths = self._widths(comparison)
+        self.assertLess(max(widths) - min(widths), step / 5, f"not constant: {min(widths)}..{max(widths)}")
+
+    def test_a_collapsed_tensor_runs_along_the_diagonal(self) -> None:
+        """Values quantized to zero make an error of exactly minus the value.
+
+        Its marginal error histogram is the mirror of the values, which on a symmetric tensor is
+        the values again -- it looks like the tensor rather than like a fault.
+        """
+        comparison = Comparison.of(torch.zeros_like(self.values), self.values)
+        joint = comparison.joint
+        step = (joint.upper - joint.lower) / joint.bins
+        for index, (middle, count) in enumerate(zip(joint.middle, joint.counts, strict=True)):
+            if count:
+                value = joint.lower + (index + 0.5) * step
+                self.assertAlmostEqual(middle, -value, delta=step)
+
+    def test_an_empty_column_is_marked_rather_than_drawn_flat(self) -> None:
+        """A gap in the values is a gap, not a band of width zero sitting on the axis."""
+        values = torch.cat([torch.randn(2048) - 6.0, torch.randn(2048) + 6.0])
+        joint = Comparison.of(torch.round(values / 0.25) * 0.25, values).joint
+        self.assertIn(0, joint.counts, "this tensor has a hole in the middle and it should show")
+
+    def test_it_costs_a_few_numbers_per_column(self) -> None:
+        """Which is why it is a band and not a grid: a grid of this was megabytes of page."""
+        joint = Comparison.of(torch.round(self.values / 0.25) * 0.25, self.values).joint
+        carried = len(joint.counts) + len(joint.low) + len(joint.middle) + len(joint.high)
+        self.assertEqual(carried, joint.bins * 4)
+
+
+class ChannelFigureTest(unittest.TestCase):
+    """A tensor has one scale per channel, so a channel is what succeeds or fails.
+
+    A global figure averages over all of them. The failure that smoothing exists to prevent is a
+    few channels out of thousands, which is exactly the shape an average destroys.
+    """
+
+    def setUp(self) -> None:
+        torch.manual_seed(5)
+        self.weight = torch.randn(64, 128)
+
+    def _channels(self, quantized) -> list[float]:
+        return Comparison.of(quantized, self.weight, channels_dim=0).channels
+
+    def test_a_few_ruined_channels_show_as_a_spike(self) -> None:
+        quantized = self.weight.clone()
+        quantized[:3] = 0.0
+        channels = self._channels(quantized)
+        self.assertAlmostEqual(channels[0], 1.0, places=5)
+        self.assertLess(channels[len(channels) // 2], 1e-6, "only three channels were touched")
+
+    def test_even_damage_shows_as_a_flat_line(self) -> None:
+        channels = self._channels(self.weight * 0.9)
+        self.assertAlmostEqual(max(channels), min(channels), delta=0.05)
+
+    def test_the_worst_channel_survives_the_thinning(self) -> None:
+        """Thinned by picking points, not by averaging, so the left end is still the worst one."""
+        quantized = self.weight.clone()
+        quantized[7] = 0.0
+        self.assertAlmostEqual(self._channels(quantized)[0], 1.0, places=5)
+
+    def test_a_channel_of_zeros_is_not_an_error(self) -> None:
+        """Nothing to get wrong, and a division by its norm would say otherwise."""
+        weight = self.weight.clone()
+        weight[0] = 0.0
+        channels = Comparison.of(weight.clone(), weight, channels_dim=0).channels
+        self.assertEqual(max(channels), 0.0)
+
+    def test_it_is_ordered_worst_first(self) -> None:
+        quantized = self.weight + torch.randn_like(self.weight) * 0.1
+        channels = self._channels(quantized)
+        self.assertEqual(channels, sorted(channels, reverse=True))
+
+
 class ThinningTest(unittest.TestCase):
     """A module without a card carries four numbers, whatever figures exist.
 
@@ -719,6 +856,7 @@ class ThinningTest(unittest.TestCase):
     def test_a_named_module_keeps_its_figures_wherever_it_ranks(self) -> None:
         kept = self._thinned(detail=1, detail_match=r"block\.37$")[37]["w"]
         self.assertIn("j", kept)
+
 
 if __name__ == "__main__":
     unittest.main()
