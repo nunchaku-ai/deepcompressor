@@ -129,6 +129,32 @@ class QuantGptqKernel(BaseQuantKernel):
         )
 
 
+def _column_regrouping(view_shape: torch.Size, device: torch.device) -> torch.Tensor | None:
+    """Where each of the weight's regrouped columns sits in the natural unfolded order.
+
+    The weight's column axis is permuted from ``(#g1, gs1, #g2, gs2, ...)`` to
+    ``(#g1, #g2, ..., gs1, gs2, ...)``. Anything indexed by the original order -- the Hessian, and
+    with it the importance ranking and the dead-column mask -- has to be permuted the same way.
+
+    Args:
+        view_shape (`torch.Size`):
+            The grouped view of the weight, rows first.
+        device (`torch.device`):
+            Where to build the index.
+
+    Returns:
+        `torch.Tensor` or `None`:
+            The permutation, or `None` when it is the identity -- which it is for every weight
+            with a single column dimension, so a linear layer pays nothing for this.
+    """
+    column_shape = view_shape[2:]
+    if len(column_shape) <= 2:
+        return None
+    order = (*range(0, len(column_shape), 2), *range(1, len(column_shape), 2))
+    natural = torch.arange(column_shape.numel(), device=device).view(column_shape)
+    return natural.permute(order).reshape(-1)
+
+
 @torch.no_grad()
 def gptq_quantize(  # noqa: C901
     tensor: torch.Tensor,
@@ -219,6 +245,11 @@ def gptq_quantize(  # noqa: C901
         else:
             x = math.sqrt(2 / inputs.num_samples) * x.to(device=view_tensor.device, dtype=view_tensor.dtype)
             hessian += torch.matmul(x.t(), x)
+    # The inputs were never regrouped, so the Hessian is still in natural column order while the
+    # weight is in grouped order. Reorder it to match before anything reads the two together.
+    regroup = _column_regrouping(view_shape, hessian.device)
+    if regroup is not None:
+        hessian = hessian[regroup][:, regroup]
     dead = hessian.diagonal() == 0
     hessian[dead, dead] = 1
     reshaped_tensor[:, dead] = 0
