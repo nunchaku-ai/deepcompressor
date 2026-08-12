@@ -253,10 +253,11 @@ class QuantizerImpl:
         # region update the quantized tensor
         quantized = None
         if return_with_quant:
-            quantized = develop_tensor.detach()
-            if return_with_dequant:
-                quantized = develop_tensor.clone()
-            quantized = develop_tensor.view(shape)
+            # A copy when the dequantized tensor is wanted too, because that one is built by
+            # mutating this buffer in place -- a view would come back holding the floats it was
+            # overwritten with rather than the codes.
+            quantized = develop_tensor.clone() if return_with_dequant else develop_tensor.detach()
+            quantized = quantized.view(shape)
         # endregion
         # region update the dequantized tensor
         dequantized = None

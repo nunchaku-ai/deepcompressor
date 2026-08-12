@@ -346,6 +346,35 @@ def _quantize_block_weights_across_ranks(
 
 
 @torch.inference_mode()
+def _assert_quantizers_are_covered(
+    layer: tp.Any, quantizer_state_dict: dict[str, dict[str, torch.Tensor]]
+) -> None:
+    """Every weight this block would quantize has to have settings, or it is silently skipped.
+
+    The task list is built from the names the state dict holds, so a module it does not mention
+    produces no task, raises nothing, and stays in full precision. A cache written against a
+    different structure -- a graph transform that fused something differently, a model that has
+    since gained a projection -- is exactly the shape that misses a few and covers the rest.
+    """
+    wanted = [
+        group.module_names[index]
+        for group in iter_projection_groups(layer)
+        for index in range(len(group))
+    ]
+    uncovered = [name for name in wanted if name not in quantizer_state_dict]
+    if not uncovered or len(uncovered) == len(wanted):
+        # None missing, or none present at all -- the latter is a block this configuration does
+        # not quantize, which is a decision rather than a gap.
+        return
+    raise RuntimeError(
+        f"the weight quantizer settings cover {len(wanted) - len(uncovered)} of {len(wanted)} "
+        f"weights in this block, missing {', '.join(uncovered[:6])}"
+        f"{' and others' if len(uncovered) > 6 else ''}. Those weights would be left in full "
+        "precision without anything being raised. Regenerate the weight quantizer cache for this "
+        "configuration."
+    )
+
+
 def quantize_diffusion_block_weights(
     layer: DiffusionModuleStruct | DiffusionBlockStruct,
     config: DiffusionQuantConfig,
@@ -384,6 +413,7 @@ def quantize_diffusion_block_weights(
         for index in range(len(group))
         if group.module_names[index] in quantizer_state_dict
     ]
+    _assert_quantizers_are_covered(layer, quantizer_state_dict)
 
     tools.logging.Formatter.indent_inc()
     try:

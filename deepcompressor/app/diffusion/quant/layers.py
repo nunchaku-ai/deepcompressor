@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from omniconfig import configclass
 
+from deepcompressor.utils import tools
+
 __all__ = [
     "BUILTIN_LAYER_OVERRIDES",
     "LayerQuantDecision",
@@ -148,4 +150,20 @@ def expand_layer_overrides(
             strict_role=index >= len(defaults),
         ):
             decisions[key] = decision
+    # A key no rule reaches gets no decision, which puts it in no skip list -- and a key in no
+    # skip list is quantized on every axis. That is the least safe of the possible defaults for
+    # the person most likely to hit it: a plugin author who read the table, saw their role was
+    # not in it, and concluded nothing would touch it. Naming them is the least this can do.
+    # Over the concrete keys, which is what a decision is indexed by --  is keyed by
+    # role, and comparing those two namespaces reports every role as unmatched.
+    concrete = set().union(*key_map.values()) if key_map else set()
+    unmatched = sorted(key for key in concrete if key not in decisions)
+    if unmatched:
+        logger = tools.logging.getLogger(f"{__name__}.Layers")
+        logger.warning(
+            "- %d key(s) match no layer rule and will be quantized on every axis by default: %s. "
+            "Add a rule naming each of them, with the tier it should have.",
+            len(unmatched),
+            ", ".join(unmatched),
+        )
     return decisions
