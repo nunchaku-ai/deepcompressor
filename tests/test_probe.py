@@ -9,7 +9,14 @@ import torch
 import torch.nn as nn
 
 from deepcompressor.nn.patch.lowrank import LowRankBranch
-from deepcompressor.nn.probe import Comparison, Distribution, FakeQuantProbe, describe_hooks, unwrap_weight_module
+from deepcompressor.nn.probe import (
+    ChannelProfile,
+    Comparison,
+    Distribution,
+    FakeQuantProbe,
+    describe_hooks,
+    unwrap_weight_module,
+)
 from deepcompressor.nn.probe_report import (
     Combination,
     build_payload,
@@ -448,8 +455,8 @@ class ReportTest(unittest.TestCase):
         payload = self._payload(self._page(detail=1))
         modules = payload["pairs"]["a"]["0"]["modules"]
         self.assertEqual(len(modules), 2, "every module keeps its scalars")
-        self.assertIn("ref", modules[0]["o"], "the worst module keeps its histograms")
-        self.assertNotIn("ref", modules[1]["o"], "the rest do not")
+        self.assertIn("ip", modules[0], "the worst module keeps its figures")
+        self.assertNotIn("ip", modules[1], "the rest do not")
 
     def test_the_modules_are_packed_worst_first(self) -> None:
         errors = [m["o"]["e"] for m in self._payload(self._page())["pairs"]["a"]["0"]["modules"]]
@@ -497,10 +504,9 @@ class RedrawTest(unittest.TestCase):
 
     def test_what_is_kept_carries_every_histogram(self) -> None:
         """Otherwise a redraw could only ever narrow the selection, never widen it."""
-        modules = self._measurements()["pairs"]["a"]["0"]["modules"]
-        self.assertTrue(modules)
-        for module in modules:
-            self.assertIn("ref", module["o"], f"{module['n']} was kept without its histograms")
+        modules = {module["n"]: module for module in self._measurements()["pairs"]["a"]["0"]["modules"]}
+        self.assertIn("ip", modules["0"], "the quantized module was kept without its figures")
+        self.assertNotIn("ip", modules["1"], "the unquantized one has nothing to profile")
 
     def test_a_page_drawn_from_the_file_matches_one_drawn_from_the_records(self) -> None:
         """The file is not a lesser copy: the same page comes out of either side."""
@@ -519,19 +525,19 @@ class RedrawTest(unittest.TestCase):
     def test_the_selection_can_be_widened_without_measuring_again(self) -> None:
         """The thing this is for: ask for more of the page, pay nothing for it."""
         measurements = self._measurements()
-        narrow = self._payload(render_payload(thin_payload(measurements, detail=1)))
+        narrow = self._payload(render_payload(thin_payload(measurements, detail=0)))
         wide = self._payload(render_payload(thin_payload(measurements, detail=99)))
-        self.assertNotIn("ref", narrow["pairs"]["a"]["0"]["modules"][1]["o"])
-        self.assertIn("ref", wide["pairs"]["a"]["0"]["modules"][1]["o"])
+        self.assertNotIn("ip", narrow["pairs"]["a"]["0"]["modules"][0])
+        self.assertIn("ip", wide["pairs"]["a"]["0"]["modules"][0])
 
     def test_a_module_can_be_asked_for_by_name_on_a_redraw(self) -> None:
         """What is worst and what an experiment is about are rarely the same modules."""
         payload = self._payload(
-            render_payload(thin_payload(self._measurements(), detail=0, detail_match="^1$"))
+            render_payload(thin_payload(self._measurements(), detail=0, detail_match="^0$"))
         )
         modules = {module["n"]: module for module in payload["pairs"]["a"]["0"]["modules"]}
-        self.assertIn("ref", modules["1"]["o"], "the named module should have kept its histograms")
-        self.assertNotIn("ref", modules["0"]["o"], "and nothing else should have")
+        self.assertIn("ip", modules["0"], "the named module should have kept its figures")
+        self.assertNotIn("ip", modules["1"], "and nothing else should have")
 
     def test_thinning_leaves_every_scalar_alone(self) -> None:
         measurements = self._measurements()
@@ -550,7 +556,7 @@ class RedrawTest(unittest.TestCase):
         """The file is redrawn from more than once, so a redraw must not consume it."""
         measurements = self._measurements()
         render_payload(thin_payload(measurements, detail=0))
-        self.assertIn("ref", measurements["pairs"]["a"]["0"]["modules"][0]["o"])
+        self.assertIn("ip", measurements["pairs"]["a"]["0"]["modules"][0])
 
 
 class SmoothingIsNotQuantizationTest(unittest.TestCase):
@@ -622,199 +628,89 @@ class SmoothingIsNotQuantizationTest(unittest.TestCase):
         self.assertGreater(rel.item(), 0.5, "the scale has to matter for this test to mean anything")
 
 
-class NothingHappenedTest(unittest.TestCase):
-    """A module quantization never touched should be the quietest thing on the page.
+class ChannelProfileTest(unittest.TestCase):
+    """The paper's figure, as numbers: per-channel magnitude, and who rounds to zero and why.
 
-    ``Distribution.of`` gives a constant tensor an invented range so that nothing downstream has
-    to special-case it. The drawing does have to: an all-zero error otherwise arrives as every
-    element in one bin, which normalises to a full-height bar, and its invented half-unit joins
-    the shared axis and pushes the real data into a corner. The module that was left alone ends
-    up looking like the alarming one.
+    A group's scale is set by its largest member, and four bits reach about a seventh of it. A
+    channel far quieter than a group-mate sits below the smallest step everywhere, so all of it
+    rounds to zero. The same quiet channel in a quiet group is fine -- the neighbour is the
+    cause, not the channel -- and that distinction is what a whole-tensor number cannot make.
     """
 
-    def _packed(self, quantized: torch.Tensor, reference: torch.Tensor) -> dict:
-        from deepcompressor.nn.probe_report import _pack_comparison
+    GROUP = 16
 
-        return _pack_comparison(Comparison.of(quantized, reference), histograms=True)
-
-    def test_an_untouched_tensor_is_marked_rather_than_binned(self) -> None:
-        values = torch.randn(64)
-        packed = self._packed(values, values)
-        self.assertEqual(packed["e"], 0.0)
-        self.assertIn("z", packed["err"], "an all-zero error was packed as if it were a distribution")
-        self.assertEqual(packed["err"]["z"], 0.0)
-
-    def test_the_values_beside_it_are_left_alone(self) -> None:
-        """Only the degenerate side is marked; the reference is real data and keeps its range."""
-        values = torch.randn(64)
-        packed = self._packed(values, values)
-        self.assertNotIn("z", packed["ref"])
-        self.assertAlmostEqual(packed["ref"]["lo"], values.min().item(), places=5)
-
-    def test_a_real_error_is_not_marked(self) -> None:
-        values = torch.randn(64)
-        packed = self._packed(torch.round(values / 0.2) * 0.2, values)
-        self.assertNotIn("z", packed["err"])
-
-    def test_a_constant_tensor_is_marked_on_whichever_side_it_is(self) -> None:
-        """A zeroed weight is degenerate on the values side, and for the same reason.
-
-        This one is real: the model this was built for has eight projections fed by new_zeros,
-        and their weights and outputs are constant. Neither side is data, so there is nothing to
-        take an axis from and the card should stay blank rather than invent one.
-        """
-        zeros = torch.zeros(64)
-        packed = self._packed(zeros, zeros)
-        self.assertIn("z", packed["ref"])
-        self.assertIn("z", packed["err"])
-
-    def test_the_invented_range_never_reaches_the_axis(self) -> None:
-        """The half-unit around a constant is an implementation detail, not a measurement.
-
-        It is what the axis used to read ``[-0.500, 0.500]`` from on a weight whose values only
-        span a tenth of that.
-        """
-        values = torch.randn(64) * 0.05
-        packed = self._packed(values, values)
-        self.assertEqual(packed["err"]["lo"], -0.5)
-        self.assertIn("z", packed["err"], "without the mark the drawing cannot tell this range is invented")
-
-
-class JointFigureTest(unittest.TestCase):
-    """Two quantizers can be equally wrong and wrong in unrelated ways.
-
-    ``rel_l2`` is one number and the marginal error histogram is close to the same number drawn
-    out; neither says whether the error is spread evenly over the values or piled onto the few
-    largest ones. That is the difference between a quantizer working as designed and a quantizer
-    clipping, and it only appears against the values.
-    """
-
-    SIZE = 8192
+    @classmethod
+    def _grouped(cls, x: torch.Tensor) -> torch.Tensor:
+        """4-bit quantization with one scale per group of channels, the shape of the real formats."""
+        tokens, channels = x.shape
+        blocks = x.view(tokens, channels // cls.GROUP, cls.GROUP)
+        scale = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 7
+        return (torch.round(blocks / scale) * scale).view(tokens, channels)
 
     def setUp(self) -> None:
-        torch.manual_seed(4)
-        self.values = torch.randn(self.SIZE)
+        # Deterministic on purpose: the first group holds a spike, a loud survivor everywhere
+        # else, and one quiet channel; a second quiet channel of the same size sits in a quiet
+        # group. Their different fates are the figure's whole message.
+        self.x = torch.ones(8, 64)
+        self.x[:, 0:16] = 30.0
+        self.x[:, 5] = 100.0
+        self.x[:, 7] = 0.08
+        self.x[:, 39] = 0.08
+        self.profile = ChannelProfile.of(self.x, self.x, self._grouped(self.x), dim=-1)
 
-    @staticmethod
-    def _widths(comparison, support: float = 0.01) -> list[float]:
-        """The band's width in each column that carries enough values to have one.
+    def test_the_outlier_reads_as_a_spike(self) -> None:
+        self.assertEqual(max(range(64), key=lambda i: self.profile.after[i]), 5)
 
-        A column holding two of eight thousand samples has a tenth and a ninetieth percentile
-        that are the same number, and a width of zero there says nothing about the quantizer --
-        it says the tail of a normal distribution is thin. The drawing has the same problem and
-        the same answer.
-        """
-        joint = comparison.joint
-        floor = sum(joint.counts) * support
-        return [
-            high - low
-            for low, high, count in zip(joint.low, joint.high, joint.counts, strict=True)
-            if count >= floor
-        ]
+    def test_the_channel_the_spike_drowned_is_named_by_index(self) -> None:
+        """0.08 against a scale of 100/7: below half a step in every row, so all of it goes."""
+        entry = next((e for e in self.profile.zeroed if e[0] == 7), None)
+        self.assertIsNotNone(entry, f"channel 7 missing from {self.profile.zeroed}")
+        self.assertGreater(entry[1], 0.9)
 
-    def _matched_pair(self):
-        """A clipped tensor and an evenly noised one with the same error norm."""
-        clipped = self.values.clamp(-1.2, 1.2)
-        error_norm = (clipped - self.values).norm()
-        noise = torch.randn(self.SIZE)
-        noise = noise * (error_norm / noise.norm())
-        return Comparison.of(clipped, self.values), Comparison.of(self.values + noise, self.values)
+    def test_the_same_quiet_channel_survives_in_a_quiet_group(self) -> None:
+        """Same magnitude, different neighbours: 0.08 against a scale of 1/7 rounds to a step."""
+        self.assertNotIn(39, [entry[0] for entry in self.profile.zeroed])
 
-    def test_the_two_failures_report_the_same_number(self) -> None:
-        """The premise: the scalar cannot be what tells them apart."""
-        clipping, spread = self._matched_pair()
-        self.assertAlmostEqual(clipping.rel_l2, spread.rel_l2, places=5)
+    def test_the_energy_says_whether_to_care(self) -> None:
+        entry = next(e for e in self.profile.zeroed if e[0] == 7)
+        self.assertLess(entry[2], 1e-4, "this channel carried nothing, and the figure should say so")
 
-    def test_clipping_opens_outwards_and_even_noise_does_not(self) -> None:
-        """The shape the two make. Clipping is quiet in the middle and grows at both ends."""
-        clipping, spread = self._matched_pair()
-        for comparison, name in ((clipping, "clipping"), (spread, "even noise")):
-            widths = self._widths(comparison)
-            middle = widths[len(widths) // 2]
-            edges = max(widths[0], widths[-1])
-            with self.subTest(name):
-                if name == "clipping":
-                    self.assertGreater(edges, middle * 10, "clipping should widen towards the edges")
-                else:
-                    self.assertLess(edges, middle * 3, "even noise should be about as wide everywhere")
+    def test_a_spike_drowns_its_own_group_and_no_other(self) -> None:
+        x = torch.ones(8, 64)
+        x[:, 5] = 100.0
+        profile = ChannelProfile.of(x, x, self._grouped(x), dim=-1)
+        zeroed = {int(entry[0]) for entry in profile.zeroed}
+        self.assertTrue(zeroed, "the spike's group-mates should have been rounded away")
+        self.assertTrue(all(channel < self.GROUP for channel in zeroed), f"outside the group: {zeroed}")
+        self.assertNotIn(5, zeroed, "the spike itself survives -- it set the scale")
 
-    def test_a_working_quantizer_is_a_band_of_constant_width(self) -> None:
-        """Rounding onto a grid bounds the error by half a step, whatever the value."""
-        step = 0.25
-        comparison = Comparison.of(torch.round(self.values / step) * step, self.values)
-        self.assertLessEqual(comparison.max_abs, step / 2 + 1e-6)
-        widths = self._widths(comparison)
-        self.assertLess(max(widths) - min(widths), step / 5, f"not constant: {min(widths)}..{max(widths)}")
+    def test_pooling_keeps_the_spike(self) -> None:
+        torch.manual_seed(9)
+        wide = torch.randn(4, 4096)
+        wide[:, 3000] *= 100.0
+        profile = ChannelProfile.of(wide, wide, self._grouped(wide), dim=-1)
+        peak = wide.abs().amax().item()
+        self.assertEqual(len(profile.after), 160)
+        self.assertAlmostEqual(max(profile.after), peak, delta=peak * 0.01)
 
-    def test_a_collapsed_tensor_runs_along_the_diagonal(self) -> None:
-        """Values quantized to zero make an error of exactly minus the value.
+    def test_the_zero_list_is_capped_and_energy_ordered(self) -> None:
+        x = torch.ones(16, 256)
+        x[:, :: self.GROUP] = 1000.0  # every group gets a spike, so most channels drown
+        profile = ChannelProfile.of(x, x, self._grouped(x), dim=-1)
+        self.assertEqual(len(profile.zeroed), 8)
+        energies = [entry[2] for entry in profile.zeroed]
+        self.assertEqual(energies, sorted(energies, reverse=True))
 
-        Its marginal error histogram is the mirror of the values, which on a symmetric tensor is
-        the values again -- it looks like the tensor rather than like a fault.
-        """
-        comparison = Comparison.of(torch.zeros_like(self.values), self.values)
-        joint = comparison.joint
-        step = (joint.upper - joint.lower) / joint.bins
-        for index, (middle, count) in enumerate(zip(joint.middle, joint.counts, strict=True)):
-            if count:
-                value = joint.lower + (index + 0.5) * step
-                self.assertAlmostEqual(middle, -value, delta=step)
-
-    def test_an_empty_column_is_marked_rather_than_drawn_flat(self) -> None:
-        """A gap in the values is a gap, not a band of width zero sitting on the axis."""
-        values = torch.cat([torch.randn(2048) - 6.0, torch.randn(2048) + 6.0])
-        joint = Comparison.of(torch.round(values / 0.25) * 0.25, values).joint
-        self.assertIn(0, joint.counts, "this tensor has a hole in the middle and it should show")
-
-    def test_it_costs_a_few_numbers_per_column(self) -> None:
-        """Which is why it is a band and not a grid: a grid of this was megabytes of page."""
-        joint = Comparison.of(torch.round(self.values / 0.25) * 0.25, self.values).joint
-        carried = len(joint.counts) + len(joint.low) + len(joint.middle) + len(joint.high)
-        self.assertEqual(carried, joint.bins * 4)
-
-
-class ChannelFigureTest(unittest.TestCase):
-    """A tensor has one scale per channel, so a channel is what succeeds or fails.
-
-    A global figure averages over all of them. The failure that smoothing exists to prevent is a
-    few channels out of thousands, which is exactly the shape an average destroys.
-    """
-
-    def setUp(self) -> None:
-        torch.manual_seed(5)
-        self.weight = torch.randn(64, 128)
-
-    def _channels(self, quantized) -> list[float]:
-        return Comparison.of(quantized, self.weight, channels_dim=0).channels
-
-    def test_a_few_ruined_channels_show_as_a_spike(self) -> None:
-        quantized = self.weight.clone()
-        quantized[:3] = 0.0
-        channels = self._channels(quantized)
-        self.assertAlmostEqual(channels[0], 1.0, places=5)
-        self.assertLess(channels[len(channels) // 2], 1e-6, "only three channels were touched")
-
-    def test_even_damage_shows_as_a_flat_line(self) -> None:
-        channels = self._channels(self.weight * 0.9)
-        self.assertAlmostEqual(max(channels), min(channels), delta=0.05)
-
-    def test_the_worst_channel_survives_the_thinning(self) -> None:
-        """Thinned by picking points, not by averaging, so the left end is still the worst one."""
-        quantized = self.weight.clone()
-        quantized[7] = 0.0
-        self.assertAlmostEqual(self._channels(quantized)[0], 1.0, places=5)
-
-    def test_a_channel_of_zeros_is_not_an_error(self) -> None:
-        """Nothing to get wrong, and a division by its norm would say otherwise."""
-        weight = self.weight.clone()
-        weight[0] = 0.0
-        channels = Comparison.of(weight.clone(), weight, channels_dim=0).channels
-        self.assertEqual(max(channels), 0.0)
-
-    def test_it_is_ordered_worst_first(self) -> None:
-        quantized = self.weight + torch.randn_like(self.weight) * 0.1
-        channels = self._channels(quantized)
-        self.assertEqual(channels, sorted(channels, reverse=True))
+    def test_the_probe_fills_both_profiles(self) -> None:
+        model = _model()
+        with FakeQuantProbe(_keyed(model), _originals(model)) as probe:
+            model(torch.randn(4, 16))
+        record = probe.records["0"]
+        self.assertIsNotNone(record.weight_profile)
+        self.assertIsNotNone(record.input_profile)
+        self.assertEqual(record.input_profile.channels, 16)
+        self.assertEqual(record.weight_profile.channels, 16)
+        self.assertEqual(record.input_profile.zeroed, [], "nothing is quantized here")
 
 
 class ThinningTest(unittest.TestCase):
@@ -830,7 +726,9 @@ class ThinningTest(unittest.TestCase):
             {
                 "n": f"block.{index}",
                 "w": {"e": 0.1, "db": 20.0, "cos": 0.99, "mx": 0.5, "ref": {"c": [1]}, "err": {"c": [1]},
-                      "j": {"c": [1]}, "ch": [0.1], "something_added_later": [1, 2, 3]},
+                      "something_added_later": [1, 2, 3]},
+                "wp": {"n": 4, "b": [1.0], "a": [1.0], "z": []},
+                "figure_added_later": [1, 2, 3],
             }
             for index in range(count)
         ]
@@ -849,13 +747,21 @@ class ThinningTest(unittest.TestCase):
         self.assertNotIn("something_added_later", self._thinned(detail=4)[10]["w"])
 
     def test_the_ones_with_cards_keep_everything(self) -> None:
-        kept = self._thinned(detail=4)[0]["w"]
-        for field in ("ref", "err", "j", "ch", "something_added_later"):
-            self.assertIn(field, kept)
+        module = self._thinned(detail=4)[0]
+        for field in ("ref", "err", "something_added_later"):
+            self.assertIn(field, module["w"])
+        self.assertIn("wp", module)
+        self.assertIn("figure_added_later", module)
+
+    def test_a_module_level_figure_is_dropped_with_the_rest(self) -> None:
+        module = self._thinned(detail=4)[10]
+        self.assertNotIn("wp", module)
+        self.assertNotIn("figure_added_later", module)
 
     def test_a_named_module_keeps_its_figures_wherever_it_ranks(self) -> None:
-        kept = self._thinned(detail=1, detail_match=r"block\.37$")[37]["w"]
-        self.assertIn("j", kept)
+        kept = self._thinned(detail=1, detail_match=r"block\.37$")[37]
+        self.assertIn("something_added_later", kept["w"])
+        self.assertIn("wp", kept)
 
 
 if __name__ == "__main__":

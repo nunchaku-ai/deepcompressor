@@ -148,7 +148,7 @@ def _round(value: float, digits: int = 5) -> float:
     return round(float(value), digits) if abs(value) < 1e4 else float(f"{value:.{digits}g}")
 
 
-def _pack_comparison(comparison: Comparison | None, histograms: bool) -> dict[str, tp.Any] | None:
+def _pack_comparison(comparison: Comparison | None) -> dict[str, tp.Any] | None:
     if comparison is None:
         return None
     packed: dict[str, tp.Any] = {
@@ -157,35 +157,18 @@ def _pack_comparison(comparison: Comparison | None, histograms: bool) -> dict[st
         "cos": _round(comparison.cosine, 8),
         "mx": _round(comparison.max_abs, 6),
     }
-    if histograms:
-        if comparison.joint is not None:
-            joint = comparison.joint
-            packed["j"] = {
-                "lo": _round(joint.lower, 6),
-                "hi": _round(joint.upper, 6),
-                "c": joint.counts,
-                "l": joint.low,
-                "m": joint.middle,
-                "u": joint.high,
-            }
-        if comparison.channels is not None:
-            packed["ch"] = comparison.channels
-        for tag, distribution in (("ref", comparison.reference), ("err", comparison.error)):
-            packed[tag] = {
-                "c": distribution.counts,
-                "lo": _round(distribution.lower, 6),
-                "hi": _round(distribution.upper, 6),
-                "rms": _round(distribution.rms, 8),
-            }
-            if distribution.minimum == distribution.maximum:
-                # One value, so the binning range around it was invented and nothing about it
-                # should reach the axis or the bars. The usual case is an error of exactly zero.
-                packed[tag]["z"] = _round(distribution.minimum, 8)
     return packed
 
 
+def _pack_profile(profile: tp.Any) -> dict[str, tp.Any] | None:
+    """Pack one per-channel profile; the keys are tiny because two ride on every module card."""
+    if profile is None:
+        return None
+    return {"n": profile.channels, "b": profile.before, "a": profile.after, "z": profile.zeroed}
+
+
 def _pack_module(record: ModuleProbe, histograms: bool) -> dict[str, tp.Any]:
-    return {
+    packed = {
         "n": record.name,
         "k": record.key,
         "t": record.kind,
@@ -196,11 +179,19 @@ def _pack_module(record: ModuleProbe, histograms: bool) -> dict[str, tp.Any]:
             {"k": hook.kind, "s": hook.stage, "d": hook.detail, "a": hook.active, "q": hook.quantizing}
             for hook in record.hooks
         ],
-        "w": _pack_comparison(record.weight, histograms),
-        "i": _pack_comparison(record.input, histograms),
-        "o": _pack_comparison(record.output, histograms),
+        "w": _pack_comparison(record.weight),
+        "i": _pack_comparison(record.input),
+        "o": _pack_comparison(record.output),
         "note": record.note,
     }
+    if histograms and record.is_quantized:
+        # A module quantization does not touch has nothing to profile: its card would be two
+        # identical curves and a row of zeros. On the variant that leaves a whole role in bf16
+        # those cards were most of the page, named there by the very --detail-match that exists
+        # to show the same modules on the variant that does quantize them.
+        packed["wp"] = _pack_profile(record.weight_profile)
+        packed["ip"] = _pack_profile(record.input_profile)
+    return packed
 
 
 def _pack_records(records: dict[str, ModuleProbe]) -> dict[str, tp.Any]:
@@ -223,7 +214,7 @@ def _pack_records(records: dict[str, ModuleProbe]) -> dict[str, tp.Any]:
 
 _STYLE = """
 :root { color-scheme: light dark; --fg:#1a1a1a; --bg:#fff; --muted:#6b7280; --line:#e5e7eb;
-        --panel:#f8f9fb; --bad:#e45756; --ref:#4c78a8; --err:#e45756; --alt:#f2a341; }
+        --panel:#f8f9fb; --bad:#e45756; --ref:#4c78a8; --err:#e45756; --alt:#f2a341; --aft:#59a14f; }
 @media (prefers-color-scheme: dark) {
   :root { --fg:#e8e8ea; --bg:#131316; --muted:#9aa0aa; --line:#2c2c33; --panel:#1b1b20; }
 }
@@ -272,8 +263,13 @@ ul.hooks li { font-size:.72rem; border:1px solid var(--line); border-radius:999p
 ul.hooks li.off { color:var(--muted); text-decoration:line-through; }
 ul.hooks .stage { color:var(--muted); }
 .swatch { display:inline-block; width:.6rem; height:.6rem; border-radius:2px; vertical-align:baseline; }
-td.plot svg { margin-right:10px; vertical-align:top; }
+/* Three figures to a cell, at the size they were drawn for. The rule below makes a lone svg
+   fill its container, which is right for the wide profile and wrong here: each of these
+   would take the full width and they would stack, one enormous figure to a row. */
+td.plot { line-height:0; }
+td.plot svg { display:inline-block; width:auto; height:auto; margin:0 10px 4px 0; vertical-align:top; }
 .swatch.ref { background:var(--ref); } .swatch.err { background:var(--err); } .swatch.alt { background:var(--alt); }
+.swatch.aft { background:var(--aft); }
 .empty { color:var(--muted); font-style:italic; }
 code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.95em; overflow-wrap:anywhere; }
 svg { display:block; width:100%; height:auto; }
@@ -292,6 +288,12 @@ const $ = (id) => document.getElementById(id);
 function svg(width, height, label) {
   const node = document.createElementNS(NS, "svg");
   node.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  // Given as attributes as well, so the element has a size of its own. Without one it fills
+  // whatever holds it and, with the aspect ratio unlocked, stretches to fit -- which is what the
+  // wide profile wants and what turned three small figures in a table cell into three enormous
+  // ones stacked down the page.
+  node.setAttribute("width", width);
+  node.setAttribute("height", height);
   node.setAttribute("preserveAspectRatio", "none");
   node.setAttribute("role", "img");
   node.setAttribute("aria-label", label);
@@ -322,39 +324,6 @@ function text(parent, x, y, content, anchor) {
   node.textContent = content; parent.appendChild(node);
 }
 
-// Counts on a log scale. Quantization error piles up at zero, and on a linear scale the tails --
-// which are the entire question -- are invisible under one spike at the origin.
-function logHeights(counts) {
-  const scaled = counts.map((c) => Math.log10(1 + c));
-  const tallest = Math.max(...scaled) || 1;
-  return scaled.map((v) => v / tallest);
-}
-
-function bars(parent, dist, lo, hi, colour, width, height, opacity) {
-  const span = hi - lo;
-  if (!(span > 0) || !dist || !dist.c || !dist.c.length) return;
-  const binWidth = (dist.hi - dist.lo) / dist.c.length;
-  const heights = logHeights(dist.c);
-  const group = document.createElementNS(NS, "g");
-  group.setAttribute("opacity", opacity);
-  heights.forEach((tall, i) => {
-    if (tall <= 0) return;
-    const x = (dist.lo + i * binWidth - lo) / span * width;
-    rect(group, x, height - tall * height, binWidth / span * width, tall * height, colour);
-  });
-  parent.appendChild(group);
-}
-
-// The values that were quantized against the errors made on them, on ONE axis. Separate axes
-// would make a catastrophic error and a negligible one look identical.
-// A column holding a handful of a tensor's values has percentiles that say more about the tail of
-// the distribution than about the quantizer. Drawn faintly rather than dropped, so a gap in the
-// values reads as a gap rather than as a missing measurement.
-const SUPPORT = 0.01;
-
-// Defined beside its use in the paired histogram further down; a distribution of one repeated
-// value has an invented range, and neither figure should draw one.
-
 function polygon(parent, points, colour, opacity) {
   const node = document.createElementNS(NS, "polygon");
   node.setAttribute("points", points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" "));
@@ -369,96 +338,33 @@ function polyline(parent, points, colour) {
   parent.appendChild(node);
 }
 
-// The error against the value it was made on. Three failures that share a marginal histogram are
-// three shapes here: a band of constant width is a uniform quantizer doing its job, a band that
-// opens outwards is clipping, and a band whose middle follows -value is values collapsing to zero.
-function errorBand(cmp, width = 260, height = 92) {
-  const node = svg(width, height + 16, "error against value");
-  const j = cmp && cmp.j;
-  if (!j) { node.setAttribute("opacity", "0.3"); return node; }
-  if (isFlat(cmp.err)) {
-    // Nothing was approximated, so there is no band. Said rather than drawn as a line on zero,
-    // which is what a band of width nothing looks like and reads as a measurement.
-    line(node, 0, height, width, height);
-    text(node, width / 2, height + 12, "no error", "middle");
-    return node;
-  }
-  const total = j.c.reduce((a, b) => a + b, 0), floor = total * SUPPORT;
-  const kept = j.c.map((count) => count >= floor);
-  const lows = j.l.filter((_, i) => kept[i]), highs = j.u.filter((_, i) => kept[i]);
-  if (!lows.length) { node.setAttribute("opacity", "0.3"); return node; }
-  const top = Math.max(...highs, 0), bottom = Math.min(...lows, 0);
-  const span = top > bottom ? top - bottom : 1;
-  const xSpan = j.hi > j.lo ? j.hi - j.lo : 1;
-  const X = (i) => (i + 0.5) / j.c.length * width;
-  const Y = (v) => height - (v - bottom) / span * height;
-  // One shape per run of supported columns, so a hole in the values is not bridged.
-  let run = [];
-  const flush = () => {
-    if (run.length > 1) {
-      polygon(node, run.map((i) => [X(i), Y(j.u[i])]).concat(run.slice().reverse().map((i) => [X(i), Y(j.l[i])])),
-              getCSS("--err"), 0.35);
-      polyline(node, run.map((i) => [X(i), Y(j.m[i])]), getCSS("--err"));
-    }
-    run = [];
-  };
-  j.c.forEach((_, i) => { if (kept[i]) run.push(i); else flush(); });
-  flush();
-  const zero = Y(0);
-  if (zero >= 0 && zero <= height) line(node, 0, zero, width, zero);
-  line(node, 0, height, width, height);
-  text(node, 0, height + 12, fmt(j.lo));
-  text(node, width, height + 12, fmt(j.hi), "end");
-  text(node, width / 2, height + 12, `error \u00b1${fmt(Math.max(top, -bottom))}`, "middle");
-  return node;
-}
+const GUTTER = 46;
 
-// One scale per channel means a channel is what succeeds or fails, and a figure over the whole
-// tensor averages however many independent quantizers it has. Sorted, because the question is how
-// many are bad and how bad: a flat line is even, a line with a cliff on the left is a few ruined
-// channels -- which is the failure smoothing exists to prevent.
-function channelCurve(cmp, width = 150, height = 92) {
-  const node = svg(width, height + 16, "per-channel error, worst first");
-  const values = cmp && cmp.ch;
-  if (!values || !values.length) { node.setAttribute("opacity", "0.3"); return node; }
-  const top = Math.max(...values, 1e-12);
-  const X = (i) => i / Math.max(values.length - 1, 1) * width;
+// The SVDQuant paper's own figure: per-channel magnitude, in channel order. An outlier is a
+// spike, and the channels beside it share its quantization scale -- when the spike sets that
+// scale they sit below the smallest step and round to zero. Blue is the tensor before the step
+// this row is about (smoothing for the input, the low-rank split for the weight); green is what
+// the quantizer was actually given. The step's job is to make the green curve flat, so the
+// figure shows it working or not. A red tick on the axis marks a channel that mostly rounded to
+// zero -- and the spike standing over it is the reason it did.
+function magnitudeProfile(p, width = 300, height = 92) {
+  const node = svg(width, height + 16, "per-channel magnitude");
+  if (!p || !p.b || !p.b.length) { node.setAttribute("opacity", "0.3"); return node; }
+  const top = Math.max(...p.b, ...p.a, 1e-12);
+  const X = (i, n) => GUTTER + (i + 0.5) / n * (width - GUTTER);
   const Y = (v) => height - v / top * height;
-  polygon(node, [[0, height]].concat(values.map((v, i) => [X(i), Y(v)])).concat([[width, height]]),
-          getCSS("--ref"), 0.45);
-  polyline(node, values.map((v, i) => [X(i), Y(v)]), getCSS("--ref"));
-  line(node, 0, height, width, height);
-  text(node, 0, height + 12, `worst ${pct(top)}`);
-  text(node, width, height + 12, `median ${pct(values[Math.floor(values.length / 2)])}`, "end");
-  return node;
-}
-
-// A distribution of one repeated value -- an error of exactly zero, almost always -- was given
-// an invented range so the rest of the pipeline would not have to know. Here it has to be known:
-// its range is not data and its single bin would normalise to full height.
-function isFlat(dist) { return dist && dist.z !== undefined; }
-
-function pairedHistogram(cmp, width = 420, height = 92) {
-  const node = svg(width, height + 16, "values against errors");
-  if (!cmp || !cmp.ref) { node.setAttribute("opacity", "0.3"); return node; }
-  const edges = [];
-  if (!isFlat(cmp.ref)) edges.push(cmp.ref.lo, cmp.ref.hi);
-  if (!isFlat(cmp.err)) edges.push(cmp.err.lo, cmp.err.hi);
-  if (!edges.length) { node.setAttribute("opacity", "0.3"); return node; }
-  const lo = Math.min(...edges), hi = Math.max(...edges);
-  const span = hi > lo ? hi - lo : 1;
-  if (!isFlat(cmp.ref)) bars(node, cmp.ref, lo, lo + span, getCSS("--ref"), width, height, 0.55);
-  if (!isFlat(cmp.err)) bars(node, cmp.err, lo, lo + span, getCSS("--err"), width, height, 0.85);
-  const zero = (0 - lo) / span * width;
-  if (zero >= 0 && zero <= width) line(node, zero, 0, zero, height);
-  line(node, 0, height, width, height);
-  text(node, 0, height + 12, fmt(lo));
-  text(node, width, height + 12, fmt(hi), "end");
-  // Say in words what is missing, rather than leave the reader to notice an absence.
-  if (isFlat(cmp.err)) {
-    text(node, width / 2, height + 12, cmp.err.z === 0 ? "no error" : `error is ${fmt(cmp.err.z)} everywhere`,
-         "middle");
-  }
+  polygon(node, [[GUTTER, height]].concat(p.b.map((v, i) => [X(i, p.b.length), Y(v)]))
+                                  .concat([[width, height]]), getCSS("--ref"), 0.2);
+  polyline(node, p.b.map((v, i) => [X(i, p.b.length), Y(v)]), getCSS("--ref"));
+  polyline(node, p.a.map((v, i) => [X(i, p.a.length), Y(v)]), getCSS("--aft"));
+  (p.z || []).forEach(([channel]) =>
+    rect(node, GUTTER + channel / p.n * (width - GUTTER) - 1.25, height - 5, 2.5, 5, getCSS("--err")));
+  line(node, GUTTER, height, width, height);
+  text(node, GUTTER - 4, 9, fmt(top), "end");
+  text(node, GUTTER - 4, height, "0", "end");
+  text(node, GUTTER, height + 12, "0");
+  text(node, width, height + 12, String(p.n), "end");
+  text(node, (width + GUTTER) / 2, height + 12, "channel", "middle");
   return node;
 }
 
@@ -568,15 +474,21 @@ function moduleCard(module) {
     `<li class="${h.a ? "on" : "off"}"><b>${esc(h.k)}</b> <span class="stage">${esc(h.s)}</span> ` +
     `${esc(h.d)}${h.a ? "" : " <i>(inactive)</i>"}</li>`).join("") || '<li class="off">nothing attached</li>');
   card.appendChild(hooks);
+  const lost = []
+    .concat(((module.ip && module.ip.z) || []).map(([c, f, e]) =>
+      `input #${c} (${pct(f)} of it, ${pct(e)} of the energy)`))
+    .concat(((module.wp && module.wp.z) || []).map(([c, f, e]) =>
+      `weight in-channel #${c} (${pct(f)}, ${pct(e)} energy)`));
+  if (lost.length) card.appendChild(el("p", "note", `rounded to zero: ${lost.join("; ")}`));
   if (module.note) card.appendChild(el("p", "note", esc(module.note)));
 
   const table = el("table", "scalars",
     '<thead><tr><th></th><th class="num">rel L2</th><th class="num">SNR</th><th class="num">cosine</th>' +
     '<th class="num">max err</th>' +
-    '<th title="the error against the value it was made on, then per channel worst first, ' +
-    'then the two distributions">error vs value &middot; per channel &middot; ' +
-    'values <span class="swatch ref"></span> vs errors <span class="swatch err"></span>' +
-    '</th></tr></thead>');
+    '<th title="per-channel magnitude in channel order: before the step (blue) and as the ' +
+    'quantizer received it (green), red ticks where a channel mostly rounded to zero">' +
+    'channels <span class="swatch ref"></span> before vs ' +
+    '<span class="swatch aft"></span> given</th></tr></thead>');
   const body = document.createElement("tbody");
   [["weight", module.w], ["input", module.i], ["output", module.o]].forEach(([label, cmp]) => {
     const row = document.createElement("tr");
@@ -585,10 +497,8 @@ function moduleCard(module) {
         `<td class="num">${cmp.cos.toFixed(6)}</td><td class="num">${fmt(cmp.mx)}</td><td class="plot"></td>`
       : `<th>${label}</th><td class="empty" colspan="5">not measured</td>`;
     if (cmp) {
-      const cell = row.lastElementChild;
-      cell.appendChild(errorBand(cmp));
-      cell.appendChild(channelCurve(cmp));
-      cell.appendChild(pairedHistogram(cmp, 200));
+      const profile = label === "weight" ? module.wp : label === "input" ? module.ip : null;
+      if (profile) row.lastElementChild.appendChild(magnitudeProfile(profile));
     }
     body.appendChild(row);
   });
@@ -598,7 +508,9 @@ function moduleCard(module) {
 }
 
 function renderCards2(pair) {
-  const detailed = pair.modules.filter((m) => m.o && m.o.ref);
+  // Quantized and profiled. The second half alone would trust whatever an older measurements
+  // file carries, and those were written before unquantized modules stopped being profiled.
+  const detailed = pair.modules.filter((m) => (m.q > 0 || m.wq) && (m.wp || m.ip));
   $("worst-count").textContent = String(detailed.length);
   $("worst").replaceChildren(...detailed.map(moduleCard));
 }
@@ -749,6 +661,11 @@ def _thin_records(
     }
 
 
+MODULE_FIELDS = ("n", "k", "t", "s", "q", "wq", "h", "w", "i", "o", "note")
+"""What a module without a card keeps at the top level -- names, hooks, and the comparisons,
+which are themselves thinned to scalars below. Stated as what to keep, like `SCALARS`, so a
+figure added later cannot leak onto pages that will never draw it."""
+
 SCALARS = ("e", "db", "cos", "mx")
 """What every module carries whether or not it gets a card: relative error, decibels, cosine, and
 the largest single error. Four numbers, and the table and the profile are drawn from them."""
@@ -762,7 +679,7 @@ def _without_figures(module: dict[str, tp.Any]) -> dict[str, tp.Any]:
     was: the first two figures added after that carried 2.2 MiB of a 2.8 MiB page for modules that
     have no card to draw them on. A list of four scalars does not have that failure mode.
     """
-    stripped = dict(module)
+    stripped = {key: module[key] for key in MODULE_FIELDS if key in module}
     for field in ("w", "i", "o"):
         comparison = stripped.get(field)
         if isinstance(comparison, dict):
@@ -866,8 +783,11 @@ look at; a flat profile means the budget is simply too tight.</p>
 <p class="meta" id="profile-legend"></p>
 
 <h2>The worst <span id="worst-count"></span> modules</h2>
-<p class="lede">For each, the values that were quantized <span class="swatch ref"></span> against the errors
-made on them <span class="swatch err"></span> &mdash; on a shared axis, and a log count scale.</p>
+<p class="lede">For each, the per-channel magnitudes <span class="swatch ref"></span> before the step the
+row is about &mdash; smoothing for the input, the low-rank split for the weight &mdash; and
+<span class="swatch aft"></span> as the quantizer received them. The step's job is a flat green curve; a
+red tick marks a channel that mostly rounded to zero, and the note above names it with how much of the
+tensor's energy it carried.</p>
 <div id="worst"></div>
 
 <h2>Every module</h2>

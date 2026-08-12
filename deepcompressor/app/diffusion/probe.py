@@ -39,6 +39,8 @@ def probe_fake_quantization(
     *,
     sample: int = 0,
     bins: int = 64,
+    dump_match: str = "",
+    dump_dir: str = "",
     residency: tp.Any = None,
     streamed_modules: tp.Sequence[torch.nn.Module] = (),
 ) -> dict[str, ModuleProbe]:
@@ -85,7 +87,9 @@ def probe_fake_quantization(
     forward_input = forward_input.to(device)
 
     with torch.inference_mode():
-        with FakeQuantProbe(modules, orig_weights, bins=bins) as probe:
+        with FakeQuantProbe(
+            modules, orig_weights, bins=bins, dump_match=dump_match, dump_dir=dump_dir
+        ) as probe:
             if residency is not None and getattr(residency, "enabled", False):
                 with residency.streaming(streamed_modules):
                     model.module(*forward_input.args, **forward_input.kwargs)

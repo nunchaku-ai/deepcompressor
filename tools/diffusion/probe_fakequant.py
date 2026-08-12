@@ -163,6 +163,14 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     parser.add_argument("--bins", type=int, default=48)
     parser.add_argument("--detail", type=int, default=24, help="how many modules per combination carry histograms")
     parser.add_argument(
+        "--dump-match",
+        default="",
+        metavar="REGEX",
+        help="save the raw tensors of matching modules -- weight, branch, and the input as seen "
+        "-- for offline what-if experiments",
+    )
+    parser.add_argument("--dump-dir", default="", help="where --dump-match keeps them, one file per module")
+    parser.add_argument(
         "--detail-match",
         default="",
         metavar="REGEX",
@@ -237,6 +245,8 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
                 orig_weights,
                 sample=index,
                 bins=args.bins,
+                dump_match=args.dump_match,
+                dump_dir=os.path.join(args.dump_dir, _as_dirname(setting["id"])) if args.dump_dir else "",
                 residency=prepared.residency,
                 streamed_modules=prepared.streamed_blocks,
             )
