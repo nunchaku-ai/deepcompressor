@@ -801,7 +801,10 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         if best_error is None:
             return error, scale
         elif numel == 1:  # tensor wise quantization error
-            if all(e <= b for b, e in zip(best_error, error, strict=True)):
+            # By the total over the group's weights, not by beating the incumbent on every one of
+            # them. Dominance lets a single weight veto a scale that is better overall, and what
+            # survives the veto is usually the candidate that happened to come first.
+            if sum(e.sum() for e in error) <= sum(b.sum() for b in best_error):
                 return error, scale
             return best_error, best_scale
         else:  # channel group wise quantization error
@@ -832,14 +835,19 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
                 num_uniques = num_unique_heads // num_unqiue_heads_per_group
             needs_reduction = needs_reduction and num_repeats > 1
 
-            pos = torch.full((numel,), True, device=error[0][0].device)
+            # Summed over the group's weights before the comparison, for the same reason as the
+            # tensor-wise branch above: a group is taken when the total improves, not when every
+            # weight in it does.
+            best_total, total = None, None
             for b, e in zip(best_error, error, strict=True):
                 if needs_reduction:
                     b = b.view(num_uniques, num_repeats, num_groups_per_head).sum(dim=1, keepdim=True)
+                    b = b.expand(num_uniques, num_repeats, num_groups_per_head).reshape(numel)
                     e = e.view(num_uniques, num_repeats, num_groups_per_head).sum(dim=1, keepdim=True)
-                    pos = pos & (e < b).expand(num_uniques, num_repeats, num_groups_per_head).reshape_as(pos)
-                else:
-                    pos = pos & (e < b)
+                    e = e.expand(num_uniques, num_repeats, num_groups_per_head).reshape(numel)
+                best_total = b.clone() if best_total is None else best_total + b
+                total = e.clone() if total is None else total + e
+            pos = total < best_total
             for b, e in zip(best_error, error, strict=True):
                 b[pos] = e[pos]
             pos = pos.view(num_groups, 1).expand(num_groups, group_size)
