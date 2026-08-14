@@ -1,0 +1,235 @@
+# Calibration prompts for MiniMax-H3, written to the T2VA shape its own guide specifies
+# (docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md in the model repo): the three core fields, shot
+# numbering with strictly increasing cut times, speaker IDs outside `<d>` and verbatim dialogue
+# inside, on-screen text in double quotes, and `N/A` where a field genuinely has nothing.
+#
+# The stock qdiff prompts are MSCOCO captions -- one clause, no audio, no timeline. H3 packs
+# video, audio and text into one sequence, so a caption exercises almost none of what the model
+# sees in use: no soundscape tokens, no score tokens, no shot structure, and a text branch two
+# orders of magnitude shorter than the ~5.6k-token prompts the official pipeline emits. These 32
+# span the axes that change the activations -- style, shot count, dialogue vs voiceover vs
+# silence, camera motion, crowd vs macro, on-screen text -- rather than 32 variations of one.
+
+'0000': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot frames a lock keeper walking the length of a canal lock at first light, mist sitting on the water. The camera tracks left alongside her at slow speed. The woman in a weathered green waxed jacket, with a low, unhurried voice (S1), leans into the balance beam and says: <d>[English] She'll take four minutes to fill.</d> [Shot 2] At 00:05.500, the camera cuts to a low-angle close-up of water boiling up through the sluice, the surface climbing the mossy stone wall.
+
+  overall_soundscape: Heavy timber groans as the beam swings, followed by the deep rush of water forcing through the sluice gates. Birdsong carries thinly across the water under a steady wind, and boots scuff on wet stone.
+
+  non_diegetic_music: Sustained low strings at a slow tempo, joined midway by a single repeating piano note that fades out under the water noise.
+
+'0001': |
+  integrated_multimodal_description: [Shot 1] 2D-animated in a flat, hand-inked style with limited colour, a wide shot holds on a paper boat crossing a puddle that reflects an entire city skyline. The camera remains static. Rain rings spread across the reflection, breaking the towers into ribbons. [Shot 2] At 00:04.000, the shot transitions to an overhead view as a child's rubber boot enters frame and stops just short of the boat.
+
+  overall_soundscape: Steady rain drums on asphalt and parked metal, with individual drops ticking into standing water. A distant tram bell sounds once, and a single soft footstep lands near the end.
+
+  non_diegetic_music: A music-box melody at a slow tempo over sparse pizzicato strings, thinning to one repeated note as the boot arrives.
+
+'0002': |
+  integrated_multimodal_description: [Shot 1] Live-action documentary handheld, a close-up follows a welder's gloved hands clamping a bracket in a cramped fabrication shop lit by hanging fluorescents. The camera drifts with small amplitude at normal speed. The welder in a scarred leather apron, older, with a gravelly voice (S1), flips his hood down and says: <d>[English] Stand back a bit, this one spits.</d> [Shot 2] At 00:03.200, the camera cuts to a wide shot of the bay as the arc strikes and throws hard white light and sparks across the concrete floor.
+
+  overall_soundscape: A ventilation fan hums continuously beneath the ring of metal being set on a steel bench. The welding arc crackles and buzzes in irregular bursts, and hot spatter ticks as it cools on the floor.
+
+  non_diegetic_music: N/A
+
+'0003': |
+  integrated_multimodal_description: [Shot 1] Cinematic live-action, a wide shot looks down a night market street packed with people, awnings dripping and neon reflecting in the wet lane. The camera pushes in with large amplitude at slow speed. A red neon sign reading "营业中" glows above a noodle stall in the midground. A vendor with a bright, carrying voice (S1) calls out over the crowd: <d>[Chinese] 最后一锅了！</d> [Shot 2] At 00:04.800, the camera cuts to a close-up of the wok as noodles hit the oil and steam floods the frame.
+
+  overall_soundscape: Dense overlapping crowd chatter and footsteps fill the lane, punctuated by the clatter of metal ladles on woks. Oil roars on contact with food, and a scooter passes behind the stall with a rising whine.
+
+  non_diegetic_music: N/A
+
+'0004': |
+  integrated_multimodal_description: [Shot 1] 3D CG, photoreal, a macro shot holds on a bead of water travelling down a spider's silk line strung between two grass stems at dawn. The camera racks focus slowly from the far stem to the bead. The bead swells, releases, and falls out of frame.
+
+  overall_soundscape: A quiet field ambience of distant insects and faint moving air continues throughout, with no sharp events.
+
+  non_diegetic_music: Sparse sustained synthesiser tones at a very slow tempo, rising slightly in volume as the bead falls.
+
+'0005': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium shot frames two ferry deckhands coiling rope at the stern as the wake widens behind them. The camera holds static. The taller deckhand, young with a quick, clipped delivery (S1), tosses a loop and says: <d>[English] Tide's running against us the whole way back.</d> The older deckhand with a deep, slow voice (S2) answers without looking up: <d>[English] Then we'll be late and warm instead of early and wet.</d> [Shot 2] At 00:06.000, the camera cuts to a wide shot of the ferry from the shoreline, small against a bank of grey weather.
+
+  overall_soundscape: A diesel engine rumbles steadily under wind buffeting the microphone. Wet rope slaps the deck plating, and the wake churns continuously behind the hull.
+
+  non_diegetic_music: Low sustained brass at a slow tempo joined by a simple descending piano figure, holding steady through the cut.
+
+'0006': |
+  integrated_multimodal_description: [Shot 1] Claymation, a wide shot frames a lumpy clay postman climbing an impossibly steep clay hill, his bag dragging behind him. The camera tilts up with medium amplitude at slow speed to reveal the hill has no top, only more hill. [Shot 2] At 00:05.000, the shot cuts to a close-up of his face as he blinks twice, then sets the bag down deliberately.
+
+  overall_soundscape: Soft dragging scrapes accompany each step, with the dull thud of the bag landing at the end. A thin, hollow wind runs underneath throughout.
+
+  non_diegetic_music: A plodding tuba line at a slow tempo with a clarinet countermelody, stopping abruptly when the bag lands.
+
+'0007': |
+  integrated_multimodal_description: [Shot 1] Vintage 16mm film with visible grain and a warm cast, a medium-wide shot frames a swimming instructor standing waist-deep in a municipal pool while six children line the edge. The camera pans right with small amplitude at normal speed along the row of feet. The instructor, middle-aged with a firm, projecting voice (S1), claps once and says: <d>[English] On three, and nobody holds their nose.</d> The children (S1,S2) shout back together, <d>[English] One, two, three!</d> [Shot 2] At 00:04.500, the camera cuts to an underwater shot as six bodies break the surface in a cloud of bubbles.
+
+  overall_soundscape: Voices and splashes reverberate heavily off tiled walls. Water sloshes against the gutter continuously, and the underwater portion is dominated by muffled low rumble and rising bubbles.
+
+  non_diegetic_music: N/A
+
+'0008': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a close-up frames a luthier's hands scraping the arched top of a violin under a single warm work lamp, curls of spruce lifting away. The camera pushes in with small amplitude at very slow speed. The luthier (S1) says in an off-screen voiceover: <d>[English] You listen to it more than you look at it.</d> while his lips remain completely closed. [Shot 2] At 00:06.500, the shot transitions to a medium shot as he taps the plate with a knuckle and holds it to his ear.
+
+  overall_soundscape: Long rhythmic scrapes of a blade on wood dominate, with shavings falling softly onto a bench. Two dry knocks sound near the end, and a faint room tone continues throughout.
+
+  non_diegetic_music: A single sustained cello note at a slow tempo, joined by quiet room-recorded piano that fades before the knocks.
+
+'0009': |
+  integrated_multimodal_description: [Shot 1] Watercolour animation with visible paper texture and bleeding edges, a wide shot frames a heron standing in shallow reeds while the water colour shifts from blue to amber around it. The camera holds static as the wash moves. [Shot 2] At 00:05.500, the shot cross-dissolves to a close-up of the heron's eye as the amber reaches it and the bird's head turns sharply.
+
+  overall_soundscape: Reeds rustle in a light breeze over a faint lapping of shallow water. A single wingbeat snaps near the end.
+
+  non_diegetic_music: A solo flute melody at a slow tempo over sustained harp, thinning to one held note at the dissolve.
+
+'0010': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide shot frames a night bus interior almost empty, sodium streetlight sweeping through the windows in regular bands. The camera holds static from the rear seats. A woman near the front with a quiet, breathy voice (S1) speaks into a phone: <d>[English] I get off at the next station.</d> [Shot 2] At 00:04.000, the camera cuts to a close-up of the stop-request button as a hand presses it and the indicator lights up.
+
+  overall_soundscape: A low engine drone continues under the rattle of window glass in its rubber seal. The stop chime sounds once, followed by the hiss of air brakes.
+
+  non_diegetic_music: Sparse electric-piano chords at a slow tempo with a soft synthesiser pad that swells slightly before the chime.
+
+'0011': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a high-angle wide shot looks down on a rooftop chess game between two men on plastic chairs, the city haze flat behind them. The camera cranes down with large amplitude at slow speed. The older man with a dry, unhurried voice (S1) moves a piece and says: <d>[English] You've had that same plan for three weeks.</d> The younger man (S2) laughs once and answers: <d>[English] And it nearly worked twice.</d>
+
+  overall_soundscape: Wooden pieces click on the board against a wash of distant traffic and air-conditioning units. Plastic chairs creak as the men shift their weight, and a light wind moves across the microphone.
+
+  non_diegetic_music: An upright-bass walking line at a moderate tempo with brushed snare, continuing evenly to the end.
+
+'0012': |
+  integrated_multimodal_description: [Shot 1] 3D CG stylised with bold shapes and flat lighting, a medium shot frames a robot vacuum meeting a sleeping cat in a sunlit hallway. The camera holds static at floor level. The vacuum stops, reverses a few centimetres, and stops again. [Shot 2] At 00:04.000, the camera cuts to a close-up of the cat's ear rotating toward the sound while the eye stays shut. [Shot 3] At 00:07.000, the shot cuts back to the wide as the vacuum turns and leaves along the skirting board.
+
+  overall_soundscape: A small motor whirs and changes pitch with each direction change, with plastic wheels ticking over floorboard seams. The room is otherwise quiet apart from faint outdoor traffic.
+
+  non_diegetic_music: Staccato pizzicato strings at a moderate tempo, pausing at each stop and resuming as the vacuum moves.
+
+'0013': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic with shallow depth of field, a close-up frames a stack of freshly printed newspapers dropping onto a loading dock in the dark, breath fogging in the cold. The camera pushes in with small amplitude at normal speed. A dispatcher in a reflective vest (S1), gruff and quick, calls out: <d>[English] Van three, you're already ten minutes down.</d> [Shot 2] At 00:04.200, the camera cuts to a wide shot of the dock as a van pulls away and its headlights rake the wall.
+
+  overall_soundscape: Bundled paper lands with dull heavy thuds on concrete under the constant hum of dock floodlights. A roller door rattles upward, and a diesel engine starts and pulls away.
+
+  non_diegetic_music: A repeating low synthesiser pulse at a moderate tempo with a high sustained tone entering at the cut.
+
+'0014': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot frames a beekeeper lifting a frame from a hive in a summer meadow, dressed in a white suit with the veil up. The camera orbits right with medium amplitude at slow speed. Bees move continuously across the comb in the foreground. [Shot 2] At 00:06.000, the camera cuts to an extreme close-up of capped honey cells as a hive tool scrapes wax from the edge.
+
+  overall_soundscape: A dense, continuous hum of bees dominates the mix, rising as the frame is lifted. Dry grass moves in a light wind, and wax scrapes with a soft granular rasp.
+
+  non_diegetic_music: A slow acoustic-guitar figure joined by sustained low strings that increase gradually in volume toward the end.
+
+'0015': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide shot frames a woman practising a floor routine alone in a mirrored dance studio at night, the city dark beyond the windows. The camera tracks right with large amplitude at normal speed, her reflection running parallel. She sings quietly to herself as she moves (S1): <d>[English] Half a step behind the beat again.</d> [Shot 2] At 00:05.000, the shot switches to a close-up of her feet as she lands, holds, and releases.
+
+  overall_soundscape: Bare feet strike and squeak on sprung wood, with fabric brushing at each turn. Breathing is audible and steady throughout, and the room carries a light reverberation.
+
+  non_diegetic_music: A minimal electronic beat at a moderate tempo with a filtered synthesiser chord, dropping to just the beat at the cut.
+
+'0016': |
+  integrated_multimodal_description: [Shot 1] Live-action nature documentary, a long-lens wide shot frames a herd of reindeer crossing a braided river, spray catching low sun. The camera pans left with medium amplitude at slow speed to follow the lead animals. [Shot 2] At 00:05.500, the camera cuts to a low close-up at water level as hooves break the surface directly toward the lens.
+
+  overall_soundscape: Fast shallow water rushes continuously over gravel, layered with the irregular splashing of many hooves. Occasional low grunts carry from the herd, and wind moves across an open valley.
+
+  non_diegetic_music: Sustained low strings at a slow tempo with a rising horn line that peaks at the cut and holds.
+
+'0017': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a static medium shot frames a hospital vending machine at 3 a.m., a man in scrubs standing in front of it without choosing anything. The camera does not move. He rests his forehead against the glass for a moment, then straightens. [Shot 2] At 00:06.000, the shot cuts to a wide shot down the empty corridor as he walks away and a door closes behind him.
+
+  overall_soundscape: A fluorescent ballast buzzes steadily above a deep building hum. The machine's compressor cycles on with a click, and rubber soles squeak once on polished vinyl before a door latch clicks shut.
+
+  non_diegetic_music: N/A
+
+'0018': |
+  integrated_multimodal_description: [Shot 1] 2D-animated in a painterly style with soft edges, a wide shot frames a lighthouse on a rock stack as a storm front arrives from the left. The camera holds static while the sky changes across the frame. [Shot 2] At 00:04.500, the shot transitions to an interior close-up of the lamp mechanism rotating, brass gleaming. [Shot 3] At 00:08.000, the shot cuts back to the exterior wide as the beam sweeps out into rain.
+
+  overall_soundscape: Wind builds steadily from a low moan to a hard buffeting roar, with waves detonating against rock. Inside, a mechanism ticks and rotates with a smooth low grind.
+
+  non_diegetic_music: Low sustained organ at a slow tempo joined by timpani that increases in volume through the storm build and cuts to silence at the last shot.
+
+'0019': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic handheld, a close-up frames a chef's hands plating a dish under harsh pass lighting during service. The camera drifts with small amplitude at normal speed. The head chef, sharp and clipped (S1), snaps: <d>[English] Table nine is waiting on this one.</d> A voice from off-screen (S2) answers immediately: <d>[English] Thirty seconds, chef.</d> [Shot 2] At 00:03.800, the camera cuts to a wide shot of the pass as three plates go up under the heat lamps.
+
+  overall_soundscape: A constant extraction-fan roar underlies pans clattering and oil spitting. Ticket printers chatter in short bursts, and metal tongs tap rapidly against plate rims.
+
+  non_diegetic_music: N/A
+
+'0020': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, an extreme wide shot frames a single combine harvester working a vast wheat field at golden hour, dust trailing behind it. The camera holds static as the machine crosses the frame left to right. [Shot 2] At 00:07.000, the camera cuts to a close-up of the cutting bar as stalks fall in a continuous wave.
+
+  overall_soundscape: A heavy diesel engine drones at constant load, layered with the rattling of the header and a continuous dry rustle of falling stalks. Wind carries chaff across the microphone.
+
+  non_diegetic_music: A slow fingerpicked acoustic guitar with sustained pedal-steel underneath, increasing slightly in volume at the cut.
+
+'0021': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium shot frames a translator in a glass booth at an international conference, headphones on, speaking into a gooseneck microphone. The camera pushes in with small amplitude at slow speed. She speaks with a measured, even delivery (S1): <d>[English] The delegation accepts the amendment as written.</d> [Shot 2] At 00:05.000, the camera cuts to a wide shot of the hall floor where two hundred delegates sit wearing earpieces, several nodding at once.
+
+  overall_soundscape: The booth is acoustically dead with only faint ventilation, while the hall carries a broad low murmur and heavy reverberation. Papers shuffle across many desks simultaneously.
+
+  non_diegetic_music: A single sustained synthesiser tone at a slow tempo, joined by low strings that enter at the cut.
+
+'0022': |
+  integrated_multimodal_description: [Shot 1] Vintage film with heavy grain and a faded palette, a medium-wide shot frames a boy teaching a dog to jump a low garden fence, both failing repeatedly. The camera holds static. [Shot 2] At 00:04.000, the shot cuts to a close-up of the dog's face refusing at the fence line. [Shot 3] At 00:06.500, the shot cuts back to the wide as the dog clears it on its own while the boy is looking away.
+
+  overall_soundscape: Grass compresses under running feet with panting throughout. A wooden fence rail knocks twice, and a distant lawnmower runs continuously.
+
+  non_diegetic_music: A bouncing clarinet melody at a moderate tempo over plucked strings, stopping on a single held note when the dog clears the fence.
+
+'0023': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a static close-up frames a seismograph drum in a monitoring station, the stylus drawing a flat line on paper. The camera does not move. The line stays flat for several seconds, then breaks into a dense oscillation. [Shot 2] At 00:05.000, the camera cuts to a wide shot of the room as a technician stands up from a desk without speaking and looks at the wall of screens.
+
+  overall_soundscape: A stylus scratches faintly and continuously across paper under the hum of rack-mounted equipment. The scratching intensifies sharply, and a chair rolls back on a hard floor.
+
+  non_diegetic_music: A low sustained drone at a slow tempo that increases in volume as the line breaks, cutting off abruptly at the shot change.
+
+'0024': |
+  integrated_multimodal_description: [Shot 1] 3D CG, photoreal, an aerial wide shot descends toward a container terminal at night, gantry cranes moving in sequence along the quay. The camera descends with large amplitude at normal speed. Stacked containers form a grid of colour under floodlights. [Shot 2] At 00:06.000, the camera cuts to a ground-level low-angle shot as a container lands on a trailer bed and the chassis settles.
+
+  overall_soundscape: A broad industrial hum of machinery and distant ship engines fills the space. Steel meets steel in a single heavy impact, followed by the hydraulic hiss and creak of a settling trailer.
+
+  non_diegetic_music: A repeating low synthesiser sequence at a moderate tempo with metallic percussion that enters at the impact.
+
+'0025': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot frames a couple assembling flat-pack furniture on a bare apartment floor, boxes and foam everywhere. The camera holds static. The man with a flat, tired delivery (S1) turns a panel over twice and says: <d>[English] There's no way this piece belongs to this box.</d> The woman (S2), amused, replies without looking up: <d>[English] It belonged to the last box too.</d> [Shot 2] At 00:06.500, the camera cuts to a close-up of a single leftover screw on the floorboards.
+
+  overall_soundscape: Cardboard scrapes and flexes against bare wood, with small hardware rattling in a plastic bag. An allen key ratchets in short bursts, and a panel drops flat with a hollow slap.
+
+  non_diegetic_music: A light marimba pattern at a moderate tempo with soft hand percussion, ending on a single note at the close-up.
+
+'0026': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide shot frames a train platform in heavy snow, a departure board above showing "DELAYED" in amber across every row. The camera pans right with small amplitude at slow speed past waiting passengers. A station announcer (S1) speaks in an off-screen voiceover: <d>[English] We are sorry to announce that all services are currently suspended.</d> while every passenger's lips remain completely closed. [Shot 2] At 00:06.000, the camera cuts to a close-up of snow accumulating on an untouched suitcase handle.
+
+  overall_soundscape: Snow deadens the ambience to a soft hiss, with occasional shifting feet and fabric movement from the crowd. A distant rail expansion joint ticks twice.
+
+  non_diegetic_music: Sustained high strings at a very slow tempo with a single low piano note repeating at long intervals.
+
+'0027': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a close-up frames a potter opening a raku kiln with long tongs, heat distorting the air. The camera holds static. The potter, calm and deliberate (S1), lifts a glowing bowl clear and says: <d>[English] Straight into the sawdust, don't wait.</d> [Shot 2] At 00:04.500, the shot cuts to a medium shot as the bowl is buried and thick white smoke erupts from the bin.
+
+  overall_soundscape: A gas burner roars steadily until it is cut, leaving ticking metal and the crackle of igniting sawdust. A lid drops onto a metal bin with a resonant clang.
+
+  non_diegetic_music: A low sustained drone with a single struck bell tone at the moment of burial, decaying slowly.
+
+'0028': |
+  integrated_multimodal_description: [Shot 1] 2D-animated in a limited-palette retro style, a static wide shot frames a control room of a fictional space agency, rows of consoles facing a large screen showing a slowly descending marker. The camera does not move. [Shot 2] At 00:05.000, the shot cuts to a close-up of one operator's hands hovering over a switch without touching it. [Shot 3] At 00:08.500, the shot cuts back to the wide as the marker stops and every operator stands at once.
+
+  overall_soundscape: A steady electronic beeping repeats at a fixed interval over ventilation noise. Chairs scrape back in a ragged wave, and a collective exhale is audible.
+
+  non_diegetic_music: A tense repeated synthesiser figure at a moderate tempo, cutting to silence when the marker stops.
+
+'0029': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a handheld medium shot follows a market fishmonger shovelling crushed ice over a display at opening time. The camera drifts with small amplitude at normal speed. The fishmonger, loud and cheerful (S1), calls to a passer-by: <d>[English] Come back at eleven, the good stuff lands at ten.</d> [Shot 2] At 00:05.000, the camera cuts to an overhead close-up of ice settling around a row of mackerel.
+
+  overall_soundscape: Ice scrapes and pours in heavy granular rushes, with a metal shovel ringing against the display tray. Market ambience of overlapping voices and rolling trolleys continues underneath.
+
+  non_diegetic_music: N/A
+
+'0030': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, an extreme wide shot frames a lone cyclist on a switchback climb above the treeline, cloud shadow moving across the slope. The camera holds static as the rider crosses a distant hairpin. [Shot 2] At 00:05.500, the camera cuts to a close-up of the rider's face, breathing hard, sweat tracking through dust. [Shot 3] At 00:08.000, the shot cuts to a low-angle shot of the rear cassette as the chain drops to a smaller sprocket.
+
+  overall_soundscape: Wind dominates at altitude with a continuous broad rush. Laboured breathing is close and rhythmic, and a derailleur clicks once followed by chain noise settling.
+
+  non_diegetic_music: A single sustained cello note at a slow tempo, joined by low percussion that increases in volume through the final shot.
+
+'0031': |
+  integrated_multimodal_description: [Shot 1] Live-action, cinematic, a static medium-wide shot frames a public library reading room at closing time, a librarian moving along the tables switching off individual desk lamps. The camera does not move as the room darkens lamp by lamp. The librarian, softly (S1), says to the last remaining reader: <d>[English] You can finish the chapter, I'm in no rush.</d> [Shot 2] At 00:07.000, the shot cuts to a close-up of the final lamp switch as a thumb rests on it without pressing.
+
+  overall_soundscape: Lamp switches click at irregular intervals across a large reverberant room. A chair leg scrapes once, pages turn twice, and a deep building hum continues underneath.
+
+  non_diegetic_music: Sparse piano notes at a slow tempo with sustained low strings entering under the final shot and fading out.

@@ -92,6 +92,16 @@ class DiffusionPipelineConfig:
         default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False, with_none=False)
     )
     device: str = "cuda"
+    # Shard the pipeline across every visible device instead of placing it on one. A model whose
+    # components do not fit a single card has no other way to stay resident, and staying resident
+    # is what makes sample collection tractable -- streaming from the host would reload the whole
+    # denoiser on every diffusion step.
+    device_map: str = ""
+    # Which components to load, for pipelines that can load them selectively. Empty loads what
+    # the pipeline loads by default. A quantization run reads cached activations and only ever
+    # touches the denoiser, so naming it alone is the difference between one 62 GiB copy per
+    # rank and one 135 GiB copy per rank.
+    components: list[str] = field(default_factory=list)
     shift_activations: bool = False
     lora: LoRAConfig | None = None
     family: str = field(init=False)

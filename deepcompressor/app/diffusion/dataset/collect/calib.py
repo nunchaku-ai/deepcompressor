@@ -87,16 +87,22 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
         if hasattr(result, "images"):
             result_images = result.images
         else:
-            # A video pipeline returns frames, one clip per prompt. Keep the first frame as the
-            # inspection sample so the bookkeeping below stays one entry per prompt.
-            result_images = [_first_frame_as_image(clip) for clip in result.frames]
+            # A video pipeline returns clips, one per prompt -- as `.frames` on a pipeline that
+            # wraps its output, or bare when the caller asked for one named output. Keep the
+            # first frame of each as the inspection sample so the bookkeeping below stays one
+            # entry per prompt.
+            clips = result.frames if hasattr(result, "frames") else result
+            result_images = [_first_frame_as_image(clip) for clip in clips]
         num_guidances = (len(caches) // batch_size) // config.eval.num_steps
         num_steps = len(caches) // (batch_size * num_guidances)
         assert (
             len(caches) == batch_size * num_steps * num_guidances
         ), f"Unexpected number of caches: {len(caches)} != {batch_size} * {config.eval.num_steps} * {num_guidances}"
         for j, (filename, image) in enumerate(zip(filenames, result_images, strict=True)):
-            image.save(os.path.join(samples_dirpath, f"{filename}.png"))
+            # A pipeline asked for latents returns no picture; the caches are the point, and the
+            # sample image is only there to look at.
+            if image is not None:
+                image.save(os.path.join(samples_dirpath, f"{filename}.png"))
             for s in range(num_steps):
                 for g in range(num_guidances):
                     c = caches[s * batch_size * num_guidances + g * batch_size + j]
@@ -116,7 +122,11 @@ def _first_frame_as_image(clip):
     frame = clip[0]
     if isinstance(frame, Image.Image):
         return frame
+    if hasattr(frame, "ndim") and frame.ndim > 3:
+        return None  # latents, not pixels
     frame = np.asarray(frame)
+    if frame.ndim != 3 or frame.shape[-1] not in (1, 3, 4):
+        return None
     if frame.dtype != np.uint8:
         frame = (np.clip(frame, 0.0, 1.0) * 255).round().astype(np.uint8)
     return Image.fromarray(frame)

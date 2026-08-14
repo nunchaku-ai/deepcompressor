@@ -238,6 +238,29 @@ class TransformerBlockStructLayout:
     add_mod_rname: str = ""
 
 
+def pipeline_is_device_mapped(pipeline: tp.Any) -> bool:
+    """Whether accelerate has already placed this pipeline's modules.
+
+    Two shapes to recognise. A `DiffusionPipeline` loaded with a device map carries
+    `hf_device_map` itself; a modular pipeline carries nothing at the top and leaves the evidence
+    on the components, as the accelerate hook that dispatches each module to its card. Either way
+    moving the pipeline afterwards is an error rather than a no-op.
+    """
+    if getattr(pipeline, "hf_device_map", None):
+        return True
+    components = getattr(pipeline, "components", None)
+    if not isinstance(components, dict):
+        return False
+    for component in components.values():
+        if not isinstance(component, nn.Module):
+            continue
+        if getattr(component, "hf_device_map", None) or hasattr(component, "_hf_hook"):
+            return True
+        if any(hasattr(m, "_hf_hook") for m in component.modules()):
+            return True
+    return False
+
+
 class DiffusionModelPlugin(abc.ABC):
     """Thin model-specific boundary shared by PTQ and calibration collection."""
 
@@ -294,11 +317,23 @@ class DiffusionModelPlugin(abc.ABC):
         device: str | torch.device,
         apply_patches: bool,
     ) -> tp.Any:
-        print(f"[pipeline] moving {cfg.name} to {device}", flush=True)
-        pipeline = pipeline.to(device)
-        print(f"[pipeline] moved {cfg.name} to {device}", flush=True)
+        already_placed = pipeline_is_device_mapped(pipeline)
+        if already_placed:
+            # accelerate already put every module where it goes; .to() on such a pipeline raises.
+            print(f"[pipeline] {cfg.name} is device-mapped, leaving it where accelerate put it", flush=True)
+        else:
+            print(f"[pipeline] moving {cfg.name} to {device}", flush=True)
+            pipeline = pipeline.to(device)
+            print(f"[pipeline] moved {cfg.name} to {device}", flush=True)
         model = self.extract_model(pipeline)
-        if apply_patches:
+        if apply_patches and already_placed:
+            # The patches swap modules out, and a replacement carries none of the accelerate
+            # hooks that move tensors between the cards a mapped model is spread over -- the
+            # next module would be handed a tensor from the wrong device. A mapped model is
+            # here to be run, not quantized, and what a run records is the denoiser's own
+            # inputs, which these patches do not touch.
+            print(f"[pipeline] skipping graph patches for {cfg.name}: it is device-mapped", flush=True)
+        elif apply_patches:
             from ..nn.patch import (
                 replace_fused_linear_with_concat_linear,
                 replace_up_block_conv_with_concat_conv,

@@ -87,6 +87,41 @@ def declared_transformer_blocks(model: torch.nn.Module, plugin) -> list[torch.nn
     return [block.module for block in struct.block_structs]
 
 
+def release_unused_pipeline_components(pipeline: tp.Any, config: DiffusionPtqRunConfig) -> list[str]:
+    """Drop the pipeline components nothing downstream will touch.
+
+    The quantization passes read cached activations, so with generation and evaluation both
+    skipped the text encoder and the VAE are never called again -- but they stay resident, and
+    under offloading "resident" means host memory, once per rank. On a model whose encoder is
+    the size of its denoiser that decides whether four ranks fit at all.
+
+    Only fires when nothing else claims them: LoRA loading and text-encoder quantization both
+    reach into the pipeline, and a run that generates obviously needs all of it.
+
+    Returns:
+        `list[str]`:
+            The names of the components that were released.
+    """
+    if not (config.skip_gen and config.skip_eval):
+        return []
+    if config.pipeline.lora is not None or (config.text is not None and config.text.is_enabled()):
+        return []
+    if isinstance(pipeline, torch.nn.Module) or not hasattr(pipeline, "components"):
+        return []
+    denoiser = getattr(pipeline, "unet", None) or getattr(pipeline, "transformer", None)
+    released = []
+    for name, component in list(pipeline.components.items()):
+        if not isinstance(component, torch.nn.Module) or component is denoiser:
+            continue
+        setattr(pipeline, name, None)
+        released.append(name)
+    if released:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return released
+
+
 def _link_cache_file(source: str, destination: str, destination_dir: str) -> None:
     """Create a relative cache symlink, accepting an existing link to the same file."""
     target = os.path.relpath(source, destination_dir)
@@ -665,6 +700,9 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
     prepared = prepare_denoiser(config, dist=dist)
     pipeline = prepared.pipeline
     target_device, deferred_pipeline_move = prepared.target_device, prepared.deferred_pipeline_move
+    released = release_unused_pipeline_components(pipeline, config)
+    if released:
+        logger.info(f"* Released {', '.join(released)}: this run neither generates nor evaluates")
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
         model = prepared.model
         print(model.config)

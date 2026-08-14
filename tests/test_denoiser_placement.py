@@ -52,8 +52,26 @@ class DeclaredBlocksTest(unittest.TestCase):
         model = _Denoiser()
         self.assertEqual(len(declared_transformer_blocks(model, _plugin_for(model, single=True))), 6)
 
-    def test_no_plugin_names_nothing(self) -> None:
-        self.assertEqual(declared_transformer_blocks(_Denoiser(), None), [])
+    def test_no_plugin_falls_back_to_the_conventional_stacks(self) -> None:
+        """A model nothing describes is still streamable if it is shaped like every other DiT.
+
+        Klein is the case that forced this: its struct only builds after its graph transform,
+        which runs later than the block declaration, so asking the struct this early fails and
+        the diffusers attribute names are all that is left to go on.
+        """
+        model = _Denoiser()
+        self.assertEqual(
+            [id(b) for b in declared_transformer_blocks(model, None)],
+            [id(b) for b in model.transformer_blocks],
+        )
+
+    def test_nothing_is_named_when_there_is_no_conventional_stack(self) -> None:
+        class _Opaque(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(WIDTH, WIDTH) for _ in range(3))
+
+        self.assertEqual(declared_transformer_blocks(_Opaque(), None), [])
 
 
 class BuildDeviceTest(unittest.TestCase):
@@ -79,16 +97,34 @@ class BuildDeviceTest(unittest.TestCase):
 
 
 class PlaceDenoiserTest(unittest.TestCase):
-    def test_offloading_without_a_plugin_is_refused(self) -> None:
+    def test_offloading_an_undescribable_model_is_refused(self) -> None:
         # Silently running the whole model on the host would look like a hang, not an error.
+        # A model with no plugin and no conventional stack is the case that has nothing to stream;
+        # a plugin-less model shaped like a DiT is streamable through the attribute fallback.
+        class _Opaque(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(WIDTH, WIDTH) for _ in range(3))
+
         with self.assertRaisesRegex(RuntimeError, "no plugin describes the blocks"):
             _place_denoiser(
-                _Denoiser(),
+                _Opaque(),
                 None,
                 model_name="stub",
                 target_device=torch.device("cpu"),
                 offload_layers=True,
             )
+
+    def test_offloading_a_conventional_model_without_a_plugin_streams_it(self) -> None:
+        model = _Denoiser()
+        _residency, blocks = _place_denoiser(
+            model,
+            None,
+            model_name="stub",
+            target_device=torch.device("cpu"),
+            offload_layers=True,
+        )
+        self.assertEqual([id(b) for b in blocks], [id(b) for b in model.transformer_blocks])
 
     @unittest.skipUnless(CUDA, "needs a device to place onto")
     def test_the_blocks_stay_home_and_everything_else_moves(self) -> None:

@@ -20,6 +20,7 @@ model layout reports them alongside the main blocks so their projections are not
 
 import typing as tp
 
+import torch
 import torch.nn as nn
 
 from .base import (
@@ -41,10 +42,129 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
         return "text-to-video"
 
     def build_pipeline(self, cfg, *, dtype, device, apply_patches=True):
-        from diffusers import DiffusionPipeline
+        """Build H3, which ships as a modular pipeline rather than a `DiffusionPipeline`.
 
-        pipeline = DiffusionPipeline.from_pretrained(cfg.path or "MiniMaxAI/MiniMax-H3", torch_dtype=dtype)
+        Modular pipelines separate the config from the weights, which is what makes the two
+        stages affordable: collection loads everything it needs to generate, while quantization
+        loads the denoiser alone -- 62 GiB instead of 135 GiB, once per rank.
+
+        Sharding is applied per component rather than to the whole load. Only the denoiser and
+        the text encoder are too big for one card, and the small ones cannot be sharded anyway:
+        the audio VAE declares no `_no_split_modules`, so asking accelerate to split it is an
+        error. They are placed whole instead.
+        """
+        from diffusers.modular_pipelines import MiniMaxH3ModularPipeline
+
+        pipeline = MiniMaxH3ModularPipeline.from_pretrained(cfg.path or "MiniMaxAI/MiniMax-H3")
+        names = list(getattr(cfg, "components", []) or []) or None
+        if names is None:
+            # transformer_ref serves the reference-conditioned tasks, which nothing here runs.
+            names = [n for n in pipeline.component_names if n != "transformer_ref"]
+        device_map = getattr(cfg, "device_map", "")
+        shardable = [n for n in ("transformer", "text_encoder") if n in names]
+        rest = [n for n in names if n not in shardable]
+        if device_map and shardable:
+            print(f"[pipeline] sharding {shardable} with device_map={device_map}", flush=True)
+            pipeline.load_components(names=shardable, torch_dtype=dtype, device_map=device_map)
+            if rest:
+                pipeline.load_components(names=rest, torch_dtype=dtype)
+                self._place_small_components(pipeline, rest, device)
+        else:
+            pipeline.load_components(names=names, torch_dtype=dtype)
+        self._ensure_mm_token_type_ids(pipeline)
         return self.finalize_pipeline(pipeline, cfg, device=device, apply_patches=apply_patches)
+
+    @staticmethod
+    def _place_small_components(pipeline, names, device) -> None:
+        """Put the unshardable components on the device, one at a time.
+
+        The pipeline as a whole cannot be moved once part of it is sharded, and these were
+        loaded without a map, so they would otherwise sit on the host while the rest of the
+        model runs on the cards.
+        """
+        target = torch.device(device if torch.device(device).type != "cpu" else "cuda:0")
+        for name in names:
+            if name in ("vae", "audio_vae"):
+                # Left on the host: calibration stops at the latents, and ten gigabytes of decoder
+                # on the card the sharding already filled is what pushes it over.
+                continue
+            component = getattr(pipeline, name, None)
+            if isinstance(component, nn.Module) and not hasattr(component, "_hf_hook"):
+                component.to(target)
+
+
+
+    @staticmethod
+    def _ensure_mm_token_type_ids(pipeline) -> None:
+        """Give the processor the token-type helper H3's encoder calls, when transformers has none.
+
+        The encoder asks its `Qwen3VLProcessor` for `create_mm_token_type_ids`, which no released
+        transformers provides -- 5.15, the newest, still only computes the same tensor inside
+        `__call__` under `return_mm_token_type_ids`, and 5.2 (installed) does the same. This is
+        diffusers' H3 support written against an unreleased transformers.
+
+        The semantics are stated where it is used: 0 for text, 1 for an image pad, 2 for a video
+        pad, read off the vision pad ids. Calibration prompts are text only, so every id here is
+        0 either way, but the mapping is written out in full so a run that does condition on an
+        image or a video gets the layout Qwen3-VL's rotary embedding expects rather than zeros.
+        """
+        processor = getattr(pipeline, "processor", None)
+        if processor is None or hasattr(processor, "create_mm_token_type_ids"):
+            return
+        tokenizer = getattr(processor, "tokenizer", None)
+        image_id = getattr(processor, "image_token_id", None)
+        video_id = getattr(processor, "video_token_id", None)
+        if image_id is None and tokenizer is not None:
+            image_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        if video_id is None and tokenizer is not None:
+            video_id = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+        if image_id is None or video_id is None:
+            return
+
+        def create_mm_token_type_ids(batch):
+            return [
+                [2 if token == video_id else 1 if token == image_id else 0 for token in sequence]
+                for sequence in batch
+            ]
+
+        processor.create_mm_token_type_ids = create_mm_token_type_ids
+        print("[pipeline] gave the processor create_mm_token_type_ids (transformers has none)", flush=True)
+
+    #: What the modular blocks accept. Anything else is dropped rather than passed through: the
+    #: shared calibration path builds its kwargs for image pipelines, and H3 takes neither a
+    #: guidance scale nor a caption-cleaning flag.
+    _CALL_INPUTS = frozenset(
+        {
+            "prompt", "generator", "height", "width", "num_frames", "num_inference_steps",
+            "image", "last_image", "references", "latents", "audio_latents", "attention_kwargs",
+            "output_type",
+        }
+    )
+
+    def prepare_calib_inputs(self, model, batch):
+        """Reshape the shared calibration call into the one H3 accepts.
+
+        Two differences from an image pipeline. H3 packs one request into one sequence, so the
+        prompt is a single string rather than a batch, and the blocks declare their own input
+        names -- passing the extras the shared path assembles would be passing arguments that
+        do not exist.
+        """
+        call = {k: v for k, v in batch.items() if k in self._CALL_INPUTS}
+        for key in ("prompt", "generator"):
+            value = call.get(key)
+            if isinstance(value, (list, tuple)):
+                if len(value) != 1:
+                    raise ValueError(
+                        f"MiniMax-H3 takes one request at a time, got {len(value)} {key}s; "
+                        "set eval.batch_size to 1"
+                    )
+                call[key] = value[0]
+        # What calibration records is the denoiser's own input, so decoding the latents into
+        # 124 frames of video buys nothing and costs both the VAE's residency and the memory
+        # its decode needs on top of a model that already fills the cards.
+        call["output_type"] = "latent"
+        call["output"] = "videos"
+        return call
 
     def model_types(self) -> tuple[type[nn.Module], ...]:
         from diffusers.models import MiniMaxH3Transformer3DModel
