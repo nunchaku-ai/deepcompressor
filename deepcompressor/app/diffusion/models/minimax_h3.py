@@ -71,10 +71,19 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
                 self._place_small_components(pipeline, rest, device)
         else:
             pipeline.load_components(names=names, torch_dtype=dtype)
+        # `pipeline.blocks` hands out a deepcopy, so dropping a stage has to go through the
+        # storage behind it; popping from the copy silently does nothing.
         for name in getattr(cfg, "skip_blocks", []) or []:
+            stages = getattr(getattr(pipeline, "_blocks", None), "sub_blocks", None)
+            if stages is None or name not in stages:
+                raise ValueError(
+                    f"asked to skip the {name} stage, which {cfg.name} does not have; "
+                    f"it has {list(stages) if stages is not None else 'no stages'}"
+                )
+            stages.pop(name)
             if name in pipeline.blocks.sub_blocks:
-                pipeline.blocks.sub_blocks.pop(name)
-                print(f"[pipeline] dropped the {name} stage", flush=True)
+                raise RuntimeError(f"the {name} stage survived being dropped")
+            print(f"[pipeline] dropped the {name} stage", flush=True)
         self._ensure_mm_token_type_ids(pipeline)
         return self.finalize_pipeline(pipeline, cfg, device=device, apply_patches=apply_patches)
 
