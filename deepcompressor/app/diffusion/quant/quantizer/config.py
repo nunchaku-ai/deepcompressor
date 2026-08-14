@@ -173,6 +173,8 @@ class DiffusionWeightQuantizerConfig(SkipBasedDiffusionQuantizerConfig):
     """
 
     static: bool = field(init=False, default=True)
+    scale_sweep: bool = False
+    scale_sweep_imatrix: bool = False
 
     @property
     def needs_calib_data(self) -> bool:
@@ -285,6 +287,9 @@ class DiffusionExtraWeightQuantizerConfig(IncludeBasedConfig, DiffusionQuantizer
         calib_range (`DynamicRangeCalibConfig` or `None`, *optional*, defaults to `None`):
             The quantizatizer dynamic range calibration configuration.
     """
+
+    scale_sweep: bool = False
+    scale_sweep_imatrix: bool = False
 
     static: bool = field(init=False, default=True)
     kernel_gptq: DiffusionGPTQConfig | None = field(init=False, default=None)

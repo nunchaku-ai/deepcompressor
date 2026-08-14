@@ -153,6 +153,10 @@ def _quantize_key_module_weight(
         inputs=layer_cache[task.input_cache_name].inputs.front() if layer_cache else None,
         return_with_dequant=True,
         return_with_quant=return_with_quant,
+        # Only here: the range search also goes through Quantizer.quantize, once per candidate,
+        # and sweeping inside it would multiply its cost by the candidate count.
+        scale_sweep=config_wgts.scale_sweep,
+        scale_sweep_imatrix=config_wgts.scale_sweep_imatrix,
         **extra,
     )
 

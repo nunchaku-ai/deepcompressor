@@ -111,6 +111,8 @@ class Quantizer(QuantizerImpl, BaseTensorProcessor):
         quant_range: QuantRange | None | _MISSING_TYPE = MISSING,
         default_dtype: torch.dtype | None | _MISSING_TYPE = MISSING,
         develop_dtype: torch.dtype | _MISSING_TYPE = MISSING,
+        scale_sweep: bool = False,
+        scale_sweep_imatrix: bool = False,
         **kwargs,
     ) -> QuantTensor:
         """Quantize a tensor.
@@ -179,6 +181,8 @@ class Quantizer(QuantizerImpl, BaseTensorProcessor):
             return_with_quant=return_with_quant,
             default_dtype=default_dtype,
             develop_dtype=develop_dtype,
+            scale_sweep=scale_sweep,
+            scale_sweep_imatrix=scale_sweep_imatrix,
             **kwargs,
         )
 

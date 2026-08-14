@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from ...data.cache import TensorCache
 from ...data.range import DynamicRange, QuantRange, RangeBound
 from ...data.scale import QuantScale
 from ...data.tensor import QuantTensor
@@ -17,6 +18,30 @@ from ..kernel.rtn import QuantRtnKernel
 from .info import QuantInfo
 
 __all__ = ["QuantizerImpl"]
+
+
+def _sweep_channel_weights(inputs: tp.Any, tensor: torch.Tensor) -> torch.Tensor | None:
+    """Per-input-channel second moments of the calibration inputs, aligned to the weight columns.
+
+    Reshaped the same way the GPTQ kernel builds its Hessian -- these are that Hessian's diagonal
+    up to a constant, which the sweep's objective does not care about. Restricted to 2-D weights:
+    beyond that the column order is regrouped and the alignment is the kernel's private business.
+    Dampened by 1% of the mean so a channel the calibration set never fired is not treated as free.
+    """
+    if not isinstance(inputs, TensorCache) or tensor.ndim != 2:
+        return None
+    moments = torch.zeros(tensor.shape[1], device=tensor.device, dtype=torch.float32)
+    count = 0
+    for x in inputs.data:
+        x = inputs.reshape(x.view(-1, *x.shape[inputs.channels_dim :]))
+        if x.ndim != 2 or x.shape[1] != tensor.shape[1]:
+            return None
+        moments += x.to(device=tensor.device, dtype=torch.float32).square().sum(dim=0)
+        count += x.shape[0]
+    if count == 0:
+        return None
+    moments /= count
+    return moments + 0.01 * moments.mean()
 
 
 @dataclass
@@ -64,6 +89,8 @@ class QuantizerImpl:
         return_with_quant: bool = False,
         default_dtype: torch.dtype | None = torch.float16,
         develop_dtype: torch.dtype = torch.float32,
+        scale_sweep: bool = False,
+        scale_sweep_imatrix: bool = False,
         **kwargs,
     ) -> QuantTensor:
         """Quantize a floating point tensor.
@@ -121,6 +148,8 @@ class QuantizerImpl:
             return_with_quant=return_with_quant,
             default_dtype=default_dtype or tensor.dtype,
             develop_dtype=develop_dtype,
+            scale_sweep=scale_sweep,
+            scale_sweep_imatrix=scale_sweep_imatrix,
             **kwargs,
         )
         if result.data is not None:
@@ -147,6 +176,8 @@ class QuantizerImpl:
         return_with_quant: bool = False,
         default_dtype: torch.dtype = torch.float16,
         develop_dtype: torch.dtype = torch.float32,
+        scale_sweep: bool = False,
+        scale_sweep_imatrix: bool = False,
         **kwargs,
     ) -> QuantTensor:
         """Quantize a floating point tensor.
@@ -206,6 +237,10 @@ class QuantizerImpl:
         assert len(dynamic_range) == num_steps, "dynamic_range must have the same length as infos."
         # endregion
         # region compute and quantize the scales and zero point for quantization
+        sweep_weights = None
+        if scale_sweep and scale_sweep_imatrix:
+            # the same TensorCache the GPTQ kernel gets via kwargs; read, never popped
+            sweep_weights = _sweep_channel_weights(kwargs.get("inputs"), tensor)
         quant_scale = QuantScale()
         develop_tensor = tensor.to(dtype=develop_dtype) if dtype != develop_dtype else tensor.clone()
         for step, (step_info, step_scale, step_dynamic_range) in enumerate(
@@ -216,6 +251,10 @@ class QuantizerImpl:
                 zero=None if step < num_steps - 1 else zero,
                 tensor=develop_tensor,
                 dynamic_range=step_dynamic_range,
+                # only the step whose scale the kernel consumes; earlier steps feed divisions
+                # that the protective quant range was derived against
+                scale_sweep=scale_sweep and step == num_steps - 1,
+                sweep_weights=sweep_weights if step == num_steps - 1 else None,
             )
             quant_scale.append(step_scale)
             if step < num_steps - 1:
