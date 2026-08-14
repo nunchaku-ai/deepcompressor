@@ -161,6 +161,7 @@ class BaseCalibCacheLoader(ABC):
         use_prev_layer_outputs: list[bool] | None = None,
         early_stop_module: nn.Module | None = None,
         clear_after_yield: bool = True,
+        replay_after_yield: bool = False,
         residency: ModuleResidency | None = None,
         **kwargs,
     ) -> tp.Generator[
@@ -422,15 +423,23 @@ class BaseCalibCacheLoader(ABC):
                             tbar.set_postfix({"ram usage": psutil.virtual_memory().percent})
                             if psutil.virtual_memory().percent > 90:
                                 raise RuntimeError("memory usage > 90%%, aborting")
+                        # Replaying needs what fed this block, and `prev_layer_outputs` is about
+                        # to become what came out of it.
+                        feeding_outputs = prev_layer_outputs if replay_after_yield else None
                         prev_layer_outputs = layer_outputs
                         del inputs, outputs, layer_outputs
                         if (layer_idx == len(named_layers) - 1) or not use_prev_layer_outputs[layer_idx + 1]:
                             del prev_layer_outputs
+                            feeding_outputs = None
                         # endregion
                     for hook in layer_hooks:
                         hook.remove()
                     del layer_hooks
                     layer_inputs = forward_cache.pop(layer_name, [])
+                    # Kept before the conversion below, which rewrites the first block of every
+                    # group into a form that no longer carries the placeholders the previous
+                    # layer's outputs fill. A replay has to re-run what the forward ran.
+                    replay_inputs = layer_inputs if replay_after_yield else None
                     if not recomputes[layer_idx] and not use_prev_layer_outputs[layer_idx]:
                         layer_inputs = [
                             self._convert_layer_inputs(layer, inputs.args, inputs.kwargs) for inputs in layer_inputs
@@ -438,6 +447,24 @@ class BaseCalibCacheLoader(ABC):
                     gc.collect()
                     torch.cuda.empty_cache()
                     yield layer_name, (layer, cache[layer_name], layer_inputs)
+                    # region replay the block now that the caller has quantized it
+                    if replay_after_yield and feeding_outputs is not None and replay_inputs:
+                        replayed: list[tp.Any] = []
+                        for i, inputs in enumerate(
+                            tqdm(
+                                replay_inputs,
+                                desc=f"replaying quantized {layer_name}",
+                                leave=False,
+                                unit="batches",
+                                dynamic_ncols=True,
+                            )
+                        ):
+                            inputs = inputs.update(feeding_outputs[i]).to(device=device)
+                            replayed.append(self._convert_layer_outputs(layer, layer(*inputs.args, **inputs.kwargs)))
+                        prev_layer_outputs = replayed
+                        del inputs, replayed
+                    feeding_outputs = replay_inputs = None
+                    # endregion
                     # region clear layer cache
                     if clear_after_yield:
                         for module_cache in cache[layer_name].values():

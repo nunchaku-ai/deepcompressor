@@ -150,7 +150,11 @@ def _config(needs_calib_data: bool = True, enabled_gptq: bool = True):
     return types.SimpleNamespace(
         wgts=types.SimpleNamespace(
             skips=[], needs_calib_data=needs_calib_data, enabled_gptq=enabled_gptq
-        )
+        ),
+        # The pass reads this to decide whether to replay a block once it has been quantized.
+        # Faithful to the real configuration rather than minimal: a stub missing a field the code
+        # reads fails as an AttributeError, which says nothing about what the test is for.
+        calib=types.SimpleNamespace(replay_quantized=True),
     )
 
 

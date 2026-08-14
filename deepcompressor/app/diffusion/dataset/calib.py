@@ -69,6 +69,10 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
 
     path: str
     num_workers: int = 8
+    # Off by default: the controlled A/B on boogu measured no drift improvement from replaying
+    # (9.470% vs 9.369% last-block input drift) at about +20% calibration time, so the switch
+    # stays available for models where the sequential gap turns out to matter.
+    replay_quantized: bool = False
     smooth_num_samples: int = -1
     sample_sharding: bool = False
     offload_layers: bool = False
@@ -434,6 +438,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
         action: CacheAction | None = None,
         skip_pre_modules: bool = True,
         skip_post_modules: bool = True,
+        replay_after_yield: bool = False,
         **kwargs,
     ) -> tp.Generator[
         tuple[
@@ -497,6 +502,7 @@ class DiffusionCalibCacheLoader(BaseCalibCacheLoader):
                 needs_outputs_fn=needs_outputs_fn,
                 recomputes=recomputes,
                 use_prev_layer_outputs=use_prev_layer_outputs,
+                replay_after_yield=replay_after_yield,
                 **kwargs,
             )
         ):

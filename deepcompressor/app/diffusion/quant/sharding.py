@@ -138,6 +138,7 @@ def iter_layer_activations(
     skip_post_modules: bool = True,
     cache_prefix: str,
     dist: DistributedRuntime | None = None,
+    replay_after_yield: bool = False,
 ) -> tp.Generator[_LayerYield, None, None]:
     """Iterate layer activations, splitting calibration samples across ranks when enabled.
 
@@ -181,6 +182,7 @@ def iter_layer_activations(
             skip_pre_modules=skip_pre_modules,
             skip_post_modules=skip_post_modules,
             residency=residency,
+            replay_after_yield=replay_after_yield,
         )
         return
 
@@ -204,6 +206,7 @@ def iter_layer_activations(
                 skip_pre_modules=skip_pre_modules,
                 skip_post_modules=skip_post_modules,
                 residency=residency,
+                replay_after_yield=replay_after_yield,
                 sample_rank=dist.rank,
                 sample_world_size=dist.world_size,
             )

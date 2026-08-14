@@ -748,6 +748,11 @@ def apply_diffusion_weight_quantization(
             skip_pre_modules=skip_pre_modules,
             skip_post_modules=skip_post_modules,
             cache_prefix="gptq",
+            # This is the pass that replaces weights, so it is the one where replaying a block
+            # after it is quantized changes anything: without it the next block is calibrated on
+            # activations that came through an unquantized predecessor, which on this model
+            # reaches 9.4% by the last block.
+            replay_after_yield=config.calib.replay_quantized,
         )
     else:
         iterable = map(lambda kv: (kv[0], (kv[1], {}, {})), layers.items())  # noqa: C417
