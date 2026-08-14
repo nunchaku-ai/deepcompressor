@@ -512,6 +512,7 @@ class ModelPluginRegistry:
             ".flux2_klein",
             ".sgfr",
             ".boogu",
+            ".minimax_h3",
             ".zimage",
         ):
             importlib.import_module(module, __package__)

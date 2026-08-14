@@ -83,7 +83,13 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
         call_kwargs = {"prompt": prompts, "generator": generators, **pipeline_kwargs}
         if plugin is not None:
             call_kwargs = plugin.prepare_calib_inputs(pipeline, call_kwargs)
-        result_images = pipeline(**call_kwargs).images
+        result = pipeline(**call_kwargs)
+        if hasattr(result, "images"):
+            result_images = result.images
+        else:
+            # A video pipeline returns frames, one clip per prompt. Keep the first frame as the
+            # inspection sample so the bookkeeping below stays one entry per prompt.
+            result_images = [_first_frame_as_image(clip) for clip in result.frames]
         num_guidances = (len(caches) // batch_size) // config.eval.num_steps
         num_steps = len(caches) // (batch_size * num_guidances)
         assert (
@@ -100,6 +106,20 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
                     c = tree_map(lambda x: process(x), c)
                     torch.save(c, os.path.join(caches_dirpath, f"{filename}-{s:05d}-{g}.pt"))
         caches.clear()
+
+
+def _first_frame_as_image(clip):
+    """The first frame of a generated clip as a PIL image, whatever the pipeline's output type."""
+    import numpy as np
+    from PIL import Image
+
+    frame = clip[0]
+    if isinstance(frame, Image.Image):
+        return frame
+    frame = np.asarray(frame)
+    if frame.dtype != np.uint8:
+        frame = (np.clip(frame, 0.0, 1.0) * 255).round().astype(np.uint8)
+    return Image.fromarray(frame)
 
 
 @configclass
