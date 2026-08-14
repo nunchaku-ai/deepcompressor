@@ -36,7 +36,7 @@ from deepcompressor.app.diffusion.selectors import expand_selector_args
 from deepcompressor.graph.spec import GraphTransformSpec
 from deepcompressor.graph.transform import prune_graph_transform_sources
 from deepcompressor.graph.workflow import prepare_graph_transforms
-from deepcompressor.nn.residency import ModuleResidency, move_module
+from deepcompressor.nn.residency import ModuleResidency, iter_hook_owned_modules, move_module
 from deepcompressor.utils.common import tree_map
 
 __all__ = [
@@ -74,8 +74,16 @@ def declared_transformer_blocks(model: torch.nn.Module, plugin) -> list[torch.nn
         return [*(layout.transformer_blocks or []), *(layout.single_transformer_blocks or [])]
     try:
         struct = DiffusionModelStruct.construct(model)
-    except Exception:  # noqa: BLE001 - an undescribable model is reported by the caller
-        return []
+    except Exception:  # noqa: BLE001 - the conventional stacks below are the last resort
+        # A custom-struct model whose struct only builds after its graph transform (Klein)
+        # cannot answer through the struct this early. The diffusers convention is enough
+        # here: streaming needs the block objects, and those survive the transforms.
+        blocks: list[torch.nn.Module] = []
+        for stack_name in ("transformer_blocks", "single_transformer_blocks"):
+            stack = getattr(model, stack_name, None)
+            if isinstance(stack, torch.nn.ModuleList):
+                blocks.extend(stack)
+        return blocks
     return [block.module for block in struct.block_structs]
 
 
@@ -729,7 +737,27 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         if isinstance(pipeline, torch.nn.Module):
             raise TypeError("Evaluation of a bare denoising module requires a plugin override")
         if deferred_pipeline_move and not config.skip_gen:
-            pipeline = pipeline.to(target_device)
+            offload_eval = bool(getattr(getattr(config.quant, "calib", None), "offload_layers", False))
+            if offload_eval and hasattr(pipeline, "enable_sequential_cpu_offload"):
+                # The pipeline was built on the host because the denoiser does not fit the
+                # device; moving it wholesale for generation would undo exactly that. Stream
+                # modules through the device instead, so generation runs on the same memory
+                # budget the calibration did.
+                logger.info(f"* Enabling sequential CPU offload for generation on {target_device}")
+                pipeline.enable_sequential_cpu_offload(device=target_device)
+                # Accelerate only manages registered submodules. The low-rank branches live in
+                # forward hooks, so they would stay on the host while their inputs arrive on the
+                # device; they are rank-64 factors, so pinning them to the device costs nothing.
+                pinned = 0
+                for component in pipeline.components.values():
+                    if isinstance(component, torch.nn.Module):
+                        for owned in iter_hook_owned_modules(component):
+                            owned.to(device=target_device)
+                            pinned += 1
+                if pinned:
+                    logger.info(f"* Pinned {pinned} hook-owned modules to {target_device}")
+            else:
+                pipeline = pipeline.to(target_device)
         logger.info(f"* Evaluating model {'(skipping generation)' if config.skip_gen else ''}")
         tools.logging.Formatter.indent_inc()
         results = config.eval.evaluate(pipeline, skip_gen=config.skip_gen, task=config.pipeline.task)

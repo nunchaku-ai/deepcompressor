@@ -85,9 +85,13 @@ def move_module(module: nn.Module, device: torch.device | str) -> nn.Module:
         `nn.Module`:
             The module.
     """
-    module.to(device=device)
-    for owned in iter_hook_owned_modules(module):
-        owned.to(device=device)
+    # Residency moves are infrastructure, not model semantics: a graph probe tracing the
+    # forward must not see them as operators, or a streamed model gets a different graph
+    # fingerprint than the same model resident.
+    with torch._C.DisableTorchFunction():
+        module.to(device=device)
+        for owned in iter_hook_owned_modules(module):
+            owned.to(device=device)
     return module
 
 

@@ -163,7 +163,13 @@ class DiffusionEvalConfig:
         control_root: str | None = None,
     ) -> None:
         if self.num_gpus > 1:
-            pipeline = pipeline.to(rank)
+            if getattr(pipeline, "_offload_device", None) is not None:
+                # `enable_sequential_cpu_offload` pinned the modules to their offload device;
+                # `.to(rank)` on such a pipeline raises inside diffusers.
+                if rank == 0:
+                    logger.warning("  sequential CPU offload is active; generation stays on its offload device")
+            else:
+                pipeline = pipeline.to(rank)
         if rank == 0:
             logger.info(
                 f"  {dataset.config_name} has {len(dataset)} samples "
