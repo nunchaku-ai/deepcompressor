@@ -71,6 +71,10 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
                 self._place_small_components(pipeline, rest, device)
         else:
             pipeline.load_components(names=names, torch_dtype=dtype)
+        for name in getattr(cfg, "skip_blocks", []) or []:
+            if name in pipeline.blocks.sub_blocks:
+                pipeline.blocks.sub_blocks.pop(name)
+                print(f"[pipeline] dropped the {name} stage", flush=True)
         self._ensure_mm_token_type_ids(pipeline)
         return self.finalize_pipeline(pipeline, cfg, device=device, apply_patches=apply_patches)
 
@@ -159,11 +163,12 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
                         "set eval.batch_size to 1"
                     )
                 call[key] = value[0]
-        # What calibration records is the denoiser's own input, so decoding the latents into
-        # 124 frames of video buys nothing and costs both the VAE's residency and the memory
-        # its decode needs on top of a model that already fills the cards.
-        call["output_type"] = "latent"
-        call["output"] = "videos"
+        # What calibration records is the denoiser's own input, so a run that drops the decode
+        # stage asks for what the denoise stage produced. `output_type="latent"` is not the way
+        # to say this -- the decode stage rejects it and tells you to leave the stage out.
+        blocks = getattr(model, "blocks", None)
+        stages = getattr(blocks, "sub_blocks", {}) if blocks is not None else {}
+        call["output"] = "videos" if "decode" in stages else "latents"
         return call
 
     def model_types(self) -> tuple[type[nn.Module], ...]:

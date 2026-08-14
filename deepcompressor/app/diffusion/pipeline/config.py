@@ -102,6 +102,10 @@ class DiffusionPipelineConfig:
     # touches the denoiser, so naming it alone is the difference between one 62 GiB copy per
     # rank and one 135 GiB copy per rank.
     components: list[str] = field(default_factory=list)
+    # Stages of a modular pipeline to leave out. Calibration records the denoiser's input, so
+    # decoding the result is work whose only product is a picture nobody looks at -- and on a
+    # model whose shards already fill the cards, the decode is what runs them out of memory.
+    skip_blocks: list[str] = field(default_factory=list)
     shift_activations: bool = False
     lora: LoRAConfig | None = None
     family: str = field(init=False)
