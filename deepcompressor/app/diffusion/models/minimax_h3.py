@@ -24,6 +24,8 @@ import torch
 import torch.nn as nn
 
 from .base import (
+    BlockReplayLayout,
+    CachedArgument,
     DiffusionModelPlugin,
     DiTModelStructLayout,
     ExtraModuleLayout,
@@ -197,6 +199,39 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
         from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Attention
 
         return (MiniMaxH3Attention,)
+
+
+    def block_replay_layout(self, module):
+        """How an H3 block is called back from cached activations.
+
+        The stack is single-stream over a packed sequence, so the default dual-stream layout does
+        not describe it: a block here takes the stream plus the three values the whole stack
+        shares, and returns one tensor.
+        """
+        from diffusers.models.transformers.transformer_minimax_h3 import (
+            MiniMaxH3TokenRefinerBlock,
+            MiniMaxH3TransformerBlock,
+        )
+
+        if isinstance(module, MiniMaxH3TransformerBlock):
+            return BlockReplayLayout(
+                args=(
+                    ("hidden_states", CachedArgument.STREAMED),
+                    ("temb", CachedArgument.CARRIED),
+                    ("adaln_indices", CachedArgument.CARRIED),
+                    ("rotary_emb", CachedArgument.CARRIED),
+                ),
+                outputs=("hidden_states",),
+                activation_kwargs=("hidden_states",),
+            )
+        if isinstance(module, MiniMaxH3TokenRefinerBlock):
+            # The refiner carries no AdaLN, so it is handed the stream and nothing else.
+            return BlockReplayLayout(
+                args=(("hidden_states", CachedArgument.STREAMED),),
+                outputs=("hidden_states",),
+                activation_kwargs=("hidden_states",),
+            )
+        return None
 
     def dit_model_layout(self, module):
         if not isinstance(module, self.model_types()):
