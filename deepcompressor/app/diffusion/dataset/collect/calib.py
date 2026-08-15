@@ -93,11 +93,16 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
             # entry per prompt.
             clips = result.frames if hasattr(result, "frames") else result
             result_images = [_first_frame_as_image(clip) for clip in clips]
-        num_guidances = (len(caches) // batch_size) // config.eval.num_steps
+        # How many forwards a step costs is the scheduler's business -- one, or two where the
+        # guidance is run as a second pass -- and how many steps happen at all is the sampler's:
+        # H3 asked for eight and made seven. So the split is derived from what was actually
+        # captured, and the requested count only says which of the two factors to divide out.
+        num_guidances = max(1, (len(caches) // batch_size) // max(1, config.eval.num_steps))
         num_steps = len(caches) // (batch_size * num_guidances)
-        assert (
-            len(caches) == batch_size * num_steps * num_guidances
-        ), f"Unexpected number of caches: {len(caches)} != {batch_size} * {config.eval.num_steps} * {num_guidances}"
+        assert len(caches) == batch_size * num_steps * num_guidances, (
+            f"Unexpected number of caches: {len(caches)} != {batch_size} (batch) * {num_steps} "
+            f"(steps) * {num_guidances} (guidances)"
+        )
         for j, (filename, image) in enumerate(zip(filenames, result_images, strict=True)):
             # A pipeline asked for latents returns no picture; the caches are the point, and the
             # sample image is only there to look at.
@@ -115,16 +120,23 @@ def collect(config: DiffusionPtqRunConfig, dataset: datasets.Dataset, collect_co
 
 
 def _first_frame_as_image(clip):
-    """The first frame of a generated clip as a PIL image, whatever the pipeline's output type."""
+    """The first frame of a generated clip as a PIL image, or `None` when there is no picture.
+
+    A pipeline run without its decode stage returns latents, which are not frames of anything;
+    the caches are what calibration is after and the sample image only exists to be looked at.
+    """
     import numpy as np
     from PIL import Image
 
-    frame = clip[0]
+    frame = clip[0] if len(clip) else None
+    if frame is None:
+        return None
     if isinstance(frame, Image.Image):
         return frame
-    if hasattr(frame, "ndim") and frame.ndim > 3:
-        return None  # latents, not pixels
+    if torch.is_tensor(frame):
+        frame = frame.detach().to("cpu")
     frame = np.asarray(frame)
+    # Pixels are (height, width, channels); anything else came out of the denoiser, not a decoder.
     if frame.ndim != 3 or frame.shape[-1] not in (1, 3, 4):
         return None
     if frame.dtype != np.uint8:
