@@ -236,11 +236,31 @@ def _place_denoiser(
         )
     move_module(raw_model, "cpu")
     block_ids = {id(block) for block in blocks}
-    for child in raw_model.children():
-        # A child that contains a block is the stack itself, and is left on the host with them.
-        if id(child) not in block_ids and not any(id(inner) in block_ids for inner in child.modules()):
-            move_module(child, target_device)
+    _place_around_blocks(raw_model, block_ids, target_device)
     return residency, blocks
+
+
+def _place_around_blocks(module: torch.nn.Module, block_ids: set[int], device: torch.device) -> None:
+    """Move everything that is not a streamed block, leaving the blocks on the host.
+
+    A subtree with no block in it is moved whole. A subtree that holds blocks is descended into
+    rather than skipped: it may be a bare stack, in which case there is nothing else to find, or
+    it may be a stack with layers of its own -- H3's token refiner ends in a norm that no forward
+    can reach on the host once the blocks around it are running on the device.
+    """
+    for child in module.children():
+        if id(child) in block_ids:
+            continue
+        if any(id(inner) in block_ids for inner in child.modules()):
+            _place_around_blocks(child, block_ids, device)
+        else:
+            move_module(child, device)
+    # Parameters and buffers held directly by a container, which no child move would reach.
+    for name, parameter in module.named_parameters(recurse=False):
+        parameter.data = parameter.data.to(device=device)
+    for name, buffer in module.named_buffers(recurse=False):
+        if buffer is not None:
+            setattr(module, name, buffer.to(device=device))
 
 
 def prune_configured_graph_transform_sources(
