@@ -1,0 +1,15 @@
+# The quantization stage, which places the model the opposite way from collection: no device map,
+# because the passes stream one block at a time from the host and accelerate having pinned the
+# modules to devices would fight that.
+skip_gen: true
+skip_eval: true
+save_model: runs/probe/h3-offload-model
+pipeline:
+  device_map: ""
+  # Only the denoiser. The quantization passes read cached activations and never call the text
+  # encoder or the VAEs, and each rank holds its own copy: 62 GiB apiece rather than 135, which
+  # is what makes four ranks fit 495 GiB of host memory at all.
+  components: [transformer]
+quant:
+  calib:
+    offload_layers: true

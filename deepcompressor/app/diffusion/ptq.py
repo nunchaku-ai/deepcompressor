@@ -650,7 +650,15 @@ def prepare_denoiser(config: DiffusionPtqRunConfig, *, dist: DistributedPtqConte
             automatic=bool(automatic_graph_spec),
             automatic_spec_path=automatic_graph_spec,
         )
-    model = DiffusionModelStruct.construct(raw_model if isinstance(pipeline, torch.nn.Module) else pipeline)
+    # A pipeline is handed to the struct when something knows how to describe that pipeline;
+    # otherwise the denoiser the plugin already extracted is what gets described. Modular
+    # pipelines are the case that needs this -- they are not nn.Modules and no factory claims
+    # them, while their denoiser is claimed by the plugin's own declared model types.
+    model_plugin_registry.bind_struct_factories()
+    describable = type(pipeline) in DiffusionModelStruct._factories
+    model = DiffusionModelStruct.construct(
+        pipeline if describable and not isinstance(pipeline, torch.nn.Module) else raw_model
+    )
     if graph_spec is not None:
         with residency.streaming(streamed_blocks):
             prune_configured_graph_transform_sources(raw_model, graph_spec, config)
