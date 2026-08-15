@@ -24,7 +24,9 @@ import torch
 import torch.nn as nn
 
 from .base import (
+    ActivationCacheLayout,
     BlockReplayLayout,
+    CachedActivation,
     CachedArgument,
     DiffusionModelPlugin,
     DiTModelStructLayout,
@@ -35,6 +37,14 @@ from .base import (
 
 __all__ = ["MiniMaxH3Plugin"]
 
+
+
+#: One packed sequence in, one tensor out. `channels_dim` is left unset so it is taken from the
+#: first tensor the module is given, which is what the sequence layout needs.
+SINGLE_STREAM_ATTENTION_CACHE_LAYOUT = ActivationCacheLayout(
+    inputs={"hidden_states": CachedActivation()},
+    outputs=CachedActivation(),
+)
 
 class MiniMaxH3Plugin(DiffusionModelPlugin):
     names = ("minimax-h3*",)
@@ -200,6 +210,19 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
 
         return (MiniMaxH3Attention,)
 
+
+
+    def activation_cache_layout(self, module):
+        """What to cache around an H3 attention.
+
+        Single-stream: the packed sequence goes in and one tensor comes out, so the joint layout
+        the dual-stream models use does not describe it.
+        """
+        from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Attention
+
+        if isinstance(module, MiniMaxH3Attention):
+            return SINGLE_STREAM_ATTENTION_CACHE_LAYOUT
+        return super().activation_cache_layout(module)
 
     def block_replay_layout(self, module):
         """How an H3 block is called back from cached activations.
