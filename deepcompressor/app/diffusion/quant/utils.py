@@ -4,26 +4,10 @@ import torch
 import torch.nn as nn
 
 from ..nn.grouping import iter_projection_groups, unite_shared_inputs
-from ..nn.struct import DiffusionModelStruct
+from ..nn.struct import DiffusionModelStruct, wrap_joint_attn  # noqa: F401  re-export
 from .config import DiffusionQuantConfig
 
 __all__ = ["get_needs_inputs_fn", "get_needs_outputs_fn", "wrap_joint_attn"]
-
-
-def wrap_joint_attn(attn: nn.Module, /, *, indexes: int | tuple[int, ...] = 1) -> tp.Callable:
-    if isinstance(indexes, int):
-
-        def eval(*args, **kwargs) -> torch.Tensor:
-            return attn(*args, **kwargs)[indexes]
-
-    else:
-
-        def eval(*args, **kwargs) -> tuple[torch.Tensor, ...]:
-            tensors = attn(*args, **kwargs)
-            result = torch.concat([tensors[i] for i in indexes], dim=-2)
-            return result
-
-    return eval
 
 
 def get_needs_inputs_fn(

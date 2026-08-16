@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 # region imports
 
+import torch
 import torch.nn as nn
 from diffusers.models.attention import BasicTransformerBlock, FeedForward
 from diffusers.models.attention_processor import Attention
@@ -60,6 +61,22 @@ if TYPE_CHECKING:
 
 
 __all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct", "EvalPlan"]
+
+
+def wrap_joint_attn(attn: nn.Module, /, *, indexes: int | tuple[int, ...] = 1) -> tp.Callable:
+    if isinstance(indexes, int):
+
+        def eval(*args, **kwargs) -> torch.Tensor:
+            return attn(*args, **kwargs)[indexes]
+
+    else:
+
+        def eval(*args, **kwargs) -> tuple[torch.Tensor, ...]:
+            tensors = attn(*args, **kwargs)
+            result = torch.concat([tensors[i] for i in indexes], dim=-2)
+            return result
+
+    return eval
 
 
 @dataclass(frozen=True)
@@ -388,8 +405,6 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
         """
         if not self.is_joint_attn() or not all(name.endswith("o_proj") for name in field_names):
             return None
-        from ..quant.utils import wrap_joint_attn
-
         return EvalPlan(wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self)
 
     def eval_target(
@@ -416,9 +431,7 @@ class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
             eval_module, eval_name, scope = self.module, self.name, self
             eval_kwargs = self.filter_kwargs(layer_kwargs)
         if self.is_joint_attn() and "add_" in field_name:
-            from ..quant.utils import wrap_joint_attn
-
-            eval_module = wrap_joint_attn(eval_module, indexes=1)
+                eval_module = wrap_joint_attn(eval_module, indexes=1)
         return EvalPlan(eval_module, eval_name, eval_kwargs, scope)
 
     def filter_kwargs(self, kwargs: dict) -> dict:
