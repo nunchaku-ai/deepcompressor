@@ -25,7 +25,8 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
-from .sharding import gptq_task_parallel_enabled, iter_layer_activations
+from .layer_visit import iter_layer_activations
+from .sample_sharding import gptq_task_parallel_enabled
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 

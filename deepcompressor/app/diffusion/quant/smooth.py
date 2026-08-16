@@ -21,7 +21,7 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
-from .sharding import iter_layer_activations
+from .layer_visit import iter_layer_activations
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 

@@ -663,7 +663,7 @@ def prepare_denoiser(config: DiffusionPtqRunConfig, *, dist: DistributedPtqConte
     )
     # After placement: the streamed blocks are on the host, which is where the store swaps
     # parameters for file-backed views; whatever placement moved to the device is skipped.
-    from .quant.sharding import attach_weight_store
+    from .quant.store_setup import attach_weight_store
 
     attach_weight_store(raw_model, config.quant, dist)
     # The transform runs the model, so the blocks are streamed for it too; without this the

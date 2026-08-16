@@ -21,7 +21,7 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .memory import get_orig_weight, release_layer_orig_weights
 from .quantizer import DiffusionActivationQuantizer
-from .sharding import iter_layer_activations
+from .layer_visit import iter_layer_activations
 from .utils import get_needs_inputs_fn, get_needs_outputs_fn
 
 __all__ = ["quantize_diffusion_activations"]
