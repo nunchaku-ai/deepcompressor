@@ -13,3 +13,4 @@ pipeline:
 quant:
   calib:
     offload_layers: true
+resume: runs/probe/h3-resume

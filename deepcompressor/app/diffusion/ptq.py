@@ -759,6 +759,7 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
             copy_on_save=config.copy_on_save,
             save_model=save_model and dist.save_outputs,
             cache_read_only=dist.cache_read_only,
+            resume_dirpath=config.resume,
             dist=dist,
         )
     if config.pipeline.lora is not None:

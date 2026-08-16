@@ -58,6 +58,11 @@ class DiffusionPtqRunConfig:
             Directory path to save the model checkpoint.
         copy_on_save (`bool`, *optional*, defaults to `False`):
             Whether to copy the quantization cache on save.
+        resume (`str`, *optional*, defaults to `""`):
+            Directory for per-block stage checkpoints. Set, each calibration pass records
+            every block's result as it finishes, and a run that dies part way through a
+            pass resumes at the block it died in instead of restarting the pass. Empty
+            disables checkpointing, which is the old behaviour.
         graph_spec (`str`, *optional*, defaults to `""`):
             Path to a validated graph transform specification.
         refresh_graph_spec (`bool`, *optional*, defaults to `False`):
@@ -75,6 +80,7 @@ class DiffusionPtqRunConfig:
     skip_gen: bool = False
     skip_eval: bool = False
     load_from: str = ""
+    resume: str = ""
     save_model: str = ""
     copy_on_save: bool = False
     graph_spec: str = ""
