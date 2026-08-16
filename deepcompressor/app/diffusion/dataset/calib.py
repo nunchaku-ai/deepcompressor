@@ -65,10 +65,21 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
             from its own cached input, so only the layer being worked on has to be resident.
             Off by default: it costs a transfer per layer per pass, which is worth paying only
             when the model would otherwise not fit.
+        weight_store_checkpoint (`str`):
+            Directory holding the denoiser's original safetensors shards. Set together with
+            ``weight_store_scratch`` to keep weights on disk between layer visits: parameters
+            become memory-mapped views, a mutated layer is written to the scratch overlay
+            after its visit and mapped back, so a rank's private weight memory is one block
+            rather than one model. Requires ``offload_layers``.
+        weight_store_scratch (`str`):
+            Directory for the store's per-stage overlays. Its stage subdirectories are
+            cleared at the start of a run; nothing else in it is touched.
     """
 
     path: str
     num_workers: int = 8
+    weight_store_checkpoint: str = ""
+    weight_store_scratch: str = ""
     # Off by default: the controlled A/B on boogu measured no drift improvement from replaying
     # (9.470% vs 9.369% last-block input drift) at about +20% calibration time, so the switch
     # stays available for models where the sequential gap turns out to matter.
