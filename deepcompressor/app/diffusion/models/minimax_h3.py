@@ -18,6 +18,7 @@ The token refiner is a second, shorter stack of the same shape. Its blocks carry
 model layout reports them alongside the main blocks so their projections are not skipped.
 """
 
+import math
 import typing as tp
 
 import torch
@@ -37,6 +38,92 @@ from .base import (
 
 __all__ = ["MiniMaxH3Plugin"]
 
+
+
+
+def _split_video_tiles(input_len: int, tile_size: int, overlap_min: int, ratio: int):
+    """ComfyUI's tile split (comfy/ldm/minimax/vae.py): every tile is full-sized and the
+    overlaps absorb the remainder, so seams get a wide blend instead of a narrow strip."""
+    if tile_size >= input_len:
+        return [0], [input_len], []
+    count = math.ceil(input_len / tile_size)
+    while True:
+        overlaps = [overlap_min] * (count - 1)
+        remaining = tile_size * count - sum(overlaps) - input_len
+        if remaining < 0:
+            count += 1
+        else:
+            break
+    for i in range(remaining // ratio):
+        overlaps[i % (count - 1)] += ratio
+    starts = [0]
+    for i in range(count - 1):
+        starts.append(starts[-1] + tile_size - overlaps[i])
+    return starts, [tile_size] * count, overlaps
+
+
+def _blend_video_tiles(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Tensor:
+    """Linear feather across the overlap, ComfyUI's math verbatim."""
+    extent = min(a.shape[dim], b.shape[dim], extent)
+    positions = torch.arange(extent, device=b.device, dtype=b.dtype)
+    shape = [1] * a.ndim
+    shape[dim] = extent
+    weight_b = (positions / extent).view(shape)
+    slice_a = [slice(None)] * a.ndim
+    slice_a[dim] = slice(-extent, None)
+    slice_b = [slice(None)] * b.ndim
+    slice_b[dim] = slice(0, extent)
+    blended = a[tuple(slice_a)] * (1 - weight_b) + b[tuple(slice_b)] * weight_b
+    if extent < b.shape[dim]:
+        rest = [slice(None)] * b.ndim
+        rest[dim] = slice(extent, None)
+        return torch.cat([blended, b[tuple(rest)]], dim=dim)
+    return blended
+
+
+def _tiled_video_decode(
+    decode_one: tp.Callable[[torch.Tensor], torch.Tensor],
+    z: torch.Tensor,
+    *,
+    ratio: int,
+    tile_px: int = 256,
+    overlap_px: int = 64,
+) -> torch.Tensor:
+    """Decode latents in spatial tiles and feather the seams.
+
+    ``decode_one`` maps one latent tile to pixels; the time axis is its business (the H3
+    decoder chunks it internally). Tiles are blended in float32 -- the feather is a convex
+    combination and half-precision accumulation would put its rounding on the seam, the one
+    place the eye looks for a defect -- and the result is cast back to the tile dtype.
+    """
+    height, width = z.shape[-2] * ratio, z.shape[-1] * ratio
+    y_idx, y_len, y_ov = _split_video_tiles(height, tile_px, overlap_px, ratio)
+    x_idx, x_len, x_ov = _split_video_tiles(width, tile_px, overlap_px, ratio)
+    rows = []
+    for i_pos, i_len in zip(y_idx, y_len):
+        row = []
+        for j_pos, j_len in zip(x_idx, x_len):
+            tile = z[..., i_pos // ratio : (i_pos + i_len) // ratio, j_pos // ratio : (j_pos + j_len) // ratio]
+            row.append(decode_one(tile).float())
+            if tile.device.type == "cuda":
+                torch.cuda.empty_cache()
+        rows.append(row)
+    dtype = None
+    result_rows = []
+    for i, row in enumerate(rows):
+        result_row = []
+        for j, tile in enumerate(row):
+            if i > 0:
+                tile = _blend_video_tiles(rows[i - 1][j], tile, y_ov[i - 1], dim=-2)
+            if j > 0:
+                tile = _blend_video_tiles(row[j - 1], tile, x_ov[j - 1], dim=-1)
+            if i < len(rows) - 1:
+                tile = tile[..., : -y_ov[i], :]
+            if j < len(row) - 1:
+                tile = tile[..., :, : -x_ov[j]]
+            result_row.append(tile)
+        result_rows.append(torch.cat(result_row, dim=-1))
+    return torch.cat(result_rows, dim=-2)
 
 
 #: One packed sequence in, one tensor out. `channels_dim` is left unset so it is taken from the
@@ -97,7 +184,53 @@ class MiniMaxH3Plugin(DiffusionModelPlugin):
                 raise RuntimeError(f"the {name} stage survived being dropped")
             print(f"[pipeline] dropped the {name} stage", flush=True)
         self._ensure_mm_token_type_ids(pipeline)
+        self._install_tiled_video_decode(pipeline)
         return self.finalize_pipeline(pipeline, cfg, device=device, apply_patches=apply_patches)
+
+    @staticmethod
+    def _install_tiled_video_decode(pipeline: tp.Any, tile_px: int = 256, overlap_px: int = 64) -> None:
+        """Replace the video VAE's decode with the tiled, inference-mode version.
+
+        The diffusers H3 decoder attends over the full frame, which does not fit one card
+        at 1344x768, and every caller here decodes without gradients anyway. Wrapping the
+        instance keeps the ``decode(z, return_dict=...)`` contract, so the pipeline's own
+        decode stage and any hand-rolled caller both go through the tiles. A frame at or
+        under one tile decodes exactly as before, minus the autograd graph.
+        """
+        vae = getattr(pipeline, "vae", None)
+        original = getattr(vae, "decode", None)
+        if vae is None or original is None or getattr(vae, "_tiled_video_decode_installed", False):
+            return
+        from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import DecoderOutput
+
+        # 16 pixels per latent cell; the config does not name it, the architecture fixes it.
+        ratio = int(getattr(vae, "spatial_compression_ratio", 0) or 16)
+
+        def decode(z: torch.Tensor, return_dict: bool = True, **kwargs):
+            # The pipeline keeps parts of this VAE in float32 and bridges with autocast;
+            # decoding without it trips a bfloat16-input-float-bias conv. Mirror the
+            # bridge here so the wrapper works wherever the original worked.
+            dtype = next(vae.parameters()).dtype
+
+            def decode_one(tile: torch.Tensor) -> torch.Tensor:
+                with torch.autocast(tile.device.type, torch.float16, enabled=tile.device.type == "cuda"):
+                    return original(tile.to(dtype=dtype), return_dict=False, **kwargs)[0]
+
+            with torch.inference_mode():
+                sample = _tiled_video_decode(
+                    decode_one,
+                    z,
+                    ratio=ratio,
+                    tile_px=tile_px,
+                    overlap_px=overlap_px,
+                ).to(dtype)
+            if return_dict:
+                return DecoderOutput(sample=sample)
+            return (sample,)
+
+        vae.decode = decode
+        vae._tiled_video_decode_installed = True
+        print(f"[pipeline] video decode tiled at {tile_px}px with {overlap_px}px feather", flush=True)
 
     @staticmethod
     def _place_small_components(pipeline, names, device) -> None:
