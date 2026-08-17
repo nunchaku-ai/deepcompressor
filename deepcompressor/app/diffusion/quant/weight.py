@@ -23,7 +23,7 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
-from .lowrank import build_low_rank_branch_tasks, execute_low_rank_branch_tasks
+from .lowrank import apply_diffusion_branch_runtime, build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
 from .layer_visit import iter_layer_activations
 from .sample_sharding import gptq_task_parallel_enabled
@@ -807,15 +807,12 @@ def load_diffusion_weights_state_dict(
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
     assert isinstance(model, DiffusionModelStruct)
+    # Weights first, runtime second -- though the order no longer matters, which is the
+    # point: the branch hooks are attached without touching the weights, so nothing here
+    # depends on a later load overwriting a transient wrong state.
+    model.module.load_state_dict(state_dict)
     if config.enabled_wgts and config.wgts.enabled_low_rank:
         assert branch_state_dict is not None
-        for _, layer in tqdm(
-            model.get_named_layers(skip_pre_modules=True, skip_post_modules=True).items(),
-            desc="adding low-rank branches",
-            leave=False,
-            dynamic_ncols=True,
-        ):
-            calibrate_diffusion_block_low_rank_branch(layer=layer, config=config, branch_state_dict=branch_state_dict)
-    model.module.load_state_dict(state_dict)
+        apply_diffusion_branch_runtime(model, config, branch_state_dict)
     gc.collect()
     torch.cuda.empty_cache()

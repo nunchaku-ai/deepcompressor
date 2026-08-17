@@ -16,7 +16,9 @@ from deepcompressor.utils.distributed import DistributedRuntime, get_distributed
 
 from ..dist import execute_task_shards
 from ..nn.grouping import iter_projection_groups
-from ..nn.struct import DiffusionBlockStruct, DiffusionModuleStruct
+from tqdm import tqdm
+
+from ..nn.struct import DiffusionBlockStruct, DiffusionModelStruct, DiffusionModuleStruct
 from .config import DiffusionQuantConfig
 from .file_cache import make_file_cache_dir, remove_file_cache_dir
 from .lowrank_parallel import (
@@ -29,6 +31,7 @@ from .quantizer import DiffusionActivationQuantizer, DiffusionWeightQuantizer
 
 __all__ = [
     "LowRankBranchTask",
+    "apply_diffusion_branch_runtime",
     "apply_low_rank_branch_task",
     "build_low_rank_branch_tasks",
     "calibrate_low_rank_branch_task",
@@ -133,7 +136,16 @@ def apply_low_rank_branch_task(
     task: LowRankBranchTask,
     config: DiffusionQuantConfig,
     branch_state_dict: dict[str, dict[str, torch.Tensor]],
+    *,
+    subtract: bool = True,
 ) -> None:
+    """Attach a branch's hooks from its saved state.
+
+    With ``subtract`` the branch residual is removed from the module weight, which is what
+    calibration wants: the branch carries that part from now on. Without it only the hooks
+    are installed -- the weight is already the subtracted one, because it came from a saved
+    ``model.pt``.
+    """
     module = task.modules[0]
     shared_branch = LowRankBranch(
         in_features=module.weight.shape[1],
@@ -154,12 +166,42 @@ def apply_low_rank_branch_task(
             branch.b.to(dtype=module.weight.dtype, device=module.weight.device)
             branch.b.weight.copy_(shared_branch.b.weight[oc_idx : oc_idx + module.weight.shape[0]])
             oc_idx += module.weight.shape[0]
-            module.weight.data.sub_(branch.get_effective_weight().view(module.weight.data.shape))
+            if subtract:
+                module.weight.data.sub_(branch.get_effective_weight().view(module.weight.data.shape))
             branch.as_hook().register(module)
     else:
-        module.weight.data.sub_(shared_branch.get_effective_weight().view(module.weight.data.shape))
+        if subtract:
+            module.weight.data.sub_(shared_branch.get_effective_weight().view(module.weight.data.shape))
         shared_branch.as_hook().register(module)
     del shared_branch
+
+
+@torch.inference_mode()
+def apply_diffusion_branch_runtime(
+    model: nn.Module | DiffusionModelStruct,
+    config: DiffusionQuantConfig,
+    branch_state_dict: dict[str, dict[str, torch.Tensor]],
+) -> None:
+    """Attach every low-rank branch hook from a saved state, leaving weights untouched.
+
+    Half of the rebuild contract: a saved ``model.pt`` carries the weights with the branch
+    residuals already subtracted, so attaching with subtraction would remove them twice.
+    Rebuild = load the weight state dict + `apply_diffusion_smooth_runtime` +
+    `apply_diffusion_branch_runtime`, in any order.
+    """
+    if not isinstance(model, DiffusionModelStruct):
+        model = DiffusionModelStruct.construct(model)
+    assert isinstance(model, DiffusionModelStruct)
+    for _, layer in tqdm(
+        model.get_named_layers(skip_pre_modules=True, skip_post_modules=True).items(),
+        desc="adding low-rank branches",
+        leave=False,
+        dynamic_ncols=True,
+    ):
+        tasks = build_low_rank_branch_tasks(layer, config, {})
+        _assert_branches_are_covered(tasks, branch_state_dict, None)
+        for task in tasks:
+            apply_low_rank_branch_task(task, config, branch_state_dict, subtract=False)
 
 
 def _num_eval_samples(layer_cache: dict[str, IOTensorsCache] | None, tasks: list["LowRankBranchTask"]) -> int:

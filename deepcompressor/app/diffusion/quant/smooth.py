@@ -25,7 +25,7 @@ from .layer_visit import iter_layer_activations
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 
-__all__ = ["smooth_diffusion"]
+__all__ = ["apply_diffusion_smooth_runtime", "smooth_diffusion"]
 
 
 @dataclass
@@ -186,6 +186,62 @@ def smooth_diffusion_task(
     else:
         ActivationSmoother(scale, channels_dim=head.channels_dim).as_hook().register(modules)
     return smooth_cache
+
+
+def _apply_smooth_task_runtime(
+    task: SmoothTask,
+    config: DiffusionQuantConfig,
+    smooth_cache: dict[str, torch.Tensor],
+) -> None:
+    """Install one task's runtime state from a cached scale: the mirror of
+    `smooth_diffusion_task` with the weight math removed."""
+    groups = [group for group in task.groups if _needs_smoothing(config, group.key)]
+    if not groups:
+        return
+    head = groups[0]
+    cache_key = head.name
+    scale = smooth_cache.get(cache_key)
+    if scale is None:
+        raise KeyError(f"the smooth cache has no scale for {cache_key}")
+    scale = scale.to(device="cpu")
+    for group in task.groups:
+        smooth_cache[group.name] = scale
+        for module in group.modules:
+            module.in_smooth_cache_key = group.name
+    if task.absorbers:
+        for absorber in task.absorbers:
+            absorber.out_smooth_cache_key = cache_key
+    else:
+        modules = [module for group in groups for module in group.modules]
+        ActivationSmoother(scale, channels_dim=head.channels_dim).as_hook().register(modules)
+
+
+@torch.inference_mode()
+def apply_diffusion_smooth_runtime(
+    model: nn.Module | DiffusionModelStruct,
+    config: DiffusionQuantConfig,
+    smooth_cache: dict[str, torch.Tensor],
+) -> None:
+    """Install smoothing's runtime state from a saved cache, leaving weights untouched.
+
+    Smoothing folds W*s into the weights and installs the x/s half as hooks and
+    attributes; only the weights reach the state dict. Rebuilding a saved model used to
+    re-run the full application and rely on a later `load_state_dict` to overwrite the
+    re-folded weights -- ordering magic that produced pure noise when violated. This is
+    the other half on its own: rebuild = load the weight state dict +
+    `apply_diffusion_smooth_runtime` + `apply_diffusion_branch_runtime`, in any order.
+    """
+    if config.smooth.enabled_attn:
+        raise NotImplementedError("Smoothing the attention scores is not implemented yet")
+    if not isinstance(model, DiffusionModelStruct):
+        model = DiffusionModelStruct.construct(model)
+    assert isinstance(model, DiffusionModelStruct)
+    assert smooth_cache, "an empty smooth cache cannot be applied"
+    if config.smooth.enabled_proj:
+        assert smooth_cache.get("proj.fuse_when_possible", True) == config.smooth.proj.fuse_when_possible
+    for layer in model.block_structs:
+        for task in plan_diffusion_smoothing(layer, config):
+            _apply_smooth_task_runtime(task, config, smooth_cache)
 
 
 @torch.inference_mode()

@@ -18,6 +18,7 @@ from deepcompressor.app.diffusion.config import (
 from deepcompressor.app.diffusion.dist import DistributedPtqContext, atomic_torch_save
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
 from deepcompressor.app.diffusion.quant import (
+    apply_diffusion_smooth_runtime,
     load_diffusion_weights_state_dict,
     quantize_diffusion_activations,
     quantize_diffusion_weights,
@@ -180,7 +181,14 @@ def ptq(  # noqa: C901
         if load_from:
             logger.info(f"- Loading smooth scales from {load_from}")
             smooth_cache = torch.load(load_from, map_location=load_device)
-            smooth_diffusion(model, config, smooth_cache=smooth_cache)
+            if load_model:
+                # The checkpoint's weights are already smoothed; only the runtime half --
+                # hooks and cache-key attributes -- is missing. Folding here would have to
+                # be corrected by the later state-dict load, which is exactly the ordering
+                # dependence the runtime application exists to remove.
+                apply_diffusion_smooth_runtime(model, config, smooth_cache)
+            else:
+                smooth_diffusion(model, config, smooth_cache=smooth_cache)
         else:
             logger.info("- Generating smooth scales")
             smooth_num_samples = getattr(config.calib, "smooth_num_samples", -1)
