@@ -12,6 +12,7 @@ import os
 import shutil
 import typing as tp
 
+import torch
 import torch.nn as nn
 
 from deepcompressor.app.diffusion.dist import assert_same_dataset_fingerprint
@@ -31,7 +32,7 @@ from .file_cache import (
 from .sample_sharding import _assert_same_layer_kwargs, _collectives_ready, sample_sharding_enabled
 from .store_setup import _commit_layer, build_weight_store
 
-__all__ = ["build_layer_residency", "iter_layer_activations"]
+__all__ = ["build_apply_residency", "build_layer_residency", "iter_layer_activations"]
 
 _LayerYield = tuple[
     str,
@@ -57,6 +58,22 @@ def build_layer_residency(config: DiffusionQuantConfig, dist: DistributedRuntime
     """
     dist = dist or get_distributed_runtime(initialize=False)
     return ModuleResidency(dist.device, enabled=bool(config.calib.offload_layers))
+
+
+def build_apply_residency(config: DiffusionQuantConfig) -> ModuleResidency:
+    """The residency a cache-replay (apply) loop runs under.
+
+    Historically the apply loops ran wherever the blocks lived -- the host, under
+    offloading -- while the search loops hold each block on the device. bf16 arithmetic is
+    not device-invariant, so the same cached scales applied on a different device give
+    ulp-different weights, which GPTQ then amplifies into the deterministic cold/warm
+    divergence. With ``quant.calib.apply_on_device`` set, an apply loop holds each block on
+    the device exactly as the search loop does, and a cache-warm run converges bitwise to
+    the cache-cold run that wrote the cache.
+    """
+    if getattr(getattr(config, "calib", None), "apply_on_device", False):
+        return build_layer_residency(config, None)
+    return ModuleResidency(torch.device("cpu"), enabled=False)
 
 
 def iter_layer_activations(

@@ -21,7 +21,7 @@ from ..nn.struct import (
     DiffusionModuleStruct,
 )
 from .config import DiffusionQuantConfig
-from .layer_visit import iter_layer_activations
+from .layer_visit import build_apply_residency, iter_layer_activations
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
 
@@ -361,8 +361,10 @@ def smooth_diffusion(
                         name, {key: value for key, value in smooth_cache.items() if key not in known}
                     )
     else:
+        residency = build_apply_residency(config)
         for layer in model.block_structs:
-            smooth_diffusion_layer(layer=layer, config=config, smooth_cache=smooth_cache)
+            with residency.held(layer.module):
+                smooth_diffusion_layer(layer=layer, config=config, smooth_cache=smooth_cache)
     if config.smooth.enabled_proj:
         smooth_cache.setdefault("proj.fuse_when_possible", config.smooth.proj.fuse_when_possible)
     return smooth_cache

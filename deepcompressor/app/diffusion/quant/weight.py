@@ -25,7 +25,7 @@ from ..nn.struct import (
 from .config import DiffusionQuantConfig
 from .lowrank import apply_diffusion_branch_runtime, build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
-from .layer_visit import iter_layer_activations
+from .layer_visit import build_apply_residency, iter_layer_activations
 from .sample_sharding import gptq_task_parallel_enabled
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn
@@ -545,15 +545,17 @@ def calibrate_diffusion_low_rank_branches(
     tools.logging.Formatter.indent_inc()
     with tools.logging.redirect_tqdm():
         if branch_state_dict:
+            residency = build_apply_residency(config)
             for _, layer in tqdm(
                 model.get_named_layers(skip_pre_modules=True, skip_post_modules=True).items(),
                 desc="adding low-rank branches",
                 leave=False,
                 dynamic_ncols=True,
             ):
-                calibrate_diffusion_block_low_rank_branch(
-                    layer=layer, config=config, branch_state_dict=branch_state_dict
-                )
+                with residency.held(layer.module):
+                    calibrate_diffusion_block_low_rank_branch(
+                        layer=layer, config=config, branch_state_dict=branch_state_dict
+                    )
         else:
             if checkpoint is not None and checkpoint.completed:
                 logger.info("- Resuming after %d block(s) already calibrated", len(checkpoint.completed))
