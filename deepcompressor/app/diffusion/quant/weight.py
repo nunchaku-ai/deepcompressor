@@ -28,7 +28,7 @@ from .quantizer import DiffusionWeightQuantizer
 from .layer_visit import build_apply_residency, iter_layer_activations
 from .sample_sharding import gptq_task_parallel_enabled
 from .stage_checkpoint import StageCheckpoint
-from .utils import get_needs_inputs_fn
+from .utils import get_needs_inputs_fn, num_visited_layers
 
 __all__ = ["quantize_diffusion_weights", "load_diffusion_weights_state_dict"]
 
@@ -203,31 +203,6 @@ def _collect_scale_state_dict(
     return scale_state_dict
 
 
-def _gather_row_shards(task: ProjectionGroup, local: torch.Tensor, dist: DistributedRuntime) -> torch.Tensor:
-    """Put a weight back together from the row shares the ranks each quantized.
-
-    Broadcast rather than an all-gather because that is the primitive at hand, and the traffic is
-    the same: every rank sends its own piece once. The shapes are exchanged first because an
-    uneven split gives the earlier ranks one more row group than the later ones, and a receiver
-    has to allocate before it can receive.
-    """
-    local = local.contiguous()
-    shapes = dist.all_gather_object(tuple(local.shape))
-    pieces = []
-    for rank, shape in enumerate(shapes):
-        piece = local if rank == dist.rank else torch.empty(shape, dtype=local.dtype, device=local.device)
-        dist.broadcast_tensor_(piece, src=rank)
-        pieces.append(piece)
-    gathered = torch.cat(pieces, dim=0)
-    weight = task.module.weight
-    if gathered.shape != weight.shape or gathered.dtype != weight.dtype:
-        raise RuntimeError(
-            f"Row shards of {task.name} rebuilt a {tuple(gathered.shape)} {gathered.dtype} weight, "
-            f"but the module holds {tuple(weight.shape)} {weight.dtype}."
-        )
-    return gathered
-
-
 def _quantize_block_weights_across_ranks(
     name: str,
     tasks: list[ProjectionGroup],
@@ -263,51 +238,17 @@ def _quantize_block_weights_across_ranks(
     collect_scales = any(wants_scales for _, wants_scales in peers)
 
     costs = [task.module.weight.numel() for task in tasks]
-    # A module larger than a rank's fair share is the block's floor: handing it to one rank leaves
-    # the others waiting however many there are. Those get split by output rows across every rank
-    # instead, and the rest are packed as before.
-    # Splitting a module by output rows is sound inside the GPTQ kernel and wrong one layer up:
-    # the quantizer applies the weight's full-size scale to whatever the kernel hands back, so a
-    # slice returns and is multiplied by a scale for the whole matrix. The slice has to be taken
-    # where the scale is sliced with it, which is above the quantizer rather than inside it. The
-    # kernel keeps the capability -- it is correct and tested on its own -- and nothing asks for
-    # it until the layer above can ask correctly. Modules are packed whole meanwhile, bounded by
-    # the largest of them, which is the bound this was meant to remove.
-    split_indexes: list[int] = []
-    packed_indexes = [index for index in range(len(tasks)) if index not in set(split_indexes)]
-    if split_indexes:
-        logger = tools.logging.getLogger(f"{__name__}.WeightQuant")
-        logger.debug(
-            "- splitting %d module(s) of %s by output rows across %d ranks; packing the other %d",
-            len(split_indexes),
-            name,
-            dist.world_size,
-            len(packed_indexes),
-        )
-
-    owners = greedy_task_assignments([costs[index] for index in packed_indexes], dist.world_size)
-    owner_by_index = {
-        packed_indexes[position]: assignment.rank
-        for assignment in owners
-        for position in assignment.indexes
-    }
+    # Modules are packed whole, bounded by the largest of them. Splitting a module by output
+    # rows would be sound inside the GPTQ kernel -- which keeps its row_shard capability,
+    # correct and tested on its own -- and wrong one layer up: the quantizer applies the
+    # weight's full-size scale to whatever the kernel hands back, so the slice has to be
+    # taken where the scale is sliced with it, above the quantizer, before an orchestrator
+    # can hand out shares.
+    owners = greedy_task_assignments(costs, dist.world_size)
+    owner_by_index = {index: assignment.rank for assignment in owners for index in assignment.indexes}
     local_results = {
-        packed_indexes[position]: _quantize_key_module_weight(
-            tasks[packed_indexes[position]], config, quantizer_state_dict, layer_cache, collect_scales
-        )
-        for position in owners[dist.rank].indexes
-    }
-    # Every rank takes a share of each split module, so these are computed by all of them.
-    row_shards = {
-        index: _quantize_key_module_weight(
-            tasks[index],
-            config,
-            quantizer_state_dict,
-            layer_cache,
-            collect_scales,
-            row_shard=(dist.rank, dist.world_size),
-        )
-        for index in split_indexes
+        index: _quantize_key_module_weight(tasks[index], config, quantizer_state_dict, layer_cache, collect_scales)
+        for index in owners[dist.rank].indexes
     }
     gc.collect()
     torch.cuda.empty_cache()
@@ -315,14 +256,6 @@ def _quantize_block_weights_across_ranks(
     local_scales: dict[str, torch.Tensor | float | None] = {}
     for index, task in enumerate(tasks):
         module = task.module
-        if index in row_shards:
-            result = row_shards.pop(index)
-            qweight = _gather_row_shards(task, result.data, dist)
-            if collect_scales:
-                local_scales.update(_collect_scale_state_dict(f"{task.name}.weight", config, result))
-            del result
-            _apply_quantized_weight(task, config, qweight)
-            continue
         result = local_results.pop(index, None)
         if result is None:
             qweight = torch.empty_like(module.weight.data, memory_format=torch.contiguous_format)
@@ -640,7 +573,7 @@ def calibrate_diffusion_weight_quantizers(
             iterable,
             desc="calibrating weight quantizers",
             leave=False,
-            total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
+            total=num_visited_layers(model, skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules),
             dynamic_ncols=True,
         ):
             if checkpoint is not None and checkpoint.has(name):
@@ -767,7 +700,7 @@ def apply_diffusion_weight_quantization(
         iterable,
         desc="quantizing weights",
         leave=False,
-        total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
+        total=num_visited_layers(model, skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules),
         dynamic_ncols=True,
     ):
         if checkpoint is not None and checkpoint.has(name):

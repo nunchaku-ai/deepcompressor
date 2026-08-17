@@ -188,6 +188,18 @@ def smooth_diffusion_task(
     return smooth_cache
 
 
+def _check_fuse_setting(config: DiffusionQuantConfig, smooth_cache: dict[str, torch.Tensor]) -> None:
+    """Refuse a smooth cache written under a different fuse setting -- as an error, not an
+    assert, because a cache mismatch is an input problem and must not vanish under -O."""
+    cached = smooth_cache.get("proj.fuse_when_possible", True)
+    if cached != config.smooth.proj.fuse_when_possible:
+        raise ValueError(
+            f"the smooth cache was written with proj.fuse_when_possible={cached}, but this run "
+            f"sets {config.smooth.proj.fuse_when_possible}; the scales are not interchangeable. "
+            "Recalibrate, or match the setting."
+        )
+
+
 def _apply_smooth_task_runtime(
     task: SmoothTask,
     config: DiffusionQuantConfig,
@@ -238,7 +250,7 @@ def apply_diffusion_smooth_runtime(
     assert isinstance(model, DiffusionModelStruct)
     assert smooth_cache, "an empty smooth cache cannot be applied"
     if config.smooth.enabled_proj:
-        assert smooth_cache.get("proj.fuse_when_possible", True) == config.smooth.proj.fuse_when_possible
+        _check_fuse_setting(config, smooth_cache)
     for layer in model.block_structs:
         for task in plan_diffusion_smoothing(layer, config):
             _apply_smooth_task_runtime(task, config, smooth_cache)
@@ -319,7 +331,7 @@ def smooth_diffusion(
             # refuses, and over the whole configuration rather than this one flag.
             smooth_cache.setdefault("proj.fuse_when_possible", config.smooth.proj.fuse_when_possible)
     if config.smooth.enabled_proj and smooth_cache:
-        assert smooth_cache.get("proj.fuse_when_possible", True) == config.smooth.proj.fuse_when_possible
+        _check_fuse_setting(config, smooth_cache)
     if not smooth_cache:
         if checkpoint is not None and checkpoint.completed:
             tools.logging.getLogger(__name__).info(

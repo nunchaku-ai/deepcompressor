@@ -22,7 +22,7 @@ from .config import DiffusionQuantConfig
 from .memory import get_orig_weight, release_layer_orig_weights
 from .quantizer import DiffusionActivationQuantizer
 from .layer_visit import iter_layer_activations
-from .utils import get_needs_inputs_fn, get_needs_outputs_fn
+from .utils import get_needs_inputs_fn, num_visited_layers
 
 __all__ = ["quantize_diffusion_activations"]
 
@@ -161,14 +161,15 @@ def quantize_diffusion_activations(
                     model,
                     config,
                     needs_inputs_fn=get_needs_inputs_fn(model, config=config),
-                    needs_outputs_fn=get_needs_outputs_fn(model, config=config),
+                    # No module output is cached for diffusion models; the output quantizers
+                    # calibrate from the inputs of the modules that read them.
                     skip_pre_modules=skip_pre_modules,
                     skip_post_modules=skip_post_modules,
                     cache_prefix="acts",
                 ),
                 desc="quantizing activations",
                 leave=False,
-                total=model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3,
+                total=num_visited_layers(model, skip_pre_modules=skip_pre_modules, skip_post_modules=skip_post_modules),
                 dynamic_ncols=True,
             ):
                 block_quantizers = quantize_diffusion_block_activations(

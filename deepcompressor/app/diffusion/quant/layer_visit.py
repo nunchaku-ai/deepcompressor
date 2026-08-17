@@ -125,6 +125,11 @@ def iter_layer_activations(
     residency = build_layer_residency(config, dist)
     shard_samples = sample_sharding_enabled(config, dist)
     store = None if replay_after_yield else build_weight_store(config)
+    if replay_after_yield and getattr(config.calib, "weight_store_checkpoint", ""):
+        logger.warning(
+            "- A weight store is configured but this pass replays layers after visiting them; "
+            "replayed mutations cannot be committed to the overlay, so the store is not used here"
+        )
     commit_dist = dist if _collectives_ready(dist) else None
     if not shard_samples:
         for layer_name, (layer, layer_cache, layer_kwargs) in calib_loader.iter_layer_activations(

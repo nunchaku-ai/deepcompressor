@@ -7,7 +7,19 @@ from ..nn.grouping import iter_projection_groups, unite_shared_inputs
 from ..nn.struct import DiffusionModelStruct, wrap_joint_attn  # noqa: F401  re-export
 from .config import DiffusionQuantConfig
 
-__all__ = ["get_needs_inputs_fn", "get_needs_outputs_fn", "wrap_joint_attn"]
+__all__ = ["get_needs_inputs_fn", "num_visited_layers", "wrap_joint_attn"]
+
+
+def num_visited_layers(
+    model: DiffusionModelStruct, *, skip_pre_modules: bool, skip_post_modules: bool
+) -> int:
+    """How many layers a calibration pass visits.
+
+    The blocks, plus one post-module struct and three pre-module structs when those are not
+    skipped -- the same layers `get_named_layers` yields, which offers no cheap count of its
+    own. Progress bars want the number before the iteration starts.
+    """
+    return model.num_blocks + int(not skip_post_modules) + int(not skip_pre_modules) * 3
 
 
 def get_needs_inputs_fn(
@@ -43,30 +55,6 @@ def get_needs_inputs_fn(
         return name in needs_inputs_names
 
     return needs_inputs
-
-
-def get_needs_outputs_fn(
-    model: DiffusionModelStruct, config: DiffusionQuantConfig
-) -> tp.Callable[[str, nn.Module], bool]:
-    """Get function that checks whether the module needs to cache outputs.
-
-    Args:
-        model (`DiffusionModelStruct`):
-            The diffused model.
-        config (`DiffusionQuantConfig`):
-            The quantization configuration.
-
-    Returns:
-        `Callable[[str, nn.Module], bool]`:
-            The function that checks whether the module needs to cache outputs.
-    """
-
-    # TODO: Implement the function that checks whether the module needs to cache outputs.
-
-    def needs_outputs(name: str, module: nn.Module) -> bool:
-        return False
-
-    return needs_outputs
 
 
 def report_unkeyed_modules(model, logger=None) -> list[tuple[str, int]]:
