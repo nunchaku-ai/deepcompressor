@@ -87,7 +87,7 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
     smooth_num_samples: int = -1
     sample_sharding: bool = False
     offload_layers: bool = False
-    apply_on_device: bool = False
+    apply_on_device: bool = True
     element_batch_size: int = -1
     element_size: int = -1
     sample_size: int = -1
