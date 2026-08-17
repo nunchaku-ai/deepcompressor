@@ -155,7 +155,12 @@ def iter_layer_activations(
     local_device = dist.device
     assert_same_dataset_fingerprint(calib_loader.dataset, dist)
     file_cache_dir = make_file_cache_dir(
-        dist, env_var=f"DEEPCOMPRESSOR_{cache_prefix.upper()}_FILE_CACHE_DIR", prefix=f"{cache_prefix}-"
+        dist,
+        # A stage name may contain a hyphen ("wgts-range"), which no shell can export in a
+        # variable name, so the override would be unreachable for exactly the stage that
+        # spills the most.
+        env_var=f"DEEPCOMPRESSOR_{cache_prefix.upper().replace('-', '_')}_FILE_CACHE_DIR",
+        prefix=f"{cache_prefix}-",
     )
     logger.info(
         "- Sharding %d calibration samples over %d ranks, spilling activations to %s",

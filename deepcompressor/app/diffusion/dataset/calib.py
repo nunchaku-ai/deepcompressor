@@ -58,7 +58,13 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
         path (`str`):
             Path to the dataset directory.
         num_workers (`int`):
-            Number of workers for data loading.
+            Number of DataLoader worker processes. Zero by default, which is not the usual
+            tradeoff: a worker is forked, so it inherits the rank's weights copy-on-write, and
+            every calibration pass that folds a scale or subtracts a branch residual writes to
+            those pages -- privatizing them in each worker, once per rank. The bill is the
+            model size times workers times ranks, and it is paid in host memory that the run
+            needs for activations. What is given up is small in exchange: calibration samples
+            are cached tensors read from disk, not decoded images.
         offload_layers (`bool`):
             Whether to keep the model on the host and bring one layer at a time to the device.
             Calibration replays a block on what the block before it produced and quantizes it
@@ -77,7 +83,7 @@ class DiffusionCalibCacheLoaderConfig(BaseDataLoaderConfig):
     """
 
     path: str
-    num_workers: int = 8
+    num_workers: int = 0
     weight_store_checkpoint: str = ""
     weight_store_scratch: str = ""
     # Off by default: the controlled A/B on boogu measured no drift improvement from replaying

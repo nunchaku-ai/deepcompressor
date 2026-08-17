@@ -190,7 +190,8 @@ wandb/
 
 # OpenSpec / Claude
 openspec/
-AGENTS.md
+# AGENTS.md is tracked on purpose: it is the entry point an agent reads when it lands in this
+# repository, which makes it project documentation rather than a personal scratch file.
 CLAUDE.md
 # Personal Claude Code settings, but not the skills: those are project knowledge. Git cannot
 # re-include a path underneath an excluded directory, so the contents are excluded rather than

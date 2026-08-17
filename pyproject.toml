@@ -46,6 +46,16 @@ ftfy = ">= 6.2.0"
 cd-fvd = ">= 0.1.1"
 clip = ">= 0.2.0"
 
+[tool.poetry.group.graph]
+optional = true
+
+[tool.poetry.group.graph.dependencies]
+# Only the graph exporter and its viewer need these: deepcompressor.graph.export writes
+# .onnx graph descriptions, and tools/graph_viewer serves them through Netron. A run that
+# only quantizes never imports either.
+onnx = ">= 1.16.0"
+netron = ">= 7.0.0"
+
 [tool.poetry.group.dev.dependencies]
 matplotlib = ">= 3.8.4"
 ipython = ">= 8.0.0"

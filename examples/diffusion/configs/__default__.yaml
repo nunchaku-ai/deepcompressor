@@ -33,7 +33,7 @@ quant:
     data: qdiff
     path: datasets/{dtype}/{model}/{protocol}/{data}/s128
     num_samples: 128
-    num_workers: 8
+    num_workers: 0
   wgts:
     dtype: null
     zero_point: null

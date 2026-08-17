@@ -105,14 +105,17 @@ class WeightStore:
             Directory for the per-stage overlays. Created on first writeback.
         stages (`Sequence[str]`):
             Stage names in the order they run. A later stage's file for a tensor shadows
-            an earlier stage's, which shadows the checkpoint.
+            an earlier stage's, which shadows the checkpoint. Required rather than defaulted:
+            the names have to match the passes that write them, which the store cannot know,
+            and a default that silently disagreed would send every writeback to an overlay
+            no later stage reads.
     """
 
     def __init__(
         self,
         checkpoint_files: tp.Sequence[str],
         scratch_dir: str,
-        stages: tp.Sequence[str] = ("smooth", "branch", "wgts", "gptq"),
+        stages: tp.Sequence[str],
     ) -> None:
         self.checkpoint_files = [os.path.abspath(path) for path in checkpoint_files]
         self.scratch_dir = os.path.abspath(scratch_dir)

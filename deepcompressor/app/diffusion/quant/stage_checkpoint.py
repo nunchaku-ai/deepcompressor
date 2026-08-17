@@ -86,7 +86,7 @@ class StageCheckpoint:
             raise RuntimeError(
                 f"the checkpoint in {self.dirpath} was written for a different configuration "
                 f"({recorded!r}, this run is {self.fingerprint!r}). Resuming would mix results "
-                "from two quantizations. Point --resume-dir somewhere else, or delete it."
+                "from two quantizations. Point --resume somewhere else, or delete it."
             )
         return list(manifest.get("completed", []))
 
