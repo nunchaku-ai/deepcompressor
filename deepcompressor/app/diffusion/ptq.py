@@ -37,6 +37,8 @@ from deepcompressor.app.diffusion.pipeline_setup import prepare_denoiser
 from deepcompressor.app.diffusion.pipeline_setup import prune_configured_graph_transform_sources  # noqa: F401
 from deepcompressor.app.diffusion.pipeline_setup import release_unused_pipeline_components
 from deepcompressor.app.diffusion.selectors import expand_selector_args
+from deepcompressor.app.diffusion.stage_io import StageArtifact
+from deepcompressor.app.diffusion.stage_io import _link_cache_file  # noqa: F401  re-export
 from deepcompressor.app.diffusion.text_encoder import quantize_text_encoders
 from deepcompressor.nn.residency import iter_hook_owned_modules
 
@@ -46,20 +48,6 @@ __all__ = [
     "prune_configured_graph_transform_sources",
     "ptq",
 ]
-
-
-def _link_cache_file(source: str, destination: str, destination_dir: str) -> None:
-    """Create a relative cache symlink, accepting an existing link to the same file."""
-    target = os.path.relpath(source, destination_dir)
-    try:
-        os.symlink(target, destination)
-    except FileExistsError:
-        try:
-            same_file = os.path.samefile(source, destination)
-        except OSError:
-            same_file = False
-        if not same_file:
-            raise
 
 
 def build_stage_checkpoints(
@@ -203,6 +191,19 @@ def ptq(  # noqa: C901
     else:
         save_model = False
 
+    def _artifact(noun: str, stage: str, publish_noun: str = "") -> StageArtifact:
+        return StageArtifact(
+            noun=noun,
+            load_path=getattr(load_path, stage) if load_path else "",
+            cache_path=getattr(cache.path, stage) if cache and cache.path else "",
+            cache_dirpath=getattr(cache.dirpath, stage) if cache and cache.dirpath else "",
+            save_path=getattr(save_path, stage) if save_path else "",
+            save_dirpath=save_dirpath,
+            copy_on_save=copy_on_save,
+            cache_read_only=cache_read_only,
+            publish_noun=publish_noun,
+        )
+
     if quant and config.enabled_rotation:
         logger.info("* Rotating model for quantization")
         tools.logging.Formatter.indent_inc()
@@ -215,11 +216,8 @@ def ptq(  # noqa: C901
     if quant and config.enabled_smooth:
         logger.info("* Smoothing model for quantization")
         tools.logging.Formatter.indent_inc()
-        load_from = ""
-        if load_path and dist.path_exists(load_path.smooth):
-            load_from = load_path.smooth
-        elif cache and cache.path.smooth and dist.path_exists(cache.path.smooth):
-            load_from = cache.path.smooth
+        smooth_artifact = _artifact("smooth scales", "smooth")
+        load_from = smooth_artifact.resolve(dist)
         if load_from:
             logger.info(f"- Loading smooth scales from {load_from}")
             smooth_cache = torch.load(load_from, map_location=load_device)
@@ -235,18 +233,8 @@ def ptq(  # noqa: C901
                 smooth_cache = smooth_diffusion(model, config, checkpoint=stage_checkpoints.get("smooth"))
             finally:
                 config.calib.num_samples = orig_num_samples
-            if cache and not cache_read_only and cache.path.smooth:
-                logger.info(f"- Saving smooth scales to {cache.path.smooth}")
-                os.makedirs(cache.dirpath.smooth, exist_ok=True)
-                atomic_torch_save(smooth_cache, cache.path.smooth)
-                load_from = cache.path.smooth
-        if save_path:
-            if not copy_on_save and load_from:
-                logger.info(f"- Linking smooth scales to {save_path.smooth}")
-                _link_cache_file(load_from, save_path.smooth, save_dirpath)
-            else:
-                logger.info(f"- Saving smooth scales to {save_path.smooth}")
-                atomic_torch_save(smooth_cache, save_path.smooth)
+            load_from = smooth_artifact.store(smooth_cache) or load_from
+        smooth_artifact.publish(smooth_cache, load_from)
         del smooth_cache
         tools.logging.Formatter.indent_dec()
         gc.collect()
@@ -283,19 +271,15 @@ def ptq(  # noqa: C901
     elif quant_wgts:
         logger.info("* Quantizing weights")
         tools.logging.Formatter.indent_inc()
-        quantizer_state_dict, quantizer_load_from = None, ""
-        if load_path and dist.path_exists(load_path.wgts):
-            quantizer_load_from = load_path.wgts
-        elif cache and cache.path.wgts and dist.path_exists(cache.path.wgts):
-            quantizer_load_from = cache.path.wgts
+        wgts_artifact = _artifact("weight settings", "wgts")
+        branch_artifact = _artifact("branch settings", "branch")
+        quantizer_state_dict = None
+        quantizer_load_from = wgts_artifact.resolve(dist)
         if quantizer_load_from:
             logger.info(f"- Loading weight settings from {quantizer_load_from}")
             quantizer_state_dict = torch.load(quantizer_load_from, map_location=load_device)
-        branch_state_dict, branch_load_from = None, ""
-        if load_path and dist.path_exists(load_path.branch):
-            branch_load_from = load_path.branch
-        elif cache and cache.path.branch and dist.path_exists(cache.path.branch):
-            branch_load_from = cache.path.branch
+        branch_state_dict = None
+        branch_load_from = branch_artifact.resolve(dist)
         if branch_load_from:
             logger.info(f"- Loading branch settings from {branch_load_from}")
             branch_state_dict = torch.load(branch_load_from, map_location=load_device)
@@ -314,29 +298,12 @@ def ptq(  # noqa: C901
             dist=dist.runtime,
             checkpoints=stage_checkpoints,
         )
-        if not branch_only and not quantizer_load_from and cache and not cache_read_only and cache.dirpath.wgts:
-            logger.info(f"- Saving weight settings to {cache.path.wgts}")
-            os.makedirs(cache.dirpath.wgts, exist_ok=True)
-            atomic_torch_save(quantizer_state_dict, cache.path.wgts)
-            quantizer_load_from = cache.path.wgts
-        if not branch_load_from and cache and not cache_read_only and cache.dirpath.branch:
-            logger.info(f"- Saving branch settings to {cache.path.branch}")
-            os.makedirs(cache.dirpath.branch, exist_ok=True)
-            atomic_torch_save(branch_state_dict, cache.path.branch)
-            branch_load_from = cache.path.branch
-        if save_path:
-            if not copy_on_save and quantizer_load_from:
-                logger.info(f"- Linking weight settings to {save_path.wgts}")
-                _link_cache_file(quantizer_load_from, save_path.wgts, save_dirpath)
-            else:
-                logger.info(f"- Saving weight settings to {save_path.wgts}")
-                atomic_torch_save(quantizer_state_dict, save_path.wgts)
-            if not copy_on_save and branch_load_from:
-                logger.info(f"- Linking branch settings to {save_path.branch}")
-                _link_cache_file(branch_load_from, save_path.branch, save_dirpath)
-            else:
-                logger.info(f"- Saving branch settings to {save_path.branch}")
-                atomic_torch_save(branch_state_dict, save_path.branch)
+        if not branch_only and not quantizer_load_from:
+            quantizer_load_from = wgts_artifact.store(quantizer_state_dict) or quantizer_load_from
+        if not branch_load_from:
+            branch_load_from = branch_artifact.store(branch_state_dict) or branch_load_from
+        wgts_artifact.publish(quantizer_state_dict, quantizer_load_from)
+        branch_artifact.publish(branch_state_dict, branch_load_from)
         if save_model:
             logger.info(f"- Saving model to {save_dirpath}")
             atomic_torch_save(scale_state_dict, os.path.join(save_dirpath, "scale.pt"))
@@ -349,11 +316,8 @@ def ptq(  # noqa: C901
         logger.info("  * Quantizing activations")
         tools.logging.Formatter.indent_inc()
         if config.needs_acts_quantizer_cache:
-            load_from = ""
-            if load_path and dist.path_exists(load_path.acts):
-                load_from = load_path.acts
-            elif cache and cache.path.acts and dist.path_exists(cache.path.acts):
-                load_from = cache.path.acts
+            acts_artifact = _artifact("activation settings", "acts", publish_noun="activation quantizer settings")
+            load_from = acts_artifact.resolve(dist)
             if load_from:
                 logger.info(f"- Loading activation settings from {load_from}")
                 quantizer_state_dict = torch.load(load_from, map_location=load_device)
@@ -363,18 +327,10 @@ def ptq(  # noqa: C901
             else:
                 logger.info("- Generating activation settings")
                 quantizer_state_dict = quantize_diffusion_activations(model, config, orig_state_dict=orig_state_dict)
-                if cache and not cache_read_only and cache.dirpath.acts and quantizer_state_dict is not None:
-                    logger.info(f"- Saving activation settings to {cache.path.acts}")
-                    os.makedirs(cache.dirpath.acts, exist_ok=True)
-                    atomic_torch_save(quantizer_state_dict, cache.path.acts)
+                if quantizer_state_dict is not None:
+                    acts_artifact.store(quantizer_state_dict)
                 load_from = cache.path.acts
-            if save_dirpath:
-                if not copy_on_save and load_from:
-                    logger.info(f"- Linking activation quantizer settings to {save_path.acts}")
-                    _link_cache_file(load_from, save_path.acts, save_dirpath)
-                else:
-                    logger.info(f"- Saving activation quantizer settings to {save_path.acts}")
-                    atomic_torch_save(quantizer_state_dict, save_path.acts)
+            acts_artifact.publish(quantizer_state_dict, load_from)
             del quantizer_state_dict
         else:
             logger.info("- No need to generate/load activation quantizer settings")
