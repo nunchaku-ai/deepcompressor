@@ -25,7 +25,6 @@ from deepcompressor.app.diffusion.quant import (
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
-from deepcompressor.app.diffusion.quant.stage_checkpoint import StageCheckpoint
 from deepcompressor.app.diffusion.quant.utils import report_unkeyed_modules
 from deepcompressor.app.diffusion.pipeline_setup import PreparedDenoiser  # noqa: F401  re-export
 from deepcompressor.app.diffusion.pipeline_setup import _build_device  # noqa: F401  re-export
@@ -37,7 +36,7 @@ from deepcompressor.app.diffusion.pipeline_setup import prepare_denoiser
 from deepcompressor.app.diffusion.pipeline_setup import prune_configured_graph_transform_sources  # noqa: F401
 from deepcompressor.app.diffusion.pipeline_setup import release_unused_pipeline_components
 from deepcompressor.app.diffusion.selectors import expand_selector_args
-from deepcompressor.app.diffusion.stage_io import StageArtifact
+from deepcompressor.app.diffusion.stage_io import StageStore, build_stage_checkpoints
 from deepcompressor.app.diffusion.stage_io import _link_cache_file  # noqa: F401  re-export
 from deepcompressor.app.diffusion.text_encoder import quantize_text_encoders
 from deepcompressor.nn.residency import iter_hook_owned_modules
@@ -48,43 +47,6 @@ __all__ = [
     "prune_configured_graph_transform_sources",
     "ptq",
 ]
-
-
-def build_stage_checkpoints(
-    resume_dirpath: str,
-    config: DiffusionQuantConfig,
-    dist: DistributedPtqContext,
-) -> dict[str, StageCheckpoint]:
-    """One checkpoint per calibration pass, all under one directory.
-
-    The fingerprint is the cache key the configuration already computes for its stages, which is
-    exactly the question a resumed run needs answered: were the finished blocks produced by this
-    quantization, or a different one. Reusing it means the two cannot drift apart.
-
-    Args:
-        resume_dirpath (`str`):
-            Where to keep them. Empty disables the whole mechanism.
-        config (`DiffusionQuantConfig`):
-            The quantization configuration, read for its fingerprint.
-        dist (`DistributedPtqContext`):
-            Which rank this is; only the main one writes.
-
-    Returns:
-        `dict[str, StageCheckpoint]`:
-            Keyed by pass name -- ``smooth``, ``lowrank``, ``wgts-range``, ``gptq``.
-    """
-    if not resume_dirpath:
-        return {}
-    fingerprint = "|".join(config.generate_dirnames()) if hasattr(config, "generate_dirnames") else repr(config)
-    return {
-        stage: StageCheckpoint(
-            os.path.join(resume_dirpath, stage),
-            fingerprint,
-            enabled=True,
-            is_main_process=dist.is_main_process,
-        )
-        for stage in ("smooth", "lowrank", "wgts-range", "gptq")
-    }
 
 
 def ptq(  # noqa: C901
@@ -191,18 +153,15 @@ def ptq(  # noqa: C901
     else:
         save_model = False
 
-    def _artifact(noun: str, stage: str, publish_noun: str = "") -> StageArtifact:
-        return StageArtifact(
-            noun=noun,
-            load_path=getattr(load_path, stage) if load_path else "",
-            cache_path=getattr(cache.path, stage) if cache and cache.path else "",
-            cache_dirpath=getattr(cache.dirpath, stage) if cache and cache.dirpath else "",
-            save_path=getattr(save_path, stage) if save_path else "",
-            save_dirpath=save_dirpath,
-            copy_on_save=copy_on_save,
-            cache_read_only=cache_read_only,
-            publish_noun=publish_noun,
-        )
+    store = StageStore(
+        load_path=load_path,
+        cache=cache,
+        save_path=save_path,
+        save_dirpath=save_dirpath,
+        copy_on_save=copy_on_save,
+        cache_read_only=cache_read_only,
+        checkpoints=stage_checkpoints,
+    )
 
     if quant and config.enabled_rotation:
         logger.info("* Rotating model for quantization")
@@ -216,7 +175,7 @@ def ptq(  # noqa: C901
     if quant and config.enabled_smooth:
         logger.info("* Smoothing model for quantization")
         tools.logging.Formatter.indent_inc()
-        smooth_artifact = _artifact("smooth scales", "smooth")
+        smooth_artifact = store.artifact("smooth scales", "smooth")
         load_from = smooth_artifact.resolve(dist)
         if load_from:
             logger.info(f"- Loading smooth scales from {load_from}")
@@ -230,7 +189,7 @@ def ptq(  # noqa: C901
                 logger.info(f"- Using {smooth_num_samples} samples for smooth calibration")
                 config.calib.num_samples = smooth_num_samples
             try:
-                smooth_cache = smooth_diffusion(model, config, checkpoint=stage_checkpoints.get("smooth"))
+                smooth_cache = smooth_diffusion(model, config, checkpoint=store.checkpoint("smooth"))
             finally:
                 config.calib.num_samples = orig_num_samples
             load_from = smooth_artifact.store(smooth_cache) or load_from
@@ -271,8 +230,8 @@ def ptq(  # noqa: C901
     elif quant_wgts:
         logger.info("* Quantizing weights")
         tools.logging.Formatter.indent_inc()
-        wgts_artifact = _artifact("weight settings", "wgts")
-        branch_artifact = _artifact("branch settings", "branch")
+        wgts_artifact = store.artifact("weight settings", "wgts")
+        branch_artifact = store.artifact("branch settings", "branch")
         quantizer_state_dict = None
         quantizer_load_from = wgts_artifact.resolve(dist)
         if quantizer_load_from:
@@ -296,7 +255,7 @@ def ptq(  # noqa: C901
             return_with_scale_state_dict=bool(save_dirpath),
             branch_only=branch_only,
             dist=dist.runtime,
-            checkpoints=stage_checkpoints,
+            checkpoints=store.checkpoints,
         )
         if not branch_only and not quantizer_load_from:
             quantizer_load_from = wgts_artifact.store(quantizer_state_dict) or quantizer_load_from
@@ -316,7 +275,7 @@ def ptq(  # noqa: C901
         logger.info("  * Quantizing activations")
         tools.logging.Formatter.indent_inc()
         if config.needs_acts_quantizer_cache:
-            acts_artifact = _artifact("activation settings", "acts", publish_noun="activation quantizer settings")
+            acts_artifact = store.artifact("activation settings", "acts", publish_noun="activation quantizer settings")
             load_from = acts_artifact.resolve(dist)
             if load_from:
                 logger.info(f"- Loading activation settings from {load_from}")

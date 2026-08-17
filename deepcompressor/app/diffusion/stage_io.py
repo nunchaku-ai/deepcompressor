@@ -11,12 +11,18 @@ gate, activation quantization's cache condition) stay at the call sites in `ptq`
 
 import os
 import typing as tp
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from deepcompressor.app.diffusion.config import (
+    DiffusionPtqCacheConfig,
+    DiffusionQuantCacheConfig,
+    DiffusionQuantConfig,
+)
 from deepcompressor.app.diffusion.dist import DistributedPtqContext, atomic_torch_save
+from deepcompressor.app.diffusion.quant.stage_checkpoint import StageCheckpoint
 from deepcompressor.utils import tools
 
-__all__ = ["StageArtifact"]
+__all__ = ["StageArtifact", "StageStore", "build_stage_checkpoints"]
 
 
 def _link_cache_file(source: str, destination: str, destination_dir: str) -> None:
@@ -99,3 +105,77 @@ class StageArtifact:
         else:
             logger.info(f"- Saving {noun} to {self.save_path}")
             atomic_torch_save(obj, self.save_path)
+
+
+def build_stage_checkpoints(
+    resume_dirpath: str,
+    config: DiffusionQuantConfig,
+    dist: DistributedPtqContext,
+) -> dict[str, StageCheckpoint]:
+    """One checkpoint per calibration pass, all under one directory.
+
+    The fingerprint is the cache key the configuration already computes for its stages, which is
+    exactly the question a resumed run needs answered: were the finished blocks produced by this
+    quantization, or a different one. Reusing it means the two cannot drift apart.
+
+    Args:
+        resume_dirpath (`str`):
+            Where to keep them. Empty disables the whole mechanism.
+        config (`DiffusionQuantConfig`):
+            The quantization configuration, read for its fingerprint.
+        dist (`DistributedPtqContext`):
+            Which rank this is; only the main one writes.
+
+    Returns:
+        `dict[str, StageCheckpoint]`:
+            Keyed by pass name -- ``smooth``, ``lowrank``, ``wgts-range``, ``gptq``.
+    """
+    if not resume_dirpath:
+        return {}
+    fingerprint = "|".join(config.generate_dirnames()) if hasattr(config, "generate_dirnames") else repr(config)
+    return {
+        stage: StageCheckpoint(
+            os.path.join(resume_dirpath, stage),
+            fingerprint,
+            enabled=True,
+            is_main_process=dist.is_main_process,
+        )
+        for stage in ("smooth", "lowrank", "wgts-range", "gptq")
+    }
+
+
+@dataclass
+class StageStore:
+    """Everything a run's calibration stages persist, in one place.
+
+    The per-stage artifacts (what `resolve`/`store`/`publish` move around) and the
+    per-pass block checkpoints (what a killed run resumes from) share their lifetime and
+    their construction inputs, so one object carries both. The artifact factory reads the
+    same path decisions `ptq` makes once -- load directory, shared cache, save directory.
+    """
+
+    load_path: DiffusionQuantCacheConfig | None
+    cache: DiffusionPtqCacheConfig | None
+    save_path: DiffusionQuantCacheConfig | None
+    save_dirpath: str
+    copy_on_save: bool
+    cache_read_only: bool
+    checkpoints: dict[str, StageCheckpoint] = field(default_factory=dict)
+
+    def artifact(self, noun: str, stage: str, publish_noun: str = "") -> StageArtifact:
+        """The artifact for one cached stage file: ``smooth``, ``wgts``, ``branch`` or ``acts``."""
+        return StageArtifact(
+            noun=noun,
+            load_path=getattr(self.load_path, stage) if self.load_path else "",
+            cache_path=getattr(self.cache.path, stage) if self.cache and self.cache.path else "",
+            cache_dirpath=getattr(self.cache.dirpath, stage) if self.cache and self.cache.dirpath else "",
+            save_path=getattr(self.save_path, stage) if self.save_path else "",
+            save_dirpath=self.save_dirpath,
+            copy_on_save=self.copy_on_save,
+            cache_read_only=self.cache_read_only,
+            publish_noun=publish_noun,
+        )
+
+    def checkpoint(self, name: str) -> StageCheckpoint | None:
+        """The block checkpoint for one calibration pass, or `None` when not resumable."""
+        return self.checkpoints.get(name)
