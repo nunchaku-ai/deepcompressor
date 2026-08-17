@@ -148,19 +148,9 @@ Plugins may return a bare `nn.Module`. This is the supported path for variants t
 before quantization and do not expose a standard diffusers pipeline. Set `skip_eval: true` unless the
 plugin provides its own evaluation override.
 
-SGFR is the in-repository example. PTQ and calibration collection use the shared entrypoints:
-
-```bash
-python -m deepcompressor.app.diffusion.ptq \
-  examples/diffusion/configs/__default__.yaml \
-  examples/diffusion/configs/model/sgfr.yaml \
-  examples/diffusion/configs/svdquant/nvfp4.yaml \
-  examples/diffusion/configs/svdquant/gptq.yaml
-
-python -m deepcompressor.app.diffusion.dataset.collect.calib \
-  examples/diffusion/configs/model/sgfr.yaml \
-  examples/diffusion/configs/collect/sgfr.yaml
-```
-
-The SGFR plugin owns external-module loading, LoRA fusion, the custom image dataset, and its sampling
-loop. Its cache identity includes the base snapshot and all three merged adapter specifications.
+A transformer-only plugin owns whatever its variant needs -- external-module loading, adapter
+fusion before quantization, a custom calibration dataset, its own sampling loop -- and its
+`cache_identity` must cover every input that changes the weights (the base snapshot, every merged
+adapter specification). PTQ and calibration collection still go through the shared entrypoints
+(`deepcompressor.app.diffusion.ptq` and `deepcompressor.app.diffusion.dataset.collect.calib`) with
+the plugin's own model and collect configs.

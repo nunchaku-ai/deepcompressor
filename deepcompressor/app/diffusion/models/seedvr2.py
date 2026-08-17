@@ -41,8 +41,7 @@ __all__ = ["SeedVR2Plugin"]
 #: the path is configuration rather than an import.
 SEEDVR2_ROOT_ENV = "SEEDVR2_ROOT"
 SEEDVR2_DEFAULT_ROOTS = (
-    "/root/seedvr2-video-optimize/SeedVR",
-    "/home/truesight/SeedVR",
+    "./SeedVR",
 )
 
 

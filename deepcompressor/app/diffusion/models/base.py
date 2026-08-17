@@ -545,7 +545,6 @@ class ModelPluginRegistry:
             ".flux",
             ".qwenimage",
             ".flux2_klein",
-            ".sgfr",
             ".boogu",
             ".minimax_h3",
             ".zimage",

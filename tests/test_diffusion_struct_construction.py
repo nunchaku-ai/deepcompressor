@@ -188,7 +188,7 @@ class StructVocabularyTest(unittest.TestCase):
     """The shared layers must not name individual models; plugins own that knowledge."""
 
     MODEL_NAMES = re.compile(
-        r"Flux|Boogu|Qwen|Wan(?!t)|Sana|PixArt|Lumina|SD3|Klein|ZImage|Sgfr|SGFR", re.IGNORECASE
+        r"Flux|Boogu|Qwen|Wan(?!t)|Sana|PixArt|Lumina|SD3|Klein|ZImage", re.IGNORECASE
     )
 
     def _assert_model_agnostic(self, relative: str) -> None:

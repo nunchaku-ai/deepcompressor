@@ -9,6 +9,8 @@ quant:
     sample_sharding: false
     num_workers: 0
     offload_layers: true
-    weight_store_checkpoint: /root/.cache/huggingface/hub/models--black-forest-labs--FLUX.2-klein-base-4B/snapshots/a3b4f4849157f664bdbc776fd7453c2783562f4d/transformer
+    # Point at the directory holding the model's .safetensors shards, e.g. the HF snapshot's
+    # transformer/ directory.
+    weight_store_checkpoint: /path/to/FLUX.2-klein-base-4B/transformer
     weight_store_scratch: runs/probe/ws-ab/scratch
 graph_spec: reports/flux2-klein.graph.regen.yaml

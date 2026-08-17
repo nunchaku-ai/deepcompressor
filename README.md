@@ -1,272 +1,171 @@
-<p align="center">
-<img src="assets/deepcompressor.png" alt="DeepCompressor Logo" width="450">
-</p>
+# DeepCompressor 2
 
-<h2><p align="center">Model Compression Toolbox for Large Language Models and Diffusion Models</p></h2>
+**A post-training quantization framework for diffusion models, rebuilt around one question: how hard is it to bring up the *next* model?**
 
-<p align="center">
-    <a href="https://github.com/mit-han-lab/deepcompressor/blob/master/LICENSE">
-        <img alt="Apache License" src="https://img.shields.io/github/license/mit-han-lab/deepcompressor">
-    </a>
-    <!-- <a href="https://deepcompressor.mit.edu">
-        <img alt="Website" src="https://img.shields.io/website?up_message=deepcompressor&url=https%3A%2F%2Fdeepcompressor.mit.edu">
-    </a> -->
-   <!-- <a href="https://pypi.org/project/deepcompressor/">
-        <img alt="Pypi" src="https://img.shields.io/pypi/v/deepcompressor">
-    </a> -->
-</p>
+DeepCompressor 2 is a heavily refactored fork of [MIT-HAN-Lab's DeepCompressor](https://github.com/mit-han-lab/deepcompressor), the toolkit behind [SVDQuant](https://arxiv.org/abs/2411.05007) and the Nunchaku inference engine. It keeps the quantization algorithms that made the original valuable — SVDQuant low-rank compensation, projection smoothing, GPTQ, NVFP4/INT4 recipes — and rebuilds the machinery around them so that quantizing a **new** diffusion model is a plugin you write, not a fork you maintain.
 
-## News
-- [2025/02] 🎉 [**QServe**](https://arxiv.org/abs/2405.04532) has been accepted to MLSys 2025!
-- [2025/01] 🎉 [**SVDQuant**](https://arxiv.org/abs/2411.05007) has been accepted to ICLR 2025 (Spotlight)!
-- [2024/12] 🎉 [**QServe**](https://github.com/mit-han-lab/qserve) has been integratedd into NVIDIA [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/llama)!
-- [2024/11] 🔥 Our latest **W4A4** diffusion model quantization work [**SVDQuant**](https://arxiv.org/abs/2411.05007) algorithm and [**Nunchaku**](https://github.com/mit-han-lab/nunchaku) system is publicly released! Check our [paper](http://arxiv.org/abs/2411.05007)!
-- [2024/05] 🔥 Our latest **W4A8KV4** LLM quantization work **QoQ** algorithm and **QServe** system is publicly released! **QoQ** is short for *quattuor-octō-quattuor* which is 4-8-4 in latin. Check our [paper](https://arxiv.org/abs/2405.04532)!
+This fork grew out of using the original in production. Bringing up model after model, the same difficulties kept turning out to be architectural rather than incidental — every new architecture meant edits threaded through the calibration internals, and the assumptions that made those edits necessary were the same ones that capped how large a model could be quantized at all. Patching around them stopped being worthwhile. Upstream has also been unchanged since March 2025 (`69f3473`), so the fixes had nowhere to go but a fork.
 
-## Key Features
+**Scope: diffusion models.** Image and video DiTs are what this framework is built, tested, and gated for. The LLM quantization app inherited from upstream is still in the tree — it is what quantizes a pipeline's text encoders — but it is not a supported target of this fork for now.
 
-***DeepCompressor*** is an open source model compression toolbox for large language models and diffusion models based on PyTorch. DeepCompressor currently supports fake quantization with any integer and floating-point data type within 8 bits, e.g., INT8, INT4 and FP4_E2M1. Here are examples that implement the following algorithms.
+---
 
-+ [Post-training quantization for large language models](/examples/llm/):
-  + Weight-only Quantization
-    + [AWQ (W4A16)](/examples/llm/configs/awq.yaml)
-    + [GPTQ (W4A16)](/examples/llm/configs/gptq.yaml)
-  + Weight-Activation Quantization
-    + [SmoothQuant (W8A8)](/examples/llm/configs/smoothquant-static.yaml)
-  + Weight-Activation and KV-Cache Quantization
-    + [QoQ (W4A8KV4)](/examples/llm/)
-+ [Post-training quantization for diffusion models](/examples/diffusion/):
-  + Weight-Activation Quantization
-    + [SVDQuant (W4A4)](/examples/diffusion/)
+## Why this fork exists
 
-DeepCompressor also contains examples that integrate with other inference libraries.
-  + [Deploy weight-only quantized LLMs with TinyChat](/examples/llm/)
-  + [Deploy quantized LLMs with QServe]((/examples/llm/))
-  + [Deploy quantized diffusion models with Nunchaku](/examples/diffusion/)
+The original DeepCompressor is excellent at what it was built for: quantizing a known set of image models on hardware that fits them. Growing it to new, larger, differently-shaped models kept hitting the same walls:
 
-## Installation
+| Problem in the original | What DeepCompressor 2 does about it |
+|---|---|
+| **Single-GPU only.** The original ships no distributed code at all — no `torch.distributed`, no collectives, no launcher. One process, one card, however long it takes, and however little of the model fits. | **Every calibration stage runs across ranks.** Sample sharding splits the calibration set — each rank forwards its own slice and the activations gather back through mmap'd file shards, so the full set stays available at roughly the host cost of one copy. On top of that, the two search-heavy stages divide their work per block: the low-rank branch search parallelizes on an automatically chosen axis (by group, or by sample when one group dominates the block), and GPTQ quantizes a block's projections one rank each. All of it bit-identical to the serial result, verified tensor-by-tensor. Wall-clock and per-rank memory both fall with the rank count. |
+| **The whole model had to be resident, per rank.** Four ranks × a 60&nbsp;GB model plus activations exceeds any reasonable host, and forked DataLoader workers silently multiplied the bill via copy-on-write. | **A three-tier weight pipeline.** Weights live on disk as memory-mapped safetensors (`WeightStore`), blocks stream through the device one at a time (`offload_layers`), and every mutated layer is committed back to a disk overlay after its visit. Calibration samples shard across ranks and gather back through file shards. Host memory stays flat regardless of model size. |
+| **Calibration search was slow and memory-hungry at scale.** Every low-rank branch went through an exact float64 SVD — 43&nbsp;seconds on a 13824×4608 weight, run dozens of times per module by searches that only rank the result and throw it away. Reference outputs for the error search were held in memory in full: gigabytes per block on long-sequence models. | **A search that stops paying for what it discards.** Randomized SVD at a precision matched to the caller: 74&nbsp;ms instead of 43&nbsp;s for a factorisation that is only scored and thrown away, exact quality kept for the one that actually ships. Reference outputs are recomputed rather than held, trading a forward pass for gigabytes. Together with the rank parallelism above, a calibration that took a day comes back in hours. |
+| **Every new model meant invasive edits scattered across the whole framework.** Model structure, calibration flow, and activation caching were interwoven with assumptions about specific architectures (dual-stream blocks, spatial images, short prompts) — bringing up a model that broke any assumption meant patching structs here, the calibration loop there, the cache layout somewhere else, and carrying those patches forever. | **A plugin system.** A model is described by one plugin class declaring its layouts — where its blocks are, how its attention is shaped, what to cache, how a block is replayed. The core never changes, and the patches have nowhere to accumulate. See [`docs/adding_a_new_model.md`](docs/adding_a_new_model.md). |
+| **Failures were silent and surfaced far from their cause.** A branch cache written against a different model structure applied cleanly to the modules it covered and left the rest to fail dozens of frames later as `eval_inputs should not be None`. A module no quantization key reached was left in full precision, unreported. | **Guards that name the real problem.** Every assumption is checked where it is made, and the message says what broke and what to do: a stale branch cache reports which branches it fails to cover and that regenerating is the fix; unkeyed modules are listed before quantization starts; per-rank forward arguments are fingerprinted and compared across ranks; a resumed checkpoint is refused unless its configuration fingerprint matches; the weight store verifies every parameter it rebases rather than silently reverting a loader's work. |
+| **Adaptation work was hard to hand off** — to a new teammate or to a coding agent. Getting a model running meant reading calibration internals to know which of a dozen files to touch, and a wrong guess failed quietly, hours in. | **A codebase meant to be worked on by agents.** One declarative plugin file is the whole contract for a new model; the layered architecture keeps each pass's inputs and outputs explicit; failures are loud and local, so an agent iterating unattended gets a real error to act on instead of a plausible-looking wrong result. 457 unit tests and bit-exact A/B harnesses make "did that change anything?" a question with an answer. |
+| **A five-hour calibration stage that died at block 37 restarted from block 0.** | **Block-level resume.** Every pass records each block's result as it finishes, guarded by a configuration fingerprint. Set `resume:` in the run config; an interrupted run continues at the block it died in. |
+| **Cache-warm runs silently differed from cache-cold runs** — deterministically, on 160 of 238 tensors, because cached scales were re-applied on a different device than they were searched on, and bf16 arithmetic is not device-invariant. | **Bit-exact determinism.** Apply loops run in the same device-residency context as search loops (`apply_on_device`, default on). A warm run now reproduces its cold run bit for bit — verified tensor-by-tensor. |
+| **Rebuilding a saved model relied on ordering magic**: re-run calibration appliers (wrong weights, right hooks), then count on `load_state_dict` to overwrite the damage. One step out of order produced pure noise. | **An explicit rebuild contract.** `rebuild = load weights + apply_smooth_runtime + apply_branch_runtime`, in any order. The runtime half of each stage (hooks, attributes) is applied without touching weights, and the contract is pinned by unit tests. |
+| **The last-level scale was rounded, not chosen.** NVFP4 stores its per-16 scale as FP8-E4M3, and the original picks it by rounding `amax/span` to the nearest representable value — nearest in *scale* space, which is not the same as smallest loss for the tensor being quantized with it. | **An FP8 scale sweep.** `scale_sweep` enumerates every representable FP8-E4M3 value and keeps the per-group argmin, judged by the same quantizer the kernel uses: 3–12% lower module output error under GPTQ, 16–22% under RTN, 1.3% lower end-to-end output error in an A/B probe. `scale_sweep_imatrix` weights the search by per-channel input second moments — measured against both llm-compressor's `\|dw\|³` objective and ModelOpt's block `local_hessian`, it wins under RTN (up to 47%) but collides with GPTQ's own error compensation, so weights-only recipes want it on and GPTQ recipes want the plain sweep. Both default off. |
+| **When quality dropped, there was nothing to look at.** A bad quantization was a number in a log; finding *which* module hurt meant ad-hoc scripts. | **Per-module visual diagnostics.** `tools/diffusion/probe_fakequant.py` renders an HTML report with per-module figures in the style of the SVDQuant paper — each projection's weight distribution, quantization error, and low-rank compensation, compared against what that module actually computes — plus the scalar tables that separate a marginal module from a broken one. |
+| **God files.** An 870-line driver that also built pipelines and quantized text encoders; one module doing five unrelated jobs. | **A layered architecture.** Model structure (`nn/`) ← calibration passes (`quant/`) ← stage IO (`stage_io.py`) ← a driver that only orchestrates. Every stage persists through one `StageArtifact` protocol (resolve → store → publish). |
 
-### Install from Source
+The proving ground was a 60&nbsp;GB-class video DiT — MiniMax H3, 5-second 768p text/image-to-video — taken end to end through NVFP4 on 46&nbsp;GB cards, and checked by generating video from the quantized weights and watching it beside the BF16 original.
 
-1. Clone this repository and navigate to deepcompressor folder
-```
-git clone https://github.com/mit-han-lab/deepcompressor
-cd deepcompressor
-```
+Every refactor step above was gated the same way: the full test suite, plus a bitwise A/B — the quantized artifacts before and after each change compare equal, key by key, byte by byte. The quantization *numerics* of the original are preserved (with the single, deliberate, flag-gated exception of the warm-run determinism fix).
 
-2. Install Package
-```
-conda env create -f environment.yml
-poetry install
-```
+## What it does
 
-## Highlights
-### SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models
+- **Weight quantization**: NVFP4 / INT4 / INT8 with SVDQuant low-rank branches, projection smoothing (SmoothQuant-style grid search), GPTQ with optional per-rank task parallelism, and an FP8-E4M3 scale sweep that picks the last-level scale by reconstruction error instead of by rounding.
+- **Activation quantization**: FP4 / FP8 / INT with per-group scaling, calibrated from the same streamed pass.
+- **Multi-GPU calibration, every stage**: sample sharding across ranks for all passes, an auto-chosen parallel axis for the low-rank branch search, and GPTQ task parallelism — all bit-identical to a single-rank run. This is the difference between a model being quantizable and not.
+- **Models larger than the device**: memory-mapped weights on disk, one block resident at a time, host memory flat regardless of model size.
+- **Video and image DiTs**: long-sequence video pipelines are first-class — including a spatially tiled, autograd-free VAE decode that previews 5-second 768p video on one card (14&nbsp;GB where the naive path needed 44&nbsp;GB).
+- **Faithful evaluation**: fake-quant checkpoints rebuild exactly, so quality can be judged with videos/images generated from the quantized weights before committing to an inference engine.
+- **Visual diagnostics**, two kinds. Before quantizing, an **outline viewer** answers "did I write this plugin correctly?" — every module of the denoiser on one page, each quantizable one carrying its quantization config and its scale group (the set of modules reading one input tensor, and therefore forced onto a single smoothing scale):
 
-[[Website](https://hanlab.mit.edu/projects/svdquant)][[Paper](http://arxiv.org/abs/2411.05007)][[Nunchaku Inference System](https://github.com/mit-han-lab/nunchaku)]
+  ```bash
+  python -m tools.diffusion.model_outline \
+    examples/diffusion/configs/model/flux2-klein.yaml \
+    examples/diffusion/configs/svdquant/nvfp4.yaml \
+    --output reports/klein-outline.md \
+    --json tools/graph_viewer/data/flux2-klein.json
+  ```
 
-Diffusion models have been proven highly effective at generating high-quality images. However, as these models grow larger, they require significantly more memory and suffer from higher latency, posing substantial challenges for deployment. In this work, we aim to accelerate diffusion models by quantizing their weights and activations to 4 bits. At such an aggressive level, both weights and activations are highly sensitive, where conventional post-training quantization methods for large language models like smoothing become insufficient. To overcome this limitation, we propose **SVDQuant**, a new 4-bit quantization paradigm. Different from smoothing which redistributes outliers between weights and activations, our approach absorbs these outliers using a low-rank branch. We first consolidate the outliers by shifting them from activations to weights, then employ a high-precision low-rank branch to take in the weight outliers with Singular Value Decomposition (SVD). This process eases the quantization on both sides. However, naïvely running the low-rank branch independently incurs significant overhead due to extra data movement of activations, negating the quantization speedup. To address this, we co-design an inference engine **Nunchaku** that fuses the kernels of the low-rank branch into those of the low-bit branch to cut off redundant memory access. It can also seamlessly support off-the-shelf low-rank adapters (LoRAs) without the need for re-quantization. Extensive experiments on SDXL, PixArt-∑, and FLUX.1 validate the effectiveness of SVDQuant in preserving image quality. We reduce the memory usage for the 12B FLUX.1 models by 3.5×, achieving 3.0× speedup over the 4-bit weight-only quantized baseline on the 16GB laptop 4090 GPU, paving the way for more interactive applications on PCs.
+  ```bash
+  python -m tools.graph_viewer.bundle_outline flux2-klein -o reports/klein-outline.html
+  ```
 
-![Teaser](/assets/diffusion/svdquant/teaser.jpg)
-![SVDQuant](/assets/diffusion/svdquant/svdquant.gif)
+  The second command folds the payload into the page, so the result is a single file that opens from disk — which matters, because "is this new plugin's structure right?" is a question you ask someone else.
 
-#### Quality Evaluation
+  After quantizing, a **fake-quant probe** renders per-module figures in the style of the SVDQuant paper, for any set of saved checkpoints:
 
-Below is the quality and similarity evaluated with 5000 samples from MJHQ-30K dataset. IR means ImageReward. Our 4-bit results outperform other 4-bit baselines, effectively preserving the visual quality of 16-bit models.
+  ```bash
+  python -m tools.diffusion.probe_fakequant \
+    examples/diffusion/configs/model/flux2-klein.yaml \
+    examples/diffusion/configs/svdquant/nvfp4.yaml \
+    --checkpoint nvfp4=runs/.../model \
+    --checkpoint w4a8=runs/.../model-w4a8 \
+    --sample 0 --sample 7 \
+    --output reports/klein-probe.html
+  ```
 
-| Model                      | Precision |  Method   | FID ($\downarrow$) | IR ($\uparrow$) | LPIPS ($\downarrow$) | PSNR( $\uparrow$) |
-|----------------------------|-----------|-----------|--------------------|-----------------|----------------------|-------------------|
-| FLUX.1-dev (50 Steps)      | BF16      | --        | 20.3               | 0.953           | --                   | --                |
-|                            | W4A16     | NF4       | 20.6               | 0.910           | 0.272                | 19.5              |
-|                            | INT W4A4  |           | 20.2               | 0.908           | 0.322                | 18.5              |
-|                            | INT W4A4  | SVDQuant  | 19.9               | 0.935           | 0.223                | 21.0              |
-|                            | NVFP4     |           | 20.3               | 0.961           | 0.345                | 16.3              |
-|                            | NVFP4     | SVDQuant  | 20.3               | 0.945           | 0.205                | 21.5              |
-| FLUX.1-schnell (4 Steps)   | BF16      | --        | 19.2               | 0.938           | --                   | --                |
-|                            | W4A16     | NF4       | 18.9               | 0.943           | 0.257                | 18.2              |
-|                            | INT W4A4  |           | 18.1               | 0.962           | 0.345                | 16.3              |
-|                            | INT W4A4  | SVDQuant  | 18.3               | 0.951           | 0.257                | 18.3              |
-|                            | NVFP4     |           | 19.0               | 0.952           | 0.276                | 17.6              |
-|                            | NVFP4     | SVDQuant  | 18.9               | 0.966           | 0.228                | 19.0              |
-| SANA-1.6b (20 Steps)       | BF16      | --        | 20.6               | 0.952           | --                   | --                |
-|                            | INT W4A4  |           | 20.5               | 0.894           | 0.339                | 15.3              |
-|                            | INT W4A4  | SVDQuant  | 19.3               | 0.935           | 0.220                | 17.8              |
-|                            | NVFP4     |           | 19.7               | 0.929           | 0.236                | 17.4              |
-|                            | NVFP4     | SVDQuant  | 20.2               | 0.941           | 0.176                | 19.0              |
-| PixArt-Sigma (20 Steps)    | FP16      | --        | 16.6               | 0.944           | --                   | --                |
-|                            | INT W4A8  | ViDiT-Q   | 37.3               | 0.573           | 0.611                | 12.0              |
-|                            | INT W4A4  | SVDQuant  | 19.2               | 0.878           | 0.323                | 17.6              |
-|                            | NVFP4     |           | 31.8               | 0.660           | 0.517                | 14.8              |
-|                            | NVFP4     | SVDQuant  | 16.6               | 0.940           | 0.271                | 18.5              |
+  Every checkpoint is measured on every sample into a single page — which module hurt, whether its low-rank branch absorbed the outliers, and what a different recipe actually moved are a dropdown away, not a rerun.
 
-### QServe: W4A8KV4 Quantization for Efficient LLM Serving
+### Models in tree
 
-[[Website](https://hanlab.mit.edu/projects/qserve)][[Paper](https://arxiv.org/abs/2405.04532)][[QoQ Algorithm Code](/examples/llm)][[QServe GPU System](https://github.com/mit-han-lab/qserve)]
+| Plugin | Model |
+|---|---|
+| `flux` | FLUX.1 dev / schnell |
+| `flux2_klein` | FLUX.2 Klein (4B / 9B, distilled variants) |
+| `qwenimage` | Qwen-Image |
+| `minimax_h3` | MiniMax H3 text/image-to-video (the framework's stress test) |
+| `seedvr2` | SeedVR2 video restoration |
+| `zimage` | Z-Image |
+| `generic` | Anything diffusers can describe with standard block stacks |
 
-Quantization can accelerate large language model (LLM) inference. Going beyond INT8 quantization, the research community is actively exploring even lower precision, such as INT4. Nonetheless, state-of-the-art INT4 quantization techniques only accelerate low-batch, edge LLM inference, failing to deliver performance gains in large-batch, cloud-based LLM serving. We uncover a critical issue: existing INT4 quantization methods suffer from significant runtime overhead (20-90%) when **dequantizing either weights or partial sums** on GPUs. To address this challenge, we introduce **QoQ**, a W4A8KV4 quantization algorithm with 4-bit weight, 8-bit activation, and 4-bit KV cache. QoQ stands for **quattuor-octo-quattuor**, which represents 4-8-4 in Latin. QoQ is implemented by the **QServe** inference library that achieves measured speedup. The key insight driving QServe is that the efficiency of LLM serving on GPUs is critically influenced by **operations on low-throughput CUDA cores**. Building upon this insight, in QoQ algorithm, we introduce progressive quantization that can allow low dequantization overhead in W4A8 GEMM. Additionally, we develop SmoothAttention to effectively mitigate the accuracy degradation incurred by 4-bit KV quantization. In the QServe system, we perform compute-aware weight reordering and take advantage of register-level parallelism to reduce dequantization latency. We also make fused attention memory-bound, harnessing the performance gain brought by KV4 quantization. As a result, QServe improves the maximum achievable serving throughput of Llama-3-8B by **1.2×** on A100, **1.4×** on L40S; and Qwen1.5-72B by **2.4×** on A100, **3.5×** on L40S, compared to TensorRT-LLM.
+Plus the upstream recipes for SANA, PixArt-Σ, and SD3 families.
 
-![QoQ-QServe](/assets/llm/qoq/qoq-qserve.png)
-![QoQ](/assets/llm/qoq/qoq.png)
-
-
-#### Perplexity Evaluation
-
-Below is the WikiText2 perplexity evaluated with 2048 sequence length. The lower is the better.
-
-|   Methods   |  Precision   | Llama-3.1 70B | Llama-3.1 8B | Llama-3 70B |  Llama-3 8B | Llama-2 7B | Llama-2 13B | Llama-2 70B | Llama 7B | Llama 13B | Llama 30B | Mistral 7B | Yi 34B |
-|-------------|--------------|---------------|--------------|-------------| ------------|------------|-------------|-------------|----------|-----------|-----------|------------|--------|
-| FP16        |              | 2.81          | 6.24         | 2.85        |  6.14       | 5.47       | 4.88        | 3.32        | 5.68     | 5.09      | 4.10      | 5.25       | 4.60   |
-| SmoothQuant | W8A8         | 3.23          | 6.38         | 3.14        |  6.28       | 5.54       | 4.95        | 3.36        | 5.73     | 5.13      | 4.23      | 5.29       | 4.69   |
-| GPTQ-R      | W4A16 g128   | 3.46          | 6.64         | 3.42        |  6.56       | 5.63       | 4.99        | 3.43        | 5.83     | 5.20      | 4.22      | 5.39       | 4.68   |
-| AWQ         | W4A16 g128   | 3.22          | 6.60         | 3.20        |  6.54       | 5.60       | 4.97        | 3.41        | 5.78     | 5.19      | 4.21      | 5.37       | 4.67   |
-| QuaRot      | W4A4         | 5.97          | 8.32         | 6.75        |  8.33       | 6.19       | 5.45        | 3.83        | 6.34     | 5.58      | 4.64      | 5.77       | -      |
-| SpinQuant   | W4A4         | 4.80          | 7.42         | 6.27        |  7.37       | 5.96       | 5.24        | 3.71        | 6.14     | 5.39      | 4.56      | -          | -      |
-| Atom        | W4A4 g128    | -             | -            | 4.33        |  7.78       | 6.12       | 5.31        | 3.73        | 6.25     | 5.52      | 4.61      | 5.76       | 4.97   |
-| QoQ         | W4A8KV4      | 3.68          | 6.87         | 3.65        |  6.81       | 5.75       | 5.11        | 3.50        | 5.92     | 5.27      | 4.31      | 5.44       | 4.73   |
-| QoQ         | W4A8KV4 g128 | 3.51          | 6.77         | 3.50        |  6.70       | 5.67       | 5.06        | 3.46        | 5.88     | 5.23      | 4.27      | 5.41       | 4.73   |
-
-\* SmoothQuant is evaluated with per-tensor static KV cache quantization.
-
-#### Efficiency Benchmarks
-
-When serving the large language models Llama-3-8B and Qwen1.5-72B on L40S and A100 GPUs, QServe demonstrates superior performance, achieving **1.2x-1.4x higher throughput** compared to the leading industry solution, TensorRT-LLM, for Llama-3-8B, and a **2.4x-3.5x higher throughput** for Qwen1.5-72B.
-
-See more about benchmarking setting in [QServe GPU Inference System](https://github.com/mit-han-lab/qserve).
-| L40S (48G)           | Llama-3-8B | Llama-2-7B | Mistral-7B | Llama-2-13B | Llama-30B | Yi-34B    | Llama-2-70B | Qwen-1.5-72B |
-|----------------------|------------|------------|------------|-------------|-----------|-----------|-------------|--------------|
-| TRT-LLM-FP16         | 1326       | 444        | 1566       | 92          | OOM       | OOM       | OOM         | OOM          |
-| TRT-LLM-W4A16        | 1431       | 681        | 1457       | 368         | 148       | 313       | 119         | 17           |
-| TRT-LLM-W8A8         | 2634       | 1271       | 2569       | 440         | 123       | 364       | OOM         | OOM          |
-| Atom-W4A4            | --         | 2120       | --         | --          | --        | --        | --          | --           |
-| QuaRot-W4A4          | --         | 805        | --         | 413         | 133       | --        | --          | 15           |
-| QServe-W4A8KV4       | **3656**   | **2394**   | **3774**   | **1327**    | **504**   | **869**   | **286**     | **59**       |
-| Throughput Increase* | **1.39x**  | **1.13x**  | **1.47x**  | **3.02x**   | **3.41x** | **2.39x** | **2.40x**   | **3.47x**    |
-
-| A100 (80G)           | Llama-3-8B | Llama-2-7B | Mistral-7B | Llama-2-13B | Llama-30B | Yi-34B    | Llama-2-70B | Qwen-1.5-72B |
-|----------------------|------------| -----------|------------|-------------|-----------|-----------|-------------|--------------|
-| TRT-LLM-FP16         | 2503       | 1549       | 2371       | 488         | 80        | 145       | OOM         | OOM          |
-| TRT-LLM-W4A16        | 2370       | 1549       | 2403       | 871         | 352       | 569       | 358         | 143          |
-| TRT-LLM-W8A8         | 2396       | 2334       | 2427       | 1277        | 361       | 649       | 235         | 53           |
-| Atom-W4A4            | --         | 1160       | --         | --          | --        | --        | --          | --           |
-| QuaRot-W4A4          | --         | 1370       | --         | 289         | 267       | --        | --          | 68           |
-| QServe-W4A8KV4       | **3005**   | **2908**   | **2970**   | **1741**    | **749**   | **803**   | **419**     | **340**      |
-| Throughput Increase* | **1.20x**  | **1.25x**  | **1.22x**  | **1.36x**   | **2.07x** | **1.23x** | **1.17x**   | **2.38x**    |
-
-The absolute token generation throughputs of QServe and baseline systems (Unit: tokens/second. `--` means unsupported). All experiments were conducted under the same device memory budget. Throughput increase of QServe is calculated with regard to the best baseline in each column.
-
-### Wan2.2 I2V Quantization (SVDQuant W4A4)
-
-Wan2.2 I2V (Image-to-Video) uses a **two-stage denoising architecture** (similar to MoE): a **high-noise model** handles early denoising steps and a **low-noise model** handles final denoising steps. Both models need to be calibrated and quantized **separately**.
-
-The two stages are based on [Wan2.2-Lightning](https://huggingface.co/lightx2v/Wan2.2-Lightning) 4-step LoRA adapters (fused into the base [Wan2.2-I2V-A14B](https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B-Diffusers) transformer).
-
-#### Step 0: Calibration Dataset Preparation
-
-The calibration dataset (`examples/diffusion/prompts/wan_i2v.yaml`) contains 128 diverse video prompts paired with reference images. **The first-frame images are generated by a separate diffusion model (FLUX.1-schnell)**, not from real video frames.
-
-The text prompts for image generation and video generation are defined in `video_prompts.json`. Use the provided script to generate the first-frame images:
+## Quickstart
 
 ```bash
-python generate_i2v_dataset.py
+git clone https://github.com/lantudou/deepcompressor2.git
+cd deepcompressor2
+pip install -e .
 ```
 
-This will use FLUX.1-schnell to generate 128 images (832x480) from the `image_prompt` field in `video_prompts.json` and save them to the `images/` directory.
-
-#### Step 1: Collect Calibration Data
-
-Collect calibration data for **both** the high-noise and low-noise models (parameters are pre-configured):
+Quantize FLUX.2 Klein to NVFP4 with SVDQuant + GPTQ:
 
 ```bash
-# High-noise model
-python -m deepcompressor.app.diffusion.dataset.collect.calib_wan
-
-# Low-noise model (modify the config path in calib_wan.py to use wan2-i2v-low-noise.yaml)
-python -m deepcompressor.app.diffusion.dataset.collect.calib_wan
+python -m deepcompressor.app.diffusion.ptq \
+  examples/diffusion/configs/model/flux2-klein-9b-distilled.yaml \
+  examples/diffusion/configs/svdquant/nvfp4.yaml \
+  examples/diffusion/configs/svdquant/gptq.yaml \
+  --save-model ./klein-nvfp4/
 ```
 
-#### Step 2: Model Quantization
+The run writes `model.pt` (fake-quantized weights), `scale.pt` (export scales), and the stage caches (`smooth.pt`, `branch.pt`, `wgts.pt`) that make every later run of the same configuration warm.
 
-Quantize each model separately (parameters are pre-configured):
+### The knobs that matter for large models
 
-```bash
-# High-noise model
-python -m deepcompressor.app.diffusion.ptq_wan
-
-# Low-noise model (modify the config path in ptq_wan.py to use wan2-i2v-low-noise.yaml)
-python -m deepcompressor.app.diffusion.ptq_wan
+```yaml
+# your-run.yaml — overlay on top of the model + recipe configs
+resume: ./run-checkpoints          # block-level resume for every calibration pass
+quant:
+  calib:
+    num_workers: 0                 # forked loader workers + weight mutation = COW memory explosion
+    offload_layers: true           # stream blocks through the device; host holds the rest
+    sample_sharding: true          # split calibration samples across ranks, gather via file shards
+    weight_store_checkpoint: /path/to/model/transformer   # weights stay on disk, mmap'd
+    weight_store_scratch: ./ws-scratch                     # per-stage overlays, committed per layer
 ```
 
-#### Step 3: Convert to Nunchaku Format
+Launch multi-GPU with `torchrun --nproc_per_node=4 -m deepcompressor.app.diffusion.ptq ...` — sample sharding and GPTQ task parallelism activate from the same configs.
 
-Convert the quantized checkpoints to [Nunchaku](https://github.com/mit-han-lab/nunchaku) format for deployment:
+## Adding a new model
 
-```bash
-python -m deepcompressor.backend.nunchaku.convert \
-  --quant-path /PATH/TO/CHECKPOINT/DIR \
-  --output-root /PATH/TO/OUTPUT/ROOT \
-  --model-name MODEL_NAME
-```
-
-#### Step 4: Quantized Inference with Nunchaku
-
-Use the [nunchaku add-wan2-only branch](https://github.com/lantudou/nunchaku/tree/add-wan2-only) to run quantized inference:
+The point of the whole exercise. A model plugin declares *what the model is*; the framework supplies *what quantization does*:
 
 ```python
-from nunchaku.models.transformers import NunchakuWanTransformer3DModel
-
-quantized_transformer = NunchakuWanTransformer3DModel.from_pretrained(
-    "path/to/wan2.2_merged.safetensors",
-    device="cuda",
-    torch_dtype=torch.bfloat16,
-)
+class MyModelPlugin(DiffusionModelPlugin):
+    # how to build/extract the denoiser
+    def build_pipeline(...): ...
+    def extract_model(...): ...
+    # what the structure looks like
+    def dit_model_layout(...): ...        # which modules are "the blocks"
+    def attention_layout(...): ...        # how q/k/v/out are arranged
+    # how calibration data flows
+    def block_replay_layout(...): ...     # how a block re-runs on cached inputs
+    def activation_cache_layout(...): ... # what to record around attention
 ```
 
-See [tests/test_wan_i2v_inference.py](https://github.com/lantudou/nunchaku/blob/add-wan2-only/tests/test_wan_i2v_inference.py) for full usage.
+Only implement what your model needs — layouts you do not declare fall back to diffusers conventions. The [walkthrough](docs/adding_a_new_model.md) covers the full surface, including transformer-only variants (bare `nn.Module`, merged adapters, custom datasets) and graph transforms for models whose projections should be fused before quantization ([`docs/graph_export.md`](docs/graph_export.md)).
 
-> **Note:** Since Wan2.2 I2V uses a two-stage architecture, you must complete all steps for **both** the high-noise and low-noise models to get a fully quantized pipeline.
+Then read your plugin back before spending a GPU-hour on it. The outline viewer above renders what the framework *understood* — every module, which ones it will quantize, under what config, grouped by the input tensor they share. A layout declared wrong shows up there as a projection in the wrong group or a module with no quantization config, in seconds, instead of as a bad number after a five-hour run.
 
-## Reference
+The H3 plugin (`deepcompressor/app/diffusion/models/minimax_h3.py`) is the maximal worked example: a video DiT with a token refiner, packed variable-length sequences, its own calibration prompt shape, and a VAE whose decode had to be tiled — all expressed in the plugin, none of it in the core.
 
-If you find `deepcompressor` useful or relevant to your research, please kindly cite our paper:
+## Relationship to the original DeepCompressor
+
+- **Lineage**: forked from [mit-han-lab/deepcompressor](https://github.com/mit-han-lab/deepcompressor) at v0.1.0; upstream history is preserved in this repository.
+- **Compatibility**: configuration format, recipe files (`svdquant/nvfp4.yaml`, `svdquant/gptq.yaml`, ...), and artifact layout (`model.pt` / `scale.pt` / stage caches) are carried over. Quantization numerics are bit-preserved through the refactor, with one intentional change:
+- **`quant.calib.apply_on_device`** (default `true`) makes cache-warm runs bit-identical to cache-cold runs. To reproduce artifacts produced by the original code (or this fork's history) from their stage caches, set it to `false`.
+## Acknowledgements
+
+- [**mit-han-lab/deepcompressor**](https://github.com/mit-han-lab/deepcompressor) — the quantization science this fork is built on: SVDQuant, the smoothing search, the NVFP4 recipes. This fork is about the engineering around it.
+- [**vllm-project/llm-compressor**](https://github.com/vllm-project/llm-compressor) — its sequential, layer-at-a-time calibration pipeline is the design the streaming/offload architecture here follows: hold one block on the device, calibrate it against cached activations, move on.
+- [**NVIDIA/TensorRT-Model-Optimizer**](https://github.com/NVIDIA/TensorRT-Model-Optimizer) — its approach to memory-bounded PTQ on models larger than the device informed the disk-backed weight store and the commit-after-visit overlay design.
+
+If you use this, cite the SVDQuant authors:
 
 ```bibtex
-@article{lin2024qserve,
-  title={QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM Serving},
-  author={Lin*, Yujun and Tang*, Haotian and Yang*, Shang and Zhang, Zhekai and Xiao, Guangxuan and Gan, Chuang and Han, Song},
-  journal={arXiv preprint arXiv:2405.04532},
-  year={2024}
-}
-
-@article{
-  li2024svdquant,
+@inproceedings{li2024svdquant,
   title={SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models},
   author={Li*, Muyang and Lin*, Yujun and Zhang*, Zhekai and Cai, Tianle and Li, Xiuyu and Guo, Junxian and Xie, Enze and Meng, Chenlin and Zhu, Jun-Yan and Han, Song},
-  journal={arXiv preprint arXiv:2411.05007},
-  year={2024}
+  booktitle={The Thirteenth International Conference on Learning Representations},
+  year={2025}
 }
 ```
 
-## Related Projects
+## License
 
-The following projects are highly related to QServe. Our group has developed full-stack application-algorithm-system-hardware support for efficient large models, receiving **9k+ GitHub stars** and **over 1M Huggingface community downloads**.
-
-You are also welcome to check out [MIT HAN Lab](https://hanlab.mit.edu) for other exciting projects on **Efficient Generative AI**!
-
-- [**System**] [QServe: W4A8KV4 Quantization for Efficient LLM Serving](https://github.com/mit-han-lab/qserve)
-
-- [**System**] [TinyChat: Efficient and Lightweight Chatbot with AWQ](https://github.com/mit-han-lab/llm-awq/tree/main/tinychat)
-
-- [**Application**] [VILA: On Pretraining of Visual-Language Models](https://github.com/Efficient-Large-Model/VILA)
-
-- [**Algorithm**] [AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration](https://github.com/mit-han-lab/llm-awq)
-
-- [**Algorithm**] [SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models](https://github.com/mit-han-lab/smoothquant)
-
-- [**Algorithm**] [DistriFusion: Distributed Parallel Inference for High-Resolution Diffusion Models](https://github.com/mit-han-lab/distrifuser)
-
-- [**Hardware**] [SpAtten: Efficient Sparse Attention Architecture with Cascade Token and Head Pruning](https://arxiv.org/abs/2012.09852)
-
-
-## Acknowledgments
-
-DeepCompressor is inspired by many open-source libraries, including (but not limited to) [GPTQ](https://arxiv.org/abs/2210.17323), [QuaRot](https://arxiv.org/abs/2404.00456) and [Atom](https://arxiv.org/abs/2310.19102). 
+[Apache 2.0](LICENSE), same as upstream.

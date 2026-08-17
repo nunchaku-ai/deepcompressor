@@ -50,22 +50,11 @@
       "reserved_gib_after_prune": 17.855
     }
   ],
-  "sgfr_real_model_gate": {
-    "model": "FLUX.2-klein-9B with three merged SGFR LoRA adapters",
-    "adapter_ranks": [128, 256, 256],
-    "adapter_weights_present": true,
-    "base_snapshot_present": true,
-    "transformer_only_plugin_build": true,
-    "lora_merge_and_unload": true,
-    "struct_blocks": 32
-  },
   "cleanup": {
     "deleted": [
       "deepcompressor/app/diffusion/ptq_boogu.py",
       "deepcompressor/app/diffusion/dataset/collect/calib_boogu.py",
       "deepcompressor/app/diffusion/dataset/collect/calib_klein.py",
-      "deepcompressor/app/diffusion/ptq_sgfr.py",
-      "deepcompressor/app/diffusion/dataset/collect/calib_sgfr.py",
       "replace_boogu_*",
       "shift_boogu_silu_linear_inputs"
     ],
@@ -75,7 +64,6 @@
   },
   "remaining_external_gates": [
     "Flux.1 and QwenImage model weights/calibration samples are not present locally",
-    "The standard Flux2 Klein 9B distilled snapshot is incomplete locally, so that non-SGFR variant retains legacy patches",
     "full Boogu/Klein single-GPU versus four-GPU scale and branch A/B was not run"
   ]
 }

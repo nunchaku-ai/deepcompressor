@@ -8,6 +8,10 @@ from deepcompressor.quantizer.config.base import QuantizerConfig
 from deepcompressor.quantizer.impl.simple import simple_quantize
 from deepcompressor.quantizer.processor import Quantizer
 
+
+from pathlib import Path
+
+_DATA_DIR = Path(__file__).resolve().parent / "data"
 SCALE_DTYPE = QuantDataType.from_str("sfp8_e4m3_nan")
 
 
@@ -34,7 +38,7 @@ def test_off_by_default_is_todays_behaviour():
     unset = _quantizer().quantize(weight, return_with_dequant=True).data
     explicit = _quantizer().quantize(weight, return_with_dequant=True, scale_sweep=False).data
     assert torch.equal(unset, explicit)
-    baseline = torch.load("/root/deepcompressor/runs/probe/scale_sweep_baseline.pt", weights_only=True)
+    baseline = torch.load(str(_DATA_DIR / "scale_sweep_baseline.pt"), weights_only=True)
     assert torch.equal(baseline["weight"], weight)
     assert torch.equal(baseline["dequantized"], unset)
 
@@ -92,7 +96,7 @@ def test_imatrix_off_keeps_the_unweighted_sweep():
     weight = _weight()
     swept = _quantizer().quantize(weight, return_with_dequant=True, scale_sweep=True).data
     baseline = torch.load(
-        "/root/deepcompressor/runs/probe/scale_sweep_unweighted_baseline.pt", weights_only=True
+        str(_DATA_DIR / "scale_sweep_unweighted_baseline.pt"), weights_only=True
     )
     assert torch.equal(baseline["weight"], weight)
     assert torch.equal(baseline["dequantized"], swept)

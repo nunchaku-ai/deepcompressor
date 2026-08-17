@@ -12,6 +12,7 @@ the graph a randomly initialised NaDiT draws is the graph the real one draws.
 
 import argparse
 import importlib.util
+import os
 import json
 import sys
 import types
@@ -19,8 +20,8 @@ import typing as tp
 
 import torch
 
-SEEDVR_ROOT = "/root/seedvr2-video-optimize/SeedVR"
-REPO = "/root/deepcompressor"
+SEEDVR_ROOT = os.environ.get("SEEDVR2_ROOT", "./SeedVR")
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def load_model_outline():

@@ -176,7 +176,6 @@ wandb/
 
 # Local model assets and generated diffusion artifacts
 /Boogu-Image/
-/strongglassreflectionremoval/
 /datasets/
 /outputs/
 /save_model/

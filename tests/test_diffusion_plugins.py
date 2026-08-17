@@ -81,10 +81,6 @@ class DiffusionPluginTest(unittest.TestCase):
             klein.automatic_graph_spec_path(DiffusionPipelineConfig(name="flux2-klein-9b-distilled")),
             "",
         )
-        sgfr = model_plugin_registry.get("flux2-klein-9b-distilled-sgfr")
-        self.assertEqual(type(sgfr).__name__, "SgfrPlugin")
-        sgfr_config = DiffusionPipelineConfig(name="flux2-klein-9b-distilled-sgfr")
-        self.assertEqual(len(sgfr.cache_identity(sgfr_config)), 16)
         boogu = model_plugin_registry.get("boogu-image-0.1-edit-turbo")
         self.assertTrue(boogu.automatic_graph_transforms)
         self.assertTrue(boogu.export_spec.flat_modules)
@@ -99,22 +95,6 @@ from deepcompressor.app.diffusion.models import model_plugin_registry
 plugin = model_plugin_registry.get('boogu-image-0.1-edit-turbo')
 assert type(plugin).__name__ == 'BooguPlugin'
 assert not any(name == 'boogu' or name.startswith('boogu.') for name in sys.modules)
-"""
-        result = subprocess.run(
-            [sys.executable, "-c", code],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_selecting_sgfr_plugin_does_not_import_optional_pipeline(self) -> None:
-        code = """
-import sys
-from deepcompressor.app.diffusion.models import model_plugin_registry
-plugin = model_plugin_registry.get('flux2-klein-9b-distilled-sgfr')
-assert type(plugin).__name__ == 'SgfrPlugin'
-assert 'sgfr_glass_removal_pipeline' not in sys.modules
 """
         result = subprocess.run(
             [sys.executable, "-c", code],
@@ -163,10 +143,6 @@ assert 'sgfr_glass_removal_pipeline' not in sys.modules
                 "max_input_image_side_length",
                 "seed",
             },
-        )
-        self.assertEqual(
-            {field.name for field in dataclasses.fields(declared["sgfr"])},
-            {"model_root", "klein_cache_dir", "classifier", "mask_fusion", "merge_lora"},
         )
         self.assertNotIn("dit", declared)
 
