@@ -130,6 +130,22 @@ def _build_qwenimage():
     )
 
 
+def _build_zimage():
+    from diffusers.models.transformers.transformer_z_image import ZImageTransformer2DModel
+
+    return ZImageTransformer2DModel(
+        in_channels=4,
+        dim=32,
+        n_layers=1,
+        n_refiner_layers=1,
+        n_heads=2,
+        n_kv_heads=2,
+        cap_feat_dim=16,
+        axes_dims=[4, 6, 6],
+        axes_lens=[64, 32, 32],
+    )
+
+
 BUILDERS = {
     "flux": _build_flux,
     "sd3": _build_sd3,
@@ -138,6 +154,7 @@ BUILDERS = {
     "wan": _build_wan,
     "flux2": _build_flux2,
     "qwenimage": _build_qwenimage,
+    "zimage": _build_zimage,
 }
 
 

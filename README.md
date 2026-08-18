@@ -79,7 +79,7 @@ Every refactor step above was gated the same way: the full test suite, plus a bi
 | `qwenimage` | Qwen-Image |
 | `minimax_h3` | MiniMax H3 text/image-to-video (the framework's stress test) |
 | `seedvr2` | SeedVR2 video restoration (registered on demand via `import_plugin`, not a builtin) |
-| `zimage` | Z-Image |
+| `zimage` | Z-Image — main stack quantized; the two refiner stacks are declared as extras and kept at embed precision, because the struct vocabulary holds two block stacks and Z-Image has three parallel ones |
 | `generic` | Anything diffusers can describe with standard block stacks |
 
 Plus the upstream recipes for SANA, PixArt-Σ, and SD3 families.
