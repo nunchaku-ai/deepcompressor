@@ -336,5 +336,9 @@ class LongbenchScorer:
 
 
 # Initialize the evaluator task2prompt by loading the json file
-with open(os.path.join(os.path.dirname(__file__), "task2prompt.json")) as f:
+# encoding is explicit because this file is UTF-8 with CJK text and the default is
+# locale-dependent: on Windows it is cp1252, and the read dies at import time with
+# "UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d". The sibling write at line 123
+# already passes encoding="utf-8"; this read was missed.
+with open(os.path.join(os.path.dirname(__file__), "task2prompt.json"), encoding="utf-8") as f:
     LongbenchEvaluator.task2prompt = json.load(f)
