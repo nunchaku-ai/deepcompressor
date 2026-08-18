@@ -181,13 +181,19 @@ def ptq(  # noqa: C901
         if load_from:
             logger.info(f"- Loading smooth scales from {load_from}")
             smooth_cache = torch.load(load_from, map_location=load_device)
-            if load_model:
+            if load_model and probe_weights is None:
                 # The checkpoint's weights are already smoothed; only the runtime half --
                 # hooks and cache-key attributes -- is missing. Folding here would have to
                 # be corrected by the later state-dict load, which is exactly the ordering
                 # dependence the runtime application exists to remove.
                 apply_diffusion_smooth_runtime(model, config, smooth_cache)
             else:
+                # A probe's reference is the smoothed-but-unquantized weight, and the probe
+                # keeps the smoothing hook running under it: reference = (W*s)(x/s) = Wx. That
+                # weight exists nowhere on disk -- the checkpoint holds the quantized one -- so
+                # it is produced by folding, exactly, and the state-dict load that follows
+                # replaces it. Snapshotting the unfolded weight instead put every hooked module
+                # off by its own scale and reported the largest scales as the most broken.
                 smooth_diffusion(model, config, smooth_cache=smooth_cache)
         else:
             logger.info("- Generating smooth scales")
@@ -356,7 +362,6 @@ def main(config: DiffusionPtqRunConfig, logging_level: int = tools.logging.DEBUG
         save_model = False
     if "nf4" not in config.pipeline.name and "gguf" not in config.pipeline.name:
         model = prepared.model
-        print(model.config)
         tools.logging.Formatter.indent_dec()
         model = ptq(
             model,

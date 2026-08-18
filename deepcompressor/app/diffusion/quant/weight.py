@@ -283,9 +283,18 @@ def _quantize_block_weights_across_ranks(
     return scale_state_dict if return_with_scale_state_dict else {}
 
 
+def _weight_quantizer_enabled(config: DiffusionQuantConfig, module_key: str) -> bool:
+    """Whether the configuration quantizes weights under this key -- the same test the range
+    calibration applies before it writes a quantizer, so a check built on it agrees with the cache."""
+    config_wgts = config.wgts
+    if config.enabled_extra_wgts and config.extra_wgts.is_enabled_for(module_key):
+        config_wgts = config.extra_wgts
+    return DiffusionWeightQuantizer(config_wgts, develop_dtype=config.develop_dtype, key=module_key).is_enabled()
+
+
 @torch.inference_mode()
 def _assert_quantizers_are_covered(
-    layer: tp.Any, quantizer_state_dict: dict[str, dict[str, torch.Tensor]]
+    layer: tp.Any, config: DiffusionQuantConfig, quantizer_state_dict: dict[str, dict[str, torch.Tensor]]
 ) -> None:
     """Every weight this block would quantize has to have settings, or it is silently skipped.
 
@@ -293,11 +302,17 @@ def _assert_quantizers_are_covered(
     produces no task, raises nothing, and stays in full precision. A cache written against a
     different structure -- a graph transform that fused something differently, a model that has
     since gained a projection -- is exactly the shape that misses a few and covers the rest.
+
+    Only the weights the configuration quantizes count. A block can carry modules the role table
+    keeps in full precision -- a UNet block holds its resnets' time projections and its
+    transformer's proj_in beside the attention -- and their absence from the cache is the
+    configuration's decision, not a gap.
     """
     wanted = [
         group.module_names[index]
         for group in iter_projection_groups(layer)
         for index in range(len(group))
+        if _weight_quantizer_enabled(config, group.member_keys[index])
     ]
     uncovered = [name for name in wanted if name not in quantizer_state_dict]
     if not uncovered or len(uncovered) == len(wanted):
@@ -351,7 +366,7 @@ def quantize_diffusion_block_weights(
         for index in range(len(group))
         if group.module_names[index] in quantizer_state_dict
     ]
-    _assert_quantizers_are_covered(layer, quantizer_state_dict)
+    _assert_quantizers_are_covered(layer, config, quantizer_state_dict)
 
     tools.logging.Formatter.indent_inc()
     try:

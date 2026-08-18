@@ -557,14 +557,21 @@ def build_payload(
     after_trace: GraphTrace,
 ) -> dict[str, tp.Any]:
     """Assemble what the viewer needs: one before/after subtree per block, plus the replace summary."""
+    def split_block_name(name: str) -> tuple[str, int | None]:
+        """``family.index`` for a stacked block; a UNet's ``mid_block`` is a family of one with no index."""
+        family, _, index = name.rpartition(".")
+        if family and index.isdigit():
+            return family, int(index)
+        return name, None
+
     families: dict[str, list[str]] = {}
     for block in struct.block_structs:
-        families.setdefault(block.name.rsplit(".", 1)[0], []).append(block.name)
+        families.setdefault(split_block_name(block.name)[0], []).append(block.name)
 
     views: list[dict[str, tp.Any]] = [{"id": "__outside__", "label": "Outside the blocks", "family": "", "index": None}]
     for family, members in families.items():
         for name in members:
-            views.append({"id": name, "label": name, "family": family, "index": int(name.rsplit(".", 1)[1])})
+            views.append({"id": name, "label": name, "family": family, "index": split_block_name(name)[1]})
 
     blocks = [block.name for members in families.values() for block in struct.block_structs if block.name in members]
     trees: dict[str, dict[str, tp.Any]] = {}

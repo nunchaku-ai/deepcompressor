@@ -58,19 +58,25 @@ class WeightCacheCoverageTest(unittest.TestCase):
     """
 
     class _Group:
-        def __init__(self, names):
+        def __init__(self, names, keys=None):
             self.module_names = names
+            self.member_keys = keys or ["quantized"] * len(names)
 
         def __len__(self):
             return len(self.module_names)
 
-    def _check(self, held, wanted=("a", "b", "c")):
+    def _check(self, held, wanted=("a", "b", "c"), keys=None, disabled=()):
         from unittest.mock import patch
 
         from deepcompressor.app.diffusion.quant import weight
 
-        with patch.object(weight, "iter_projection_groups", lambda layer: [self._Group(list(wanted))]):
-            weight._assert_quantizers_are_covered(object(), {name: {} for name in held})
+        # The guard asks the configuration which keys quantize weights at all; a key it keeps
+        # in full precision is not counted as wanted. Stub that question by key name.
+        with (
+            patch.object(weight, "iter_projection_groups", lambda layer: [self._Group(list(wanted), keys)]),
+            patch.object(weight, "_weight_quantizer_enabled", lambda config, key: key not in disabled),
+        ):
+            weight._assert_quantizers_are_covered(object(), object(), {name: {} for name in held})
 
     def test_a_cache_missing_one_weight_is_refused_by_name(self) -> None:
         with self.assertRaises(RuntimeError) as raised:
@@ -84,6 +90,17 @@ class WeightCacheCoverageTest(unittest.TestCase):
     def test_a_block_this_configuration_does_not_quantize_passes(self) -> None:
         """None present is a decision; some present and some missing is a gap."""
         self._check(held=())
+
+    def test_a_weight_the_configuration_keeps_in_full_precision_is_not_a_gap(self) -> None:
+        """A UNet block holds its resnets' time projections and its transformer's proj_in beside
+        the attention. The role table keeps those in bf16, so the cache never mentions them; the
+        guard must not read their absence as a hole in the cache."""
+        self._check(
+            held=("a", "c"),
+            wanted=("a", "b", "c"),
+            keys=["attn", "time_proj", "attn"],
+            disabled=("time_proj",),
+        )
 
 
 class QuantizedTensorTest(unittest.TestCase):
