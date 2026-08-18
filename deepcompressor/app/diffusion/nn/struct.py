@@ -2206,7 +2206,15 @@ del _struct_cls
 
 
 def register_plugin_struct_factories(plugin: tp.Any) -> None:
-    """Route the module types a model plugin declares to the generic struct constructors."""
+    """Route the module types a model plugin declares to the generic struct constructors.
+
+    First claim wins. The core registers its own routing -- the UNet families,
+    ``Transformer2DModel`` -- at import time, before any plugin binds, and a plugin that
+    declares one of those types is naming it for pipeline resolution, not volunteering to
+    re-describe its structure: blindly rerouting it through the DiT tables is how an SD
+    plugin would break UNet construction. Skipping already-claimed types also makes binding
+    idempotent, so registering a plugin after the factories are bound, or binding twice,
+    changes nothing."""
 
     def declared(hook: str) -> tuple[type, ...]:
         try:
@@ -2214,7 +2222,20 @@ def register_plugin_struct_factories(plugin: tp.Any) -> None:
         except ImportError:
             return ()
 
+    def claimed(module_type: type, *tables: type) -> bool:
+        return any(module_type in getattr(table, "_factories", {}) for table in tables)
+
     denoiser_types = declared("model_types") + declared("pipeline_types")
+    # The claim check is a snapshot taken before this plugin registers anything: a denoiser
+    # type checks against every family's table, not only the target's, because the UNet
+    # families live in UNetStruct's table and the DiT tables having no entry for them is
+    # exactly why an unchecked registration would capture them. Snapshotting first is what
+    # lets this plugin's own types land in both the model table and the DiT table.
+    already_claimed = {
+        module_type
+        for module_type in denoiser_types
+        if claimed(module_type, DiffusionModelStruct, DiTStruct, UNetStruct)
+    }
     for struct_cls, module_types in (
         (DiffusionModelStruct, denoiser_types),
         (DiTStruct, denoiser_types),
@@ -2222,8 +2243,14 @@ def register_plugin_struct_factories(plugin: tp.Any) -> None:
         (DiffusionAttentionStruct, declared("attention_types")),
         (DiffusionFeedForwardStruct, declared("feed_forward_types")),
     ):
-        if module_types:
-            struct_cls.register_factory(module_types, struct_cls._default_construct, overwrite=True)
+        for module_type in module_types:
+            if struct_cls in (DiffusionModelStruct, DiTStruct):
+                if module_type in already_claimed:
+                    continue
+            elif claimed(module_type, struct_cls):
+                continue
+            if not claimed(module_type, struct_cls):
+                struct_cls.register_factory(module_type, struct_cls._default_construct)
 
 
 DiffusionAttentionStruct.register_factory(Attention, DiffusionAttentionStruct._default_construct)
