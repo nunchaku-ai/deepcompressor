@@ -80,7 +80,7 @@ Every refactor step above was gated the same way: the full test suite, plus a bi
 | `minimax_h3` | MiniMax H3 text/image-to-video (the framework's stress test) |
 | `seedvr2` | SeedVR2 video restoration (registered on demand via `import_plugin`, not a builtin) |
 | `zimage` | Z-Image — main stack quantized; the two refiner stacks are declared as extras and kept at embed precision, because the struct vocabulary holds two block stacks and Z-Image has three parallel ones |
-| `sd_unet` | Stable Diffusion 1.5 / SDXL / SDXL-Turbo — the UNet families, routed through the plugin front door onto the UNet struct machinery, skip-connection convolutions split per input source (`ConcatConv`) so each segment gets its own scale |
+| `sd_unet` | Stable Diffusion 1.5 / SDXL / SDXL-Turbo — the UNet families, routed through the plugin front door onto the UNet struct machinery. The shipped recipe quantizes what Nunchaku's SDXL engine can run low-bit — the linears inside the transformer blocks — and keeps the resnet convolutions (57% of SD 1.5's parameters) and cross-attention K/V in full precision, as the engine does. Nunchaku supports SDXL; SD 1.5 has no engine target yet |
 | `generic` | Anything diffusers can describe with standard block stacks |
 
 Plus the upstream recipes for SANA, PixArt-Σ, and SD3 families.
