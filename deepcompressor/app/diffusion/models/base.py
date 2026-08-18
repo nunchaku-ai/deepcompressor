@@ -548,6 +548,7 @@ class ModelPluginRegistry:
             ".boogu",
             ".minimax_h3",
             ".zimage",
+            ".sd_unet",
         ):
             importlib.import_module(module, __package__)
 

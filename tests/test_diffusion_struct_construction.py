@@ -130,6 +130,23 @@ def _build_qwenimage():
     )
 
 
+def _build_sd_unet():
+    from diffusers import UNet2DConditionModel
+
+    return UNet2DConditionModel(
+        sample_size=8,
+        in_channels=4,
+        out_channels=4,
+        block_out_channels=(8, 16),
+        layers_per_block=1,
+        norm_num_groups=8,
+        down_block_types=("DownBlock2D", "CrossAttnDownBlock2D"),
+        up_block_types=("CrossAttnUpBlock2D", "UpBlock2D"),
+        cross_attention_dim=16,
+        attention_head_dim=2,
+    )
+
+
 def _build_zimage():
     from diffusers.models.transformers.transformer_z_image import ZImageTransformer2DModel
 
@@ -155,6 +172,7 @@ BUILDERS = {
     "flux2": _build_flux2,
     "qwenimage": _build_qwenimage,
     "zimage": _build_zimage,
+    "sd-unet": _build_sd_unet,
 }
 
 

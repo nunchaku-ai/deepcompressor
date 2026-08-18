@@ -1,0 +1,29 @@
+pipeline:
+  name: sd1.5
+  dtype: torch.float16
+eval:
+  num_steps: 50
+  guidance_scale: 7.5
+  protocol: pndm{num_steps}-g{guidance_scale}
+quant:
+  calib:
+    batch_size: 16
+  wgts:
+    calib_range: &range_calib
+      {element_batch_size: 64, sample_batch_size: 16, element_size: 512, sample_size: -1}
+    low_rank:
+      sample_batch_size: 16
+      sample_size: -1
+  ipts:
+    calib_range: *range_calib
+  opts:
+    calib_range: *range_calib
+  smooth:
+    proj:
+      element_batch_size: -1
+      sample_batch_size: 16
+      element_size: -1
+      sample_size: -1
+    attn:
+      sample_batch_size: 16
+      sample_size: -1
