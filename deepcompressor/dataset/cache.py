@@ -264,6 +264,11 @@ class BaseCalibCacheLoader(ABC):
                 named_layers[layer_name] = module
                 module_names[layer_name] = []
                 forward_cache[layer_name] = []
+                # A layer with nothing to cache still gets visited: a UNet down block that
+                # is all resnet convolutions has no cached module once the convolutions are
+                # kept in full precision, and the visit below indexes these by layer name.
+                cache[layer_name] = {}
+                hook_args[layer_name] = []
             if layers is None or (layer_name and module_name.startswith(layer_name)):
                 # we only cache modules in the layer
                 needs_inputs = needs_inputs_fn(module_name, module)
