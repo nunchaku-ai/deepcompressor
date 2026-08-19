@@ -35,7 +35,8 @@ Every refactor step above was gated the same way: the full test suite, plus a bi
 
 ## What it does
 
-- **Weight quantization**: NVFP4 / INT4 / INT8 with SVDQuant low-rank branches, projection smoothing (SmoothQuant-style grid search), GPTQ with optional per-rank task parallelism, and an FP8-E4M3 scale sweep that picks the last-level scale by reconstruction error instead of by rounding.
+- **Weight quantization**: NVFP4 / INT4 / INT8 (and MXFP4, fake-quant only) with SVDQuant low-rank branches, projection smoothing (SmoothQuant-style grid search), GPTQ with optional per-rank task parallelism, and an FP8-E4M3 scale sweep that picks the last-level scale by reconstruction error instead of by rounding.
+- **Block Hadamard rotation at the quantization boundary** (`quant.wgts.rotation`, after [FP-Quant](https://arxiv.org/abs/2509.23202)'s micro-rotation): every `G`-wide block of a target's input channels is rotated by one Hadamard — `W ← W·M` folded once, `x ← x·M` by a hook placed after the smoothing scale and before the low-rank branch — so the range search, the branch and GPTQ all work in a basis where a heavy-tailed input (the GEGLU/SwiGLU down projection) is closer to Gaussian, and the Hessian is already `MᵀHM`. It differs from upstream's `quant.rotation` in every way that matters for a saved checkpoint: block-wise (`G` = 64 for INT4, 32 for MXFP4) rather than one full-width transform per hidden dimension, applied *after* smoothing rather than before it, recorded per module in `rotate.pt` and rebuilt from that record instead of recomputed from the config, and refused for NVFP4, where it measures worse. On DreamShaper 7 INT4 the rotated modules' output error goes 14.2% → 8.1% and the worst module in the model 18.1% → 13.3%; see [`docs/rotation_stage.md`](docs/rotation_stage.md). Fake-quant only until an inference engine grows the online rotation.
 - **Activation quantization**: FP4 / FP8 / INT with per-group scaling, calibrated from the same streamed pass.
 - **Multi-GPU calibration, every stage**: sample sharding across ranks for all passes, plus three task-parallel axes — smoothing candidates, low-rank SVD branches, GPTQ key modules. The GPTQ axis is exact by construction (a block's key modules are independent under GPTQ, each building its Hessian from its own cached input); sample sharding was verified bitwise against a single-rank run on FLUX.2 Klein. This is the difference between a model being quantizable and not.
 - **Models larger than the device**: memory-mapped weights on disk, one block resident at a time, host memory flat regardless of model size.
@@ -63,12 +64,11 @@ Every refactor step above was gated the same way: the full test suite, plus a bi
     examples/diffusion/configs/model/flux2-klein.yaml \
     examples/diffusion/configs/svdquant/nvfp4.yaml \
     --checkpoint nvfp4=runs/.../model \
-    --checkpoint w4a8=runs/.../model-w4a8 \
-    --sample 0 --sample 7 \
+    --sample 0 \
     --output reports/klein-probe.html
   ```
 
-  Every checkpoint is measured on every sample into a single page — which module hurt, whether its low-rank branch absorbed the outliers, and what a different recipe actually moved are a dropdown away, not a rerun.
+  `--checkpoint` and `--sample` repeat: give several and every checkpoint is measured on every sample into a single page — which module hurt, whether its low-rank branch absorbed the outliers, and what a different recipe actually moved are a dropdown away, not a rerun. Two checkpoints that need different configs are probed separately and their `measurements.json` merged with `--redraw`. See [`docs/probe_fakequant.md`](docs/probe_fakequant.md).
 
 ### Models in tree
 
@@ -153,6 +153,8 @@ The H3 plugin (`deepcompressor/app/diffusion/models/minimax_h3.py`) is the maxim
 | [`docs/architecture.md`](docs/architecture.md) | How the system is put together — layers, the life of a run, stage IO, memory, parallel axes |
 | [`docs/large_models.md`](docs/large_models.md) | Quantizing a model larger than the GPU: which knob for which symptom |
 | [`docs/graph_export.md`](docs/graph_export.md) | Drawing the graph the calibrator sees, before and after the transforms |
+| [`docs/probe_fakequant.md`](docs/probe_fakequant.md) | The fake-quant probe: running it, reading the page, comparing checkpoints, what the numbers mean |
+| [`docs/rotation_stage.md`](docs/rotation_stage.md) | The block Hadamard rotation stage: when it helps, how to turn it on, what it writes, how it rebuilds |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Symptom to cause, indexed by the actual error text |
 
 ## Relationship to the original DeepCompressor
@@ -160,11 +162,13 @@ The H3 plugin (`deepcompressor/app/diffusion/models/minimax_h3.py`) is the maxim
 - **Lineage**: forked from [mit-han-lab/deepcompressor](https://github.com/mit-han-lab/deepcompressor) at v0.1.0; upstream history is preserved in this repository.
 - **Compatibility**: configuration format, recipe files (`svdquant/nvfp4.yaml`, `svdquant/gptq.yaml`, ...), and artifact layout (`model.pt` / `scale.pt` / stage caches) are carried over. Quantization numerics are bit-preserved through the refactor, with one intentional change:
 - **`quant.calib.apply_on_device`** (default `true`) makes cache-warm runs bit-identical to cache-cold runs. To reproduce artifacts produced by the original code (or this fork's history) from their stage caches, set it to `false`.
+- **`quant.wgts.rotation`** is new and off by default; with it off, every path is unchanged and every existing cache path resolves as before. Upstream's model-wide `quant.rotation` stage is still there and still does what it did.
 ## Acknowledgements
 
 - [**mit-han-lab/deepcompressor**](https://github.com/mit-han-lab/deepcompressor) — the quantization science this fork is built on: SVDQuant, the smoothing search, the NVFP4 recipes. This fork is about the engineering around it.
 - [**vllm-project/llm-compressor**](https://github.com/vllm-project/llm-compressor) — its sequential, layer-at-a-time calibration pipeline is the design the streaming/offload architecture here follows: hold one block on the device, calibrate it against cached activations, move on.
 - [**NVIDIA/TensorRT-Model-Optimizer**](https://github.com/NVIDIA/TensorRT-Model-Optimizer) — its approach to memory-bounded PTQ on models larger than the device informed the disk-backed weight store and the commit-after-visit overlay design.
+- [**IST-DASLab/FP-Quant**](https://github.com/IST-DASLab/FP-Quant) ([arXiv:2509.23202](https://arxiv.org/abs/2509.23202)) — the block-level Hadamard rotation at the quantization boundary (`quant.wgts.rotation`) follows its MR-GPTQ construction: rotate each `G`-wide block of the input, quantize the rotated weight with an error-compensating loop whose Hessian is built from rotated activations, and keep the rotation as a per-module record. Its paper's finding that the rotation costs accuracy under NVFP4 while helping wider-scaled formats is what this fork measured again and turned into a refusal.
 
 If you use this, cite the SVDQuant authors:
 

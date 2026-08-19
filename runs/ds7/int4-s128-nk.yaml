@@ -1,0 +1,10 @@
+# DreamShaper 7, W4A4 int4 SVDQuant+GPTQ, 128 samples, current (Nunchaku-aligned) recipe,
+# no rotation. The A of the int4-s128-rot64.yaml A/B; both load the same smooth.pt.
+save_model: runs/ds7/int4-s128-nk-model
+skip_gen: true
+skip_eval: true
+quant:
+  calib:
+    num_samples: 128
+    batch_size: 8
+    num_workers: 0
