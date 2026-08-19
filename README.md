@@ -55,7 +55,7 @@ Every refactor step above was gated the same way: the full test suite, plus a bi
   python -m tools.graph_viewer.bundle_outline flux2-klein -o reports/klein-outline.html
   ```
 
-  The second command folds the payload into the page, so the result is a single file that opens from disk — which matters, because "is this new plugin's structure right?" is a question you ask someone else.
+  The second command folds the payload into the page, so the result is a single file that opens from disk — which matters, because "is this new plugin's structure right?" is a question you ask someone else. See [`docs/model_outline.md`](docs/model_outline.md).
 
   After quantizing, a **fake-quant probe** renders per-module figures in the style of the SVDQuant paper, for any set of saved checkpoints:
 
@@ -153,6 +153,7 @@ The H3 plugin (`deepcompressor/app/diffusion/models/minimax_h3.py`) is the maxim
 | [`docs/architecture.md`](docs/architecture.md) | How the system is put together — layers, the life of a run, stage IO, memory, parallel axes |
 | [`docs/large_models.md`](docs/large_models.md) | Quantizing a model larger than the GPU: which knob for which symptom |
 | [`docs/graph_export.md`](docs/graph_export.md) | Drawing the graph the calibrator sees, before and after the transforms |
+| [`docs/model_outline.md`](docs/model_outline.md) | The outline viewer: every module of the denoiser with its quantization config, scale group and provenance, before a run |
 | [`docs/probe_fakequant.md`](docs/probe_fakequant.md) | The fake-quant probe: running it, reading the page, comparing checkpoints, what the numbers mean |
 | [`docs/rotation_stage.md`](docs/rotation_stage.md) | The block Hadamard rotation stage: when it helps, how to turn it on, what it writes, how it rebuilds |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Symptom to cause, indexed by the actual error text |
