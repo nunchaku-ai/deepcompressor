@@ -89,7 +89,7 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
         self.unsigned_ipts = self.ipts.for_unsigned()
 
     def _apply_recipe(self) -> None:
-        if self.format and self.format not in ("int4", "nvfp4"):
+        if self.format and self.format not in ("int4", "nvfp4", "mxfp4"):
             raise ValueError(f"Unknown quantization format: {self.format}")
         if self.preset and self.preset not in ("accurate", "fast"):
             raise ValueError(f"Unknown quantization preset: {self.preset}")

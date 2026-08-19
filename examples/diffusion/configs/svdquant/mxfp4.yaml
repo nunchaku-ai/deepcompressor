@@ -1,0 +1,46 @@
+# MXFP4 (OCP Microscaling): e2m1 elements, blocks of 32 sharing one e8m0 (power-of-two) scale.
+#
+# Differs from nvfp4.yaml in exactly the three places the format differs: the block is 32
+# wide, the block scale is a pure exponent (uexp8: log2 -> floor -> exp2, which is what
+# simple_quantize does for an exponent dtype), and there is no second-level fp32 scale.
+# The e8m0 scale is the coarser of the two: it can be off by up to a factor of two, which
+# is why this format -- unlike NVFP4 -- benefits from a Hadamard rotation of the block
+# (see docs/rotation_demo.md). No inference engine in this repository's backends runs
+# MXFP4 yet; this is a fake-quantization recipe for study.
+quant:
+  format: mxfp4
+  wgts:
+    dtype: sfp4_e2m1_all
+    group_shapes:
+    - - 1
+      - 32
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - uexp8_all
+  ipts:
+    static: false
+    dtype: sfp4_e2m1_all
+    group_shapes:
+    - - 1
+      - 32
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - uexp8_all
+  enable_extra_wgts: true
+  extra_wgts:
+    dtype: sint4
+    group_shapes:
+    - - 1
+      - 64
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - null
+    includes:
+    - transformer_norm
+    - transformer_add_norm
