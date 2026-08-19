@@ -26,6 +26,7 @@ from .config import DiffusionQuantConfig
 from .lowrank import apply_diffusion_branch_runtime, build_low_rank_branch_tasks, execute_low_rank_branch_tasks
 from .quantizer import DiffusionWeightQuantizer
 from .layer_visit import build_apply_residency, iter_layer_activations
+from .rotate import RotationRecord, apply_diffusion_rotation_runtime
 from .sample_sharding import gptq_task_parallel_enabled
 from .stage_checkpoint import StageCheckpoint
 from .utils import get_needs_inputs_fn, num_visited_layers
@@ -741,6 +742,7 @@ def load_diffusion_weights_state_dict(
     config: DiffusionQuantConfig,
     state_dict: dict[str, torch.Tensor],
     branch_state_dict: dict[str, dict[str, torch.Tensor]] | None = None,
+    rotation_state_dict: dict[str, RotationRecord] | None = None,
 ) -> None:
     """Load the state dict of the weights of a diffusion model.
 
@@ -753,6 +755,9 @@ def load_diffusion_weights_state_dict(
             The state dict of the weights.
         branch_state_dict (`dict[str, dict[str, torch.Tensor]]`):
             The state dict of the low-rank branches.
+        rotation_state_dict (`dict[str, RotationRecord]`, *optional*, defaults to `None`):
+            The block Hadamard rotation records (``rotate.pt``); the saved weights already hold
+            ``W M``, so only the input hooks are installed from it.
     """
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)
@@ -761,6 +766,13 @@ def load_diffusion_weights_state_dict(
     # point: the branch hooks are attached without touching the weights, so nothing here
     # depends on a later load overwriting a transient wrong state.
     model.module.load_state_dict(state_dict)
+    if config.enabled_wgts and config.wgts.enabled_rotation:
+        if rotation_state_dict is None:
+            raise ValueError(
+                "quant.wgts.rotation is enabled but no rotation records were given; a checkpoint written with "
+                "the rotation carries rotate.pt beside model.pt, and its weights are only meaningful with it"
+            )
+        apply_diffusion_rotation_runtime(model, config, rotation_state_dict)
     if config.enabled_wgts and config.wgts.enabled_low_rank:
         assert branch_state_dict is not None
         apply_diffusion_branch_runtime(model, config, branch_state_dict)

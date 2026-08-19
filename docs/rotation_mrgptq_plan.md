@@ -17,6 +17,41 @@ already flattened the outliers; what remains is 4-bit resolution on a heavy-tail
 what a rotation applied *at the quantization boundary* is for.
 
 ---
+> **Status (2026-08-19): phases 0 and 2 have landed.** The stage exists as `quant.wgts.rotation`
+> (`examples/diffusion/configs/svdquant/rotate-g64.yaml`, `rotate-g32.yaml`), the algebra and
+> plumbing are gated by `tests/test_micro_rotation.py`, and a DreamShaper 7 INT4 A/B is recorded
+> in §7 below. Four decisions differ from the text of §3 and are the ones to read first:
+>
+> 1. **A stage of its own, not a `prepare_layer_fn` inside the layer visit.** The fold needs no
+>    activations, and putting it inside the first weight pass would have left the *warm* paths
+>    unrotated -- a cached `branch.pt` is replayed onto the weight through
+>    `calibrate_diffusion_block_low_rank_branch` without any visit -- so the branch would have been
+>    subtracted from `W` while it was fitted on `W M`. `ptq()` now runs
+>    `rotate_diffusion_weights` between smoothing and the original-weight snapshot, under
+>    `build_apply_residency`, and everything after it reads the rotated basis. The weight-store
+>    commit of the next iterating pass writes the folded weight, exactly as it does for the folded
+>    smoothing scale.
+> 2. **No ordered rebuild contract.** §3(b) proposed "rotation applier last"; that is wrong for the
+>    branch, whose pre-hook must read the *rotated* input. Instead
+>    `calib/rotate.py::settle_input_hook_order` puts smoothing scale, rotation, branch in that order
+>    on the module's pre-hook registry, and every installer -- the smoothing runtime applier included
+>    -- calls it. The contract stays *load the weights + the three appliers, in any order*, and
+>    `tests/test_micro_rotation.py::InputHookOrderTest` runs all six installation orders.
+> 3. **Fingerprint through the cache path, not `generate_dirnames`.** The rotation component
+>    (`w.rot.g64/w.rot.include.[fdp]`) is inserted after `smooth` in `generate_cache_dirpath`, so
+>    `smooth.pt` stays shared and `branch.pt`, `wgts.pt`, `acts.pt` move; the resume fingerprint in
+>    `build_stage_checkpoints` appends the same component.
+> 4. **Includes are roles.** `includes: [ffn_down_proj]` expands through the default key map to
+>    `down_/mid_/up_ffn_down_proj` on a UNet, as the extra-weight includes do; a plan that ends up
+>    naming no module is an error, not an empty `rotate.pt`. (The first DS7 run wrote an empty
+>    record and quantized everything unrotated in perfect silence, which is the audit's finding §3
+>    all over again; the guard came out of that.)
+>
+> Also: `ptq()` refuses a `model.pt` whose `rotate.pt` presence disagrees with the configuration,
+> `load_diffusion_weights_state_dict` takes the records, the probe describes the hook as
+> `input rotation` and keeps it running under the reference forward, and the export side (§4) is
+> untouched -- still fake-quant only.
+
 > **Status (2026-08-18): phase 1 was run ahead of phases 0 and 2, as a standalone measurement
 > on captured activations -- see `docs/rotation_demo.md`. Its verdict reshapes this plan:
 > rotation makes NVFP4 slightly worse in every configuration and on both models tried, and
@@ -374,3 +409,40 @@ Do not:
   is the only entry point, so that residency, commit and resume see it;
 - infer the record from the config at rebuild time. The record is what was done; the config is what
   was asked. They differ on the modules the visit never reached.
+
+---
+
+## 7. First run through the real stage: DreamShaper 7, INT4 g64, 2026-08-19
+
+Configs `runs/ds7/int4-s128-nk.yaml` (A) and `runs/ds7/int4-s128-rot64.yaml` (B), both on the
+Nunchaku-aligned recipe with `__default__ + int4 + gptq` and 128 calibration samples; B adds
+`svdquant/rotate-g64.yaml`. Both loaded the same `smooth.pt` from the shared cache (the rotation
+component sits after it in the path). Measured by `tools/diffusion/probe_fakequant.py` on
+calibration sample 0, each checkpoint rebuilt from disk through `ptq(load_dirpath=...)` -- so the
+numbers for B come through `rotate.pt`, `apply_diffusion_rotation_runtime` and the settled hook
+order (`activation smoother -> input rotation -> low-rank branch -> input quantizer`, as the probe
+lists them).
+
+The 16 rotated modules (`*.ff.net.2`, GEGLU down projection, 1280 -> 320/640/1280), relative
+error against the smoothed-and-rotated reference:
+
+| | weight | input | output |
+| --- | --- | --- | --- |
+| A, no rotation (median over 16) | 11.39% | 17.70% | 14.17% |
+| B, block Hadamard G=64 (median over 16) | 10.14% | **9.71%** | **8.05%** |
+| worst module, A -> B (`up_blocks.3.attentions.0...ff.net.2`) | 9.58 -> 8.85% | 16.36 -> 10.15% | 18.13 -> 12.13% |
+
+Every one of the 16 improved on all three columns; the input error roughly halves, which is what
+the standalone demo (`docs/rotation_demo.md`, 18.8% -> 12.8% on one tensor with everything on)
+predicted. Model-wide: median output error over the 128 quantized modules 7.71% -> 7.47%; worst
+module 18.13% -> 13.27%; the 112 non-target modules moved by -0.006 points on average, i.e. not
+at all beyond the different replayed inputs they see downstream.
+
+Cold/warm convergence (the `apply_on_device` criterion): a second run with every cache present --
+`rotate.pt`, `branch.pt` replayed through the warm apply path, GPTQ cold -- produced `model.pt`
+and `scale.pt` bit-identical to the cold run, 0 of 766 weights and 0 of 256 scales differing, on
+a different GPU of the same node.
+
+Not measured yet: images (both checkpoints exist under `runs/ds7/`), MXFP4 g32 through the stage,
+and the smoothing-under-rotation ablation §5 owes.
+

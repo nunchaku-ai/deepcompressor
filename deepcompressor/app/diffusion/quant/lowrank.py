@@ -187,7 +187,7 @@ def apply_diffusion_branch_runtime(
     Half of the rebuild contract: a saved ``model.pt`` carries the weights with the branch
     residuals already subtracted, so attaching with subtraction would remove them twice.
     Rebuild = load the weight state dict + `apply_diffusion_smooth_runtime` +
-    `apply_diffusion_branch_runtime`, in any order.
+    `apply_diffusion_rotation_runtime` + `apply_diffusion_branch_runtime`, in any order.
     """
     if not isinstance(model, DiffusionModelStruct):
         model = DiffusionModelStruct.construct(model)

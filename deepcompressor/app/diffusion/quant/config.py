@@ -14,6 +14,7 @@ from deepcompressor.calib.config import (
     SearchBasedCalibStrategy,
     SmoothTransfomerConfig,
 )
+from deepcompressor.data.dtype import QuantDataType
 from deepcompressor.data.utils.dtype import eval_dtype
 from deepcompressor.quantizer.config import QuantLowRankConfig
 from deepcompressor.utils.common import num2str
@@ -24,6 +25,17 @@ from .layers import LayerQuantOverride, expand_layer_overrides
 from .quantizer.config import DiffusionModuleQuantizerConfig
 
 __all__ = ["DiffusionQuantConfig"]
+
+
+def _looks_like_nvfp4(quantizer) -> bool:
+    """A 4-bit float element under an FP8 e4m3 block scale, whatever the recipe calls it."""
+    dtype = getattr(quantizer, "quant_dtype", None)
+    if not isinstance(dtype, QuantDataType) or not dtype.is_float_point or dtype.total_bits != 4:
+        return False
+    for scale_dtype in getattr(quantizer, "scale_dtypes", ()) or ():
+        if isinstance(scale_dtype, QuantDataType) and scale_dtype.exponent_bits == 4 and scale_dtype.mantissa_bits == 3:
+            return True
+    return False
 
 
 @configclass
@@ -87,6 +99,26 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 assert self.opts.smallest_group_shape[0] == -1, "static quantization requires batch group size to be -1"
         self.organize()
         self.unsigned_ipts = self.ipts.for_unsigned()
+        self._check_rotation()
+
+    def _check_rotation(self) -> None:
+        """Refuse the block Hadamard rotation where it is known not to help.
+
+        Measured (``docs/rotation_demo.md``): under NVFP4 -- a per-16 FP8 block scale -- the
+        rotation makes both the weight and the activation slightly worse in every configuration,
+        while it helps INT4 and MXFP4 substantially. Accepting it silently would cost accuracy and
+        an online transform for nothing, so it is an error rather than a warning.
+        """
+        if not (self.enabled_wgts and self.wgts.enabled_rotation):
+            return
+        if self.format == "nvfp4":
+            raise ValueError("quant.wgts.rotation is refused for the nvfp4 format: it measures worse there")
+        for side, quantizer in (("wgts", self.wgts), ("ipts", self.ipts)):
+            if quantizer is not None and _looks_like_nvfp4(quantizer):
+                raise ValueError(
+                    f"quant.wgts.rotation is refused when quant.{side} quantizes to a 4-bit float with an "
+                    "FP8 e4m3 block scale (NVFP4): it measures worse there"
+                )
 
     def _apply_recipe(self) -> None:
         if self.format and self.format not in ("int4", "nvfp4", "mxfp4"):
@@ -205,6 +237,12 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
         if self.enabled_smooth:
             quant_names.extend(self.smooth.generate_dirnames(prefix="smooth"))
             smooth_dirpath = os.path.join("smooth", *quant_names)
+        # After smoothing on purpose: the smoothing scales are searched in the unrotated basis and
+        # do not depend on the rotation, so ``smooth.pt`` stays shared; everything after it does.
+        rotate_dirpath = ""
+        if self.enabled_wgts and self.wgts.enabled_rotation:
+            quant_names.extend(self.wgts.rotation.generate_dirnames(prefix="w.rot"))
+            rotate_dirpath = os.path.join("rotate", *quant_names)
         branch_dirpath = ""
         if self.enabled_wgts and self.wgts.enabled_low_rank:
             quant_names.extend(self.wgts.low_rank.generate_dirnames(prefix="lowrank"))
@@ -223,7 +261,7 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 quant_names.extend(self.opts.calib_range.generate_dirnames(prefix="y.range"))
             acts_dirpath = os.path.join("acts", *quant_names)
         cache_dirpath = DiffusionQuantCacheConfig(
-            smooth=smooth_dirpath, branch=branch_dirpath, wgts=wgts_dirpath, acts=acts_dirpath
+            smooth=smooth_dirpath, rotate=rotate_dirpath, branch=branch_dirpath, wgts=wgts_dirpath, acts=acts_dirpath
         ).simplify(type(self)._key_map)
         cache_dirpath = cache_dirpath.add_parent_dirs(*self.calib.generate_dirnames())
         cache_dirpath = cache_dirpath.add_parent_dirs(root, "diffusion", "cache", "quant")
@@ -540,6 +578,19 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 for skip in self.wgts.calib_range.skips:
                     wgts_calib_range_skips.extend(list(key_map[skip]))
                 self.wgts.calib_range.skips = sorted(set(wgts_calib_range_skips) - wgts_skip_set)
+            if self.wgts.rotation is not None:
+                # Like the extra-weight includes: a role ("ffn_down_proj") expands to the concrete
+                # keys every family spells it with ("down_ffn_down_proj" on a UNet), so one recipe
+                # names the same modules on every model.
+                rotation_includes: set[str] = set()
+                for include in self.wgts.rotation.includes:
+                    if include not in key_map:
+                        raise KeyError(
+                            f"quant.wgts.rotation includes {include!r}, which is neither a layer role nor a "
+                            "quantization key of any supported model"
+                        )
+                    rotation_includes.update(key_map[include])
+                self.wgts.rotation.includes = sorted(rotation_includes)
             if self.extra_wgts is not None:
                 extra_includes = []
                 for include in self.extra_wgts.includes:

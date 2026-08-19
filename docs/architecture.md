@@ -70,26 +70,37 @@ GPTQ one cached input.
    nothing: it is a function of the configuration, so a later run recomputes it.
 4. **Smoothing** -- `quant/smooth.py`. One scale per input tensor, searched per block; folded into the
    weights where an absorber exists, hooked onto the input otherwise. Produces `smooth.pt`.
-5. **Original-weight snapshot** -- `quant/memory.py::collect_activation_orig_weights`, taken only when
+5. **Block Hadamard rotation** -- `quant/rotate.py::rotate_diffusion_weights`, when
+   `config.wgts.enabled_rotation`. A different mechanism from step 3: for each included module every
+   `G`-wide block of input channels is rotated by the same Hadamard, `W <- W M` folded once here and
+   `x <- x M` by a pre-hook that sits after the smoothing hook and before the branch. Its own stage,
+   between smoothing and the snapshot, so that everything after it -- the snapshot, the branch and
+   range searches, GPTQ, and the warm paths that replay a cached branch onto the weight -- reads the
+   rotated basis; the Hessian GPTQ builds from the cached inputs is already `M^T H M`. Produces
+   `rotate.pt`, one record per module (`group_size`, optional `signs`), regenerated from
+   which `M` is rebuilt; no matrix is stored. Refused for NVFP4 (`docs/rotation_demo.md`).
+6. **Original-weight snapshot** -- `quant/memory.py::collect_activation_orig_weights`, taken only when
    activation quantization needs an unquantized reference and no `acts` cache exists. Also fills
-   `probe_weights` -- after smoothing, because smoothing is exact and the weight quantizer's error is
-   the distance from the smoothed weight, not from the one the checkpoint shipped.
-6. **Low-rank branches** -- `weight.py::calibrate_diffusion_low_rank_branches` over
+   `probe_weights` -- after smoothing and the rotation, because both are exact and the weight
+   quantizer's error is the distance from the weight it actually quantized, not from the one the
+   checkpoint shipped.
+7. **Low-rank branches** -- `weight.py::calibrate_diffusion_low_rank_branches` over
    `quant/lowrank.py`. One pass, complete on its own. Produces `branch.pt`.
-7. **Weight range calibration** -- `weight.py::calibrate_diffusion_weight_quantizers`. Settles each
+8. **Weight range calibration** -- `weight.py::calibrate_diffusion_weight_quantizers`. Settles each
    quantizer's range and changes nothing in the model. Produces `wgts.pt`.
-8. **Weight quantization** -- `weight.py::apply_diffusion_weight_quantization`. The pass that replaces
+9. **Weight quantization** -- `weight.py::apply_diffusion_weight_quantization`. The pass that replaces
    weights, running GPTQ where enabled. It cannot be merged with either pass above: a block is
    quantized on activations that came through the blocks already quantized before it.
-9. **Activation quantization** -- `quant/activation.py`. Produces `acts.pt` and registers the input
-   and output quantizer hooks.
+10. **Activation quantization** -- `quant/activation.py`. Produces `acts.pt` and registers the input
+    and output quantizer hooks.
 
-Steps 6-8 are the three phases of one call, `quantize_diffusion_weights`. When `--load-from` holds a
-`model.pt`, steps 6-8 are replaced by `load_diffusion_weights_state_dict` (see section 8).
+Steps 7-9 are the three phases of one call, `quantize_diffusion_weights`. When `--load-from` holds a
+`model.pt`, steps 7-9 are replaced by `load_diffusion_weights_state_dict` (see section 8).
 
 | File | Written by | Holds | Path |
 | --- | --- | --- | --- |
 | `smooth.pt` | smoothing | scales, keyed by group name, plus `proj.fuse_when_possible` | `StageArtifact` |
+| `rotate.pt` | block Hadamard rotation | per-module `{kind, group_size, signs}` records | `StageArtifact` |
 | `branch.pt` | low-rank | per-module `a`/`b` factors | `StageArtifact` |
 | `wgts.pt` | range calibration | weight quantizer settings | `StageArtifact` |
 | `acts.pt` | activation quantization | activation quantizer settings | `StageArtifact` |
@@ -256,22 +267,29 @@ sum in a different order -- with a measured effect on one smoothing group in twe
 
 ## 8. Runtime state versus persisted state
 
-Smoothing and low-rank branches each have two halves, and only one of them reaches the state dict.
+Smoothing, the block Hadamard rotation and low-rank branches each have two halves, and only one of
+them reaches the state dict.
 
 | Stage | Persisted half | Runtime half |
 | --- | --- | --- |
 | smoothing | `W * s` folded into the weights | the `x / s` side: an `ActivationSmoother` forward hook, or `out_smooth_cache_key` on the absorber, plus `in_smooth_cache_key` on every member |
+| block rotation | `W M` folded into the weights | the `x M` side: a `BlockHadamardHook` pre-hook owning a `BlockHadamard` module (buffers, so residency moves it), rebuilt from `rotate.pt` |
 | low-rank | the weight with the branch residual already subtracted | the branch itself, registered as a forward hook and never a child module |
 
 The branch is not a child module on purpose: making it one would add keys to `state_dict` and break
 both checkpoint loading and the Nunchaku export.
 
 So loading a saved model is not "apply the stages again". The explicit appliers are
-`smooth.py::apply_diffusion_smooth_runtime` and `lowrank.py::apply_diffusion_branch_runtime`; both
-install runtime state and touch no weights. **Rebuild = load the weight state dict + both appliers, in
-any order.** `load_diffusion_weights_state_dict` does exactly that, and `ptq()` follows the same rule
-at the top: with a `model.pt` being loaded, the smoothing branch calls the runtime applier rather than
-`smooth_diffusion`. The previous arrangement re-ran the full application and relied on a later
+`smooth.py::apply_diffusion_smooth_runtime`, `rotate.py::apply_diffusion_rotation_runtime` and
+`lowrank.py::apply_diffusion_branch_runtime`; all three install runtime state and touch no weights.
+**Rebuild = load the weight state dict + the three appliers, in any order.**
+`load_diffusion_weights_state_dict` does exactly that, and `ptq()` follows the same rule at the top:
+with a `model.pt` being loaded, the smoothing and rotation stages call their runtime appliers rather
+than folding. The three input hooks do have a meaningful firing order -- smoothing scale, then
+rotation, then branch: the scale is per channel and was searched in the unrotated basis, and the
+branch's `L1` was fitted on the rotated input -- but the order is settled by
+`calib/rotate.py::settle_input_hook_order`, which every installer calls, not by the order the
+appliers are called in. The previous arrangement re-ran the full application and relied on a later
 `load_state_dict` to overwrite the re-folded weights -- ordering magic that produced pure noise when
 violated, and the reason the appliers exist.
 

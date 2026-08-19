@@ -133,6 +133,10 @@ def build_stage_checkpoints(
     if not resume_dirpath:
         return {}
     fingerprint = "|".join(config.generate_dirnames()) if hasattr(config, "generate_dirnames") else repr(config)
+    if getattr(config, "enabled_wgts", False) and getattr(config.wgts, "enabled_rotation", False):
+        # The rotation changes every weight pass reads; a directory of blocks finished without
+        # it must not be resumed with it.
+        fingerprint += "|" + "|".join(config.wgts.rotation.generate_dirnames(prefix="w.rot"))
     return {
         stage: StageCheckpoint(
             os.path.join(resume_dirpath, stage),

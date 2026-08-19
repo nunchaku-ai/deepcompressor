@@ -191,7 +191,15 @@ class DiffusionConfigTest(unittest.TestCase):
                 expected = snapshots[f"{model}/{quant_format}"]
                 self.assertEqual(self._phase0_skip_snapshot(selected.quant), expected["skips"])
                 self.assertEqual(selected.quant.generate_default_dirname(), expected["default_dirname"])
-                self.assertEqual(dataclasses.asdict(selected.cache.path), expected["cache_paths"])
+                cache_paths = dataclasses.asdict(selected.cache.path)
+                # Stage files added after the baseline was taken (``rotate.pt``) are absent from
+                # it; without their stage enabled they must be empty, and the rest must match.
+                added = {key: value for key, value in cache_paths.items() if key not in expected["cache_paths"]}
+                self.assertEqual({key: value for key, value in added.items() if value}, {})
+                self.assertEqual(
+                    {key: value for key, value in cache_paths.items() if key in expected["cache_paths"]},
+                    expected["cache_paths"],
+                )
 
 
 if __name__ == "__main__":

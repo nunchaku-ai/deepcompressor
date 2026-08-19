@@ -18,11 +18,14 @@ from deepcompressor.app.diffusion.config import (
 from deepcompressor.app.diffusion.dist import DistributedPtqContext, atomic_torch_save
 from deepcompressor.app.diffusion.nn.struct import DiffusionModelStruct
 from deepcompressor.app.diffusion.quant import (
+    apply_diffusion_rotation_runtime,
     apply_diffusion_smooth_runtime,
     load_diffusion_weights_state_dict,
+    plan_diffusion_weight_rotation,
     quantize_diffusion_activations,
     quantize_diffusion_weights,
     rotate_diffusion,
+    rotate_diffusion_weights,
     smooth_diffusion,
 )
 from deepcompressor.app.diffusion.quant.memory import collect_activation_orig_weights
@@ -121,6 +124,7 @@ def ptq(  # noqa: C901
     if load_dirpath:
         load_path = DiffusionQuantCacheConfig(
             smooth=os.path.join(load_dirpath, "smooth.pt"),
+            rotate=os.path.join(load_dirpath, "rotate.pt"),
             branch=os.path.join(load_dirpath, "branch.pt"),
             wgts=os.path.join(load_dirpath, "wgts.pt"),
             acts=os.path.join(load_dirpath, "acts.pt"),
@@ -147,6 +151,7 @@ def ptq(  # noqa: C901
         os.makedirs(save_dirpath, exist_ok=True)
         save_path = DiffusionQuantCacheConfig(
             smooth=os.path.join(save_dirpath, "smooth.pt"),
+            rotate=os.path.join(save_dirpath, "rotate.pt"),
             branch=os.path.join(save_dirpath, "branch.pt"),
             wgts=os.path.join(save_dirpath, "wgts.pt"),
             acts=os.path.join(save_dirpath, "acts.pt"),
@@ -213,6 +218,47 @@ def ptq(  # noqa: C901
         gc.collect()
         torch.cuda.empty_cache()
     # endregion
+    # region block Hadamard rotation at the quantization boundary
+    rotation_records = None
+    if load_model and quant and (config.enabled_wgts and config.wgts.enabled_rotation) != dist.path_exists(
+        load_path.rotate
+    ):
+        # A rotated checkpoint holds W M and is a different function without its hooks; an
+        # unrotated one with hooks installed is wrong the other way. Neither is loadable.
+        raise FileNotFoundError(
+            f"{load_model_path} {'carries' if dist.path_exists(load_path.rotate) else 'has no'} rotate.pt but "
+            f"quant.wgts.rotation is {'enabled' if config.wgts.enabled_rotation else 'not enabled'}; the "
+            "checkpoint and the configuration disagree about the block rotation"
+        )
+    if quant and config.enabled_wgts and config.wgts.enabled_rotation:
+        # Its own stage between smoothing and the weight passes -- not inside them -- so that
+        # every reader of a weight after this point sees the rotated basis: the original-weight
+        # snapshot below, the branch search, the range search, GPTQ, and the warm paths that
+        # replay a cached branch onto the weight without visiting activations at all.
+        logger.info("* Rotating weights at the quantization boundary")
+        tools.logging.Formatter.indent_inc()
+        rotate_artifact = store.artifact("rotation records", "rotate")
+        rotate_load_from = rotate_artifact.resolve(dist)
+        if rotate_load_from:
+            logger.info(f"- Loading rotation records from {rotate_load_from}")
+            rotation_records = torch.load(rotate_load_from, map_location="cpu")
+        else:
+            logger.info("- Planning rotation records")
+            rotation_records = plan_diffusion_weight_rotation(model, config)
+            rotate_load_from = rotate_artifact.store(rotation_records) or rotate_load_from
+        if load_model and probe_weights is None:
+            # The checkpoint's weights already hold W M; install the input half only.
+            apply_diffusion_rotation_runtime(model, config, rotation_records)
+        else:
+            # Fold now, so that the snapshot below -- the probe's reference and the activation
+            # calibration's original weights -- is the rotated weight, which is what the checkpoint
+            # is a quantization of; the state-dict load that follows replaces it.
+            rotate_diffusion_weights(model, config, rotation_records)
+        rotate_artifact.publish(rotation_records, rotate_load_from)
+        tools.logging.Formatter.indent_dec()
+        gc.collect()
+        torch.cuda.empty_cache()
+    # endregion
     # region collect original state dict
     if config.needs_acts_quantizer_cache:
         if load_path and dist.path_exists(load_path.acts):
@@ -238,6 +284,7 @@ def ptq(  # noqa: C901
             branch_state_dict=(
                 torch.load(load_path.branch, map_location=load_device) if dist.path_exists(load_path.branch) else None
             ),
+            rotation_state_dict=rotation_records,
         )
         gc.collect()
         torch.cuda.empty_cache()

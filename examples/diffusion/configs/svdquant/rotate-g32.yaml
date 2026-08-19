@@ -1,0 +1,10 @@
+# Block Hadamard rotation at the quantization boundary, 32 wide -- the MXFP4 setting, one
+# rotation per e8m0 scale block. See rotate-g64.yaml; measured MXFP4 14.5% -> 11.3% on the
+# down-projection input (docs/rotation_demo.md).
+quant:
+  wgts:
+    enable_rotation: true
+    rotation:
+      group_size: 32
+      includes:
+      - ffn_down_proj

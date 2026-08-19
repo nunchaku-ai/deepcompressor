@@ -53,6 +53,7 @@ import torch
 import torch.nn as nn
 
 from ..quantizer.processor import Quantizer
+from ..calib.rotate import BlockHadamardHook
 from ..utils.hooks.branch import AccumBranchHook
 from ..utils.hooks.hook import Hook
 from ..utils.hooks.processor import ProcessHook
@@ -143,6 +144,16 @@ def _describe_hook(hook: tp.Any, stage: str) -> HookInfo:
             detail="detached" if hook.branch is None else f"rank {rank}",
             active=hook.activated and hook.branch is not None,
             quantizing=True,
+        )
+    if isinstance(hook, BlockHadamardHook):
+        # Part of the module's arithmetic, like the smoothing scale: the weight it feeds already
+        # holds W M, so the reference forward keeps it running.
+        return HookInfo(
+            kind="input rotation",
+            stage=stage,
+            detail=f"block Hadamard G={hook.group_size}",
+            active=hook.activated,
+            quantizing=False,
         )
     return HookInfo(
         kind=type(hook).__name__,

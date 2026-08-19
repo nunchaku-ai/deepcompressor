@@ -22,6 +22,8 @@ class DiffusionQuantCacheConfig(BasePathConfig):
     Args:
         smooth (`str`, *optional*, default=`""`):
             The smoothing scales cache path.
+        rotate (`str`, *optional*, default=`""`):
+            The block Hadamard rotation records cache path.
         branch (`str`, *optional*, default=`""`):
             The low-rank branches cache path.
         wgts (`str`, *optional*, default=`""`):
@@ -31,6 +33,7 @@ class DiffusionQuantCacheConfig(BasePathConfig):
     """
 
     smooth: str = ""
+    rotate: str = ""
     branch: str = ""
     wgts: str = ""
     acts: str = ""

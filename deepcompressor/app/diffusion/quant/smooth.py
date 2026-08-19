@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from deepcompressor.calib.rotate import settle_input_hook_order
 from deepcompressor.calib.smooth import ActivationSmoother, smooth_linear_modules
 from deepcompressor.data.cache import IOTensorsCache, TensorsCache
 from deepcompressor.quantizer import Quantizer
@@ -185,6 +186,8 @@ def smooth_diffusion_task(
             absorber.out_smooth_cache_key = cache_key
     else:
         ActivationSmoother(scale, channels_dim=head.channels_dim).as_hook().register(modules)
+        for module in modules:
+            settle_input_hook_order(module)
     return smooth_cache
 
 
@@ -226,6 +229,8 @@ def _apply_smooth_task_runtime(
     else:
         modules = [module for group in groups for module in group.modules]
         ActivationSmoother(scale, channels_dim=head.channels_dim).as_hook().register(modules)
+        for module in modules:
+            settle_input_hook_order(module)
 
 
 @torch.inference_mode()
@@ -241,7 +246,8 @@ def apply_diffusion_smooth_runtime(
     re-run the full application and rely on a later `load_state_dict` to overwrite the
     re-folded weights -- ordering magic that produced pure noise when violated. This is
     the other half on its own: rebuild = load the weight state dict +
-    `apply_diffusion_smooth_runtime` + `apply_diffusion_branch_runtime`, in any order.
+    `apply_diffusion_smooth_runtime` + `apply_diffusion_rotation_runtime` +
+    `apply_diffusion_branch_runtime`, in any order.
     """
     if config.smooth.enabled_attn:
         raise NotImplementedError("Smoothing the attention scores is not implemented yet")
