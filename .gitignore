@@ -208,3 +208,4 @@ images/
 /configs/graph/*.views/
 /tools/graph_viewer/data/
 /reports/*.outline.md
+!docs/images/

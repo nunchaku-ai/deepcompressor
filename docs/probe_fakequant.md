@@ -120,7 +120,9 @@ The page is one self-contained file: inline script, inline styles, calibration t
 URIs. It survives being copied off the machine that made it. It follows the viewer's colour scheme
 (`color-scheme: light dark`, and honours `data-theme="dark"`/`"light"` on the root element).
 
-Top to bottom:
+Top to bottom (the DS7 INT4 page, `reports/ds7-int4-ab-probe.html`, checkpoint `int4`):
+
+![The top of the page: chooser, summary strip, the note naming the unhooked modules, the hook inventory](images/probe/probe-overview.png)
 
 **Chooser.** Three dropdowns and a thumbnail: *fake-quantized weights* (which setting), *calibration
 sample*, and *compare against* (a second setting, or "— nothing —"). Everything below re-renders
@@ -142,6 +144,8 @@ shows `input rotation: 16` and an unrotated one does not.
 setting selected its bars are drawn behind in orange, against a *shared* ceiling: normalising each
 to its own worst module would make every setting look identically shaped and hide the comparison.
 
+![The error profile of int4 (red) with int4rot behind it (orange): the tallest bars are the ones that came down](images/probe/probe-profile.png)
+
 **The worst N modules.** One card per module carrying figures (`--detail` worst, plus
 `--detail-match`). Each card has the module name, type, shape, key, hook counts, then the hook list
 as pills in the order the hooks fire (`activation smoother · pre`, `input rotation · pre`,
@@ -156,7 +160,9 @@ it carried. The step's job is a flat green curve, so the figure shows it working
 **Every module.** The full table, ordered worst output error first: module name, `quantized by`
 (count of active quantizing hooks, `+w` when the weight was replaced in place; red `0` when
 neither), weight, input, output error, and with a comparison selected `output (b)` and the ratio
-`a/b`. There is no interactive sort; the order is the output error, which is the one that matters.
+`a/b`.
+
+![The table with a comparison selected, filtered here to the sixteen ff.net.2 rows: output (b) and the ratio a/b appear as two extra columns](images/probe/probe-table.png) There is no interactive sort; the order is the output error, which is the one that matters.
 Clicking a row pins that module's card below the table -- with figures if it has them, scalars only
 otherwise, and a note saying which. Sorting by another column, or filtering by name, is a job for
 the measurements file (§4).
@@ -239,6 +245,8 @@ Open A's page. The worst-module card reads 18.13%; the table's first row is
 | input | 16.36% |
 | output | 18.13% |
 
+![The pinned card of up_blocks.3.attentions.0.transformer_blocks.0.ff.net.2 on int4: three hooks, eight input channels that mostly rounded to zero, and a spiky blue input profile that smoothing (green) flattened but did not tame](images/probe/probe-card-base.png)
+
 The input side carries the error, not the weight side, and the input figure shows why: the green
 curve (after smoothing) is flatter than the blue one but still spiky, and the input is a GEGLU
 output -- `h * gelu(g)`, heavy-tailed by construction (`docs/rotation_demo.md` measured its kurtosis
@@ -253,6 +261,14 @@ the fix rather than a coincidence:
 1. **The hook list changed where it should.** The `ff.net.2` cards now read `activation smoother`,
    `input rotation` (`block Hadamard G=64`), `low-rank branch`, `input quantizer`, in that order, and
    the inventory shows `input rotation: 16`. No other module gained a hook.
+
+   ![The same module on int4rot: a fourth pill, input rotation · pre · block Hadamard G=64, sits between the smoother and the branch; the input row's green curve is now flat and the rounded-to-zero note is gone](images/probe/probe-card.png)
+
+   The card also shows *why* the number moved: the input row's blue curve is the input the module
+   receives -- unchanged, still spiky -- and the green curve is what the quantizer was given, which
+   after the rotation is flat, and the eight "rounded to zero" channels the A card lists are gone.
+   That is the rotation doing what smoothing could not: a per-channel scale can equalise channels,
+   only a mixing transform can take the tail out of each one.
 2. **The input error halved on the target, and the output followed.** The 16 rotated modules:
 
    | | weight err | input err | output err |
