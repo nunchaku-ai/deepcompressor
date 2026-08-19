@@ -78,7 +78,7 @@ GPTQ one cached input.
    range searches, GPTQ, and the warm paths that replay a cached branch onto the weight -- reads the
    rotated basis; the Hessian GPTQ builds from the cached inputs is already `M^T H M`. Produces
    `rotate.pt`, one record per module (`group_size`, optional `signs`), regenerated from
-   which `M` is rebuilt; no matrix is stored. Refused for NVFP4 (`docs/rotation_demo.md`).
+   which `M` is rebuilt; no matrix is stored. Refused for NVFP4, where it measures worse (`docs/rotation_stage.md` §2).
 6. **Original-weight snapshot** -- `quant/memory.py::collect_activation_orig_weights`, taken only when
    activation quantization needs an unquantized reference and no `acts` cache exists. Also fills
    `probe_weights` -- after smoothing and the rotation, because both are exact and the weight

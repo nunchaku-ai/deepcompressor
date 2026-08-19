@@ -104,7 +104,7 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
     def _check_rotation(self) -> None:
         """Refuse the block Hadamard rotation where it is known not to help.
 
-        Measured (``docs/rotation_demo.md``): under NVFP4 -- a per-16 FP8 block scale -- the
+        Measured (``docs/rotation_stage.md`` section 2): under NVFP4 -- a per-16 FP8 block scale -- the
         rotation makes both the weight and the activation slightly worse in every configuration,
         while it helps INT4 and MXFP4 substantially. Accepting it silently would cost accuracy and
         an online transform for nothing, so it is an error rather than a warning.

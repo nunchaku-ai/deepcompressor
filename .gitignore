@@ -209,3 +209,6 @@ images/
 /tools/graph_viewer/data/
 /reports/*.outline.md
 !docs/images/
+
+# Plans, audits and measurement notes: working documents, not documentation
+plan/

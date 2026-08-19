@@ -5,7 +5,7 @@
 # simple_quantize does for an exponent dtype), and there is no second-level fp32 scale.
 # The e8m0 scale is the coarser of the two: it can be off by up to a factor of two, which
 # is why this format -- unlike NVFP4 -- benefits from a Hadamard rotation of the block
-# (see docs/rotation_demo.md). No inference engine in this repository's backends runs
+# (see docs/rotation_stage.md). No inference engine in this repository's backends runs
 # MXFP4 yet; this is a fake-quantization recipe for study.
 quant:
   format: mxfp4

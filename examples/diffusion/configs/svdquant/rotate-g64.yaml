@@ -3,7 +3,7 @@
 # Every 64-wide block of the feed-forward down projection's input channels is rotated by the
 # same Hadamard before the weight is quantized: W <- W M once, x <- x M at runtime, so the range
 # search, the low-rank branch and GPTQ all see the rotated basis and the Hessian is M^T H M.
-# Measured on the GEGLU/SwiGLU down-projection input (docs/rotation_demo.md): INT4 g64 output
+# Measured on the GEGLU/SwiGLU down-projection input (docs/rotation_stage.md): INT4 g64 output
 # error 18.8% -> 12.8% with everything else on. Refused for the nvfp4 format, where it measures
 # worse. Fake-quantization only: no backend in this repository runs the online rotation yet.
 quant:

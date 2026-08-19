@@ -9,10 +9,8 @@ a heavy-tailed input has been spread into something closer to Gaussian, which is
 4-bit grid wants. It is a stage of its own in `ptq()`, produces `rotate.pt`, and is rebuilt from
 that file exactly. It helps INT4 and MXFP4 and is refused for NVFP4.
 
-This is the user guide. The measurement that motivated it is `docs/rotation_demo.md`; the design
-and the audit it answers are `docs/rotation_mrgptq_plan.md` (status block at the top, §3, §7);
-where it sits in `ptq()` is `docs/architecture.md` §2 step 5 and §8. How its effect is measured is
-`docs/probe_fakequant.md`. It is not the model-wide `quant.rotation` stage (`rotate_diffusion`,
+This is the user guide. Where it sits in `ptq()` is `docs/architecture.md` §2 step 5 and §8. How
+its effect is measured is `docs/probe_fakequant.md`. It is not the model-wide `quant.rotation` stage (`rotate_diffusion`,
 one full-width Hadamard per hidden dimension, folded before smoothing); see §7.
 
 ## 1. What it does
@@ -37,8 +35,8 @@ the existing full-width path.
 
 ## 2. When to use it
 
-Measured on real activations before anything was built (`docs/rotation_demo.md`, the DreamShaper 7
-GEGLU down-projection input after smoothing; INT4 and NVFP4 rows are output error through the full
+Measured on real activations before anything was built (the DreamShaper 7 GEGLU down-projection
+input after smoothing; INT4 and NVFP4 rows are output error through the full
 weight path with GPTQ, branch and scale sweep, the MXFP4 row is activation-side RTN error):
 
 | format | no rotation | block rotation | verdict |
@@ -79,8 +77,7 @@ UNet, `o_proj` through `v_proj`). The order smoother → rotation makes them cor
 scale is a producer-side edit upstream of the module's pre-hooks, so the module still receives
 `x/s` and the hook rotates that -- but the smoothing scale was optimised for quantization error
 *without* the rotation, and the ablation that would say whether smoothing belongs under a rotation
-at all (`docs/rotation_mrgptq_plan.md` §5, phase 1) has not been run. Rotate `ffn_down_proj` until
-it has.
+at all has not been run. Rotate `ffn_down_proj` until it has.
 
 ## 3. Turning it on
 
@@ -272,7 +269,7 @@ Pages: `reports/ds7-int4-nk-probe.html`, `reports/ds7-int4-rot64-probe.html`, an
   packed 4-bit weight, scales, a smoothing vector, `L1` and `L2`, and nothing else. A checkpoint
   from this stage carries `(W diag(s)) M` and needs `M` applied to `x` before both the GEMM and the
   `L1` down-projection; loaded as-is it computes a different function, silently. What the export
-  would need (`docs/rotation_mrgptq_plan.md` §4): a per-module `hadamard_group_size` next to the
+  would need: a per-module `hadamard_group_size` next to the
   smoothing vector, the online rotation in the fused GEMM prologue before the per-block amax/scale
   step (one small matmul per tile; FP-Quant's Triton kernel is the reference), and `L1` exported
   in the rotated basis. Until then, a rotated checkpoint is for measurement, and the recipes say so.
@@ -280,8 +277,9 @@ Pages: `reports/ds7-int4-nk-probe.html`, `reports/ds7-int4-rot64-probe.html`, an
   `runs/ds7/`); MXFP4 through the stage (`rotate-g32.yaml` is configured and config-tested, not
   run); the smoothing-under-rotation ablation, which is what gates rotating absorbed groups (§2).
 - **The other rotation stage is a different mechanism.** `quant.rotation` / `rotate_diffusion` folds
-  one full-width Hadamard per hidden dimension *before* smoothing, persists nothing, and has the
-  integration problems catalogued in `docs/rotation_integration.md`. Do not enable it for INT4,
+  one full-width Hadamard per hidden dimension *before* smoothing, persists nothing, is recomputed
+  from the configuration at every rebuild, and registers its hook before the smoothing scale. Do
+  not enable it for INT4,
   MXFP4 or NVFP4 runs alongside or instead of this stage: block beat global on the same tensor,
   and its hook order (rotation before the smoothing scale) is the one this stage was designed to
   avoid. The two are configured in different places (`quant.rotation.transforms` versus

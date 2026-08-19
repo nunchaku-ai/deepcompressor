@@ -147,11 +147,14 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     parser.add_argument("--output", default="reports/fakequant-probe.html")
     parser.add_argument(
         "--redraw",
-        default="",
+        nargs="+",
+        default=[],
         metavar="MEASUREMENTS.json",
         help="draw the page from measurements a previous run wrote beside its report, and probe "
         "nothing. Every run writes that file; changing how the page looks is then a second's "
-        "work rather than another quantization of the model.",
+        "work rather than another quantization of the model. Several files are merged into one "
+        "page -- how two checkpoints that need different configs, and so different probe runs, "
+        "end up side by side.",
     )
     parser.add_argument(
         "--resume-dir",
@@ -187,7 +190,7 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
     if args.redraw:
         # Before the model, the configs, and the distributed runtime, because none of them are
         # needed to draw a page from numbers that are already on disk.
-        _write_page(json.load(open(args.redraw)), args)
+        _write_page(merge_measurements([json.load(open(path)) for path in args.redraw]), args)
         return
 
     logger = tools.logging.getLogger(__name__)
@@ -275,6 +278,42 @@ def main() -> None:  # noqa: C901 -- a driver, and linear
         },
     )
     _write_page(payload, args)
+
+
+def merge_measurements(payloads: list[dict]) -> dict:
+    """One payload out of several probe runs, so their checkpoints share a page.
+
+    The dropdown lists every checkpoint in the order the files were given; ``pairs`` is keyed by
+    checkpoint id and merged as such. Two files that name the same checkpoint id would overwrite
+    each other silently, so that is refused; the samples have to be the same set for the
+    comparison dropdown to line anything up, so a mismatch is refused as well.
+    """
+    if len(payloads) == 1:
+        return payloads[0]
+    merged = {"metadata": dict(payloads[0].get("metadata", {})), "checkpoints": [], "samples": [], "pairs": {}}
+    seen: set[str] = set()
+    for payload in payloads:
+        for checkpoint in payload["checkpoints"]:
+            if checkpoint["id"] in seen:
+                raise ValueError(
+                    f"checkpoint id {checkpoint['id']!r} appears in more than one measurements file; give each "
+                    "probe run a distinct --checkpoint LABEL"
+                )
+            seen.add(checkpoint["id"])
+            merged["checkpoints"].append(checkpoint)
+        sample_ids = [sample["id"] for sample in payload["samples"]]
+        if not merged["samples"]:
+            merged["samples"] = list(payload["samples"])
+        elif sample_ids != [sample["id"] for sample in merged["samples"]]:
+            raise ValueError(
+                f"the measurements files were probed on different samples ({sample_ids} vs "
+                f"{[s['id'] for s in merged['samples']]}); a merged page needs the same samples in every file"
+            )
+        merged["pairs"].update(payload["pairs"])
+    settings = [str(p.get("metadata", {}).get("settings", "")) for p in payloads]
+    merged["metadata"]["settings"] = "; ".join(s for s in settings if s)
+    merged["metadata"]["probed in"] = " + ".join(str(p.get("metadata", {}).get("probed in", "?")) for p in payloads)
+    return merged
 
 
 def _write_page(payload: dict, args: argparse.Namespace) -> None:

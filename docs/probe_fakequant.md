@@ -4,7 +4,7 @@
 runs each on one calibration sample, and writes one HTML page that says, per module, what
 quantization did to it: how far the weight moved, how far the input moved, and how far the output
 moved as a result. It is the tool that answers "which modules does this recipe hurt, and on which
-side", and it is how every number in `docs/rotation_stage.md` and `docs/rotation_mrgptq_plan.md` §7
+side", and it is how every number in `docs/rotation_stage.md` §6
 was measured.
 
 The measurement is in `deepcompressor/nn/probe.py` (`FakeQuantProbe`), the diffusion wiring in
@@ -193,8 +193,8 @@ python -m tools.diffusion.probe_fakequant <same configs> \
 Two settings that need *different* configs cannot: the probe rebuilds every checkpoint through
 `ptq()` under the configs it was given, and `ptq()` refuses a checkpoint whose configs disagree with
 it (§6). The DS7 rotation A/B is the standard case -- `int4-s128-nk-model` was written without
-`svdquant/rotate-g64.yaml` and `int4-s128-rot64-model` with it. Run the probe twice, once per config
-set, then merge the two measurements files and redraw:
+`svdquant/rotate-g64.yaml` and `int4-s128-rot64-model` with it. Run the probe once per config set,
+each with its own `--checkpoint` label, then redraw one page from both measurements files:
 
 ```bash
 python -m tools.diffusion.probe_fakequant <configs> runs/ds7/int4-s128-nk.yaml \
@@ -204,26 +204,16 @@ python -m tools.diffusion.probe_fakequant <configs> examples/diffusion/configs/s
     runs/ds7/int4-s128-rot64.yaml \
     --checkpoint int4rot=runs/ds7/int4-s128-rot64-model --sample 0 \
     --output reports/ds7-int4-rot64-probe.html
-```
-
-```python
-import json
-a = json.load(open("reports/ds7-int4-nk-probe.measurements.json"))
-b = json.load(open("reports/ds7-int4-rot64-probe.measurements.json"))
-a["checkpoints"] += b["checkpoints"]      # the dropdown entries, in order
-a["pairs"].update(b["pairs"])             # {checkpoint id: {sample id: records}}
-json.dump(a, open("reports/ds7-int4-ab.measurements.json", "w"), separators=(",", ":"))
-```
-
-```bash
-python -m tools.diffusion.probe_fakequant --redraw reports/ds7-int4-ab.measurements.json \
+python -m tools.diffusion.probe_fakequant \
+    --redraw reports/ds7-int4-nk-probe.measurements.json reports/ds7-int4-rot64-probe.measurements.json \
     --output reports/ds7-int4-ab-probe.html --detail-match 'ff\.net\.2'
 ```
 
-The payload is `{"metadata", "checkpoints": [{id, label, path}], "samples": [{id, label, ...}],
-"pairs": {checkpoint id: {sample id: {summary, modules}}}}` (`build_payload` in `probe_report.py`).
-Checkpoint ids must differ across the two runs (`int4` and `int4rot` above), and the sample ids must
-agree for the comparison dropdown to line them up. `--redraw` takes seconds, needs no configs, no
+`--redraw` with several files merges them (`merge_measurements` in the tool): the checkpoints go
+into the dropdown in the order the files were given, and `pairs` -- `{checkpoint id: {sample id:
+records}}` -- is merged by id. Two files that name the same checkpoint id are refused rather than
+one silently overwriting the other, and so are files probed on different samples, since the
+comparison dropdown lines checkpoints up by sample. `--redraw` takes seconds, needs no configs, no
 GPU and no model, and is also how `--detail`/`--detail-match` are changed after the fact: every
 measurements file holds every module's figures, and the page carries only the ones it draws.
 
@@ -249,8 +239,8 @@ Open A's page. The worst-module card reads 18.13%; the table's first row is
 
 The input side carries the error, not the weight side, and the input figure shows why: the green
 curve (after smoothing) is flatter than the blue one but still spiky, and the input is a GEGLU
-output -- `h * gelu(g)`, heavy-tailed by construction (`docs/rotation_demo.md` measured its kurtosis
-at 25.9). Smoothing has done what a per-channel scale can do; what is left is 4-bit resolution on
+output -- `h * gelu(g)`, heavy-tailed by construction (kurtosis 25.9 on this tensor, against 3 for
+a Gaussian). Smoothing has done what a per-channel scale can do; what is left is 4-bit resolution on
 a heavy tail. That is the hypothesis a rotation at the quantization boundary exists to test.
 Scrolling the table, all sixteen `*.ff.net.2` modules sit near the top with the same shape -- input
 error well above weight error -- so it is a property of the role, not of one block.

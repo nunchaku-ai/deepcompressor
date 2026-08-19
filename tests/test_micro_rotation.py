@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The block Hadamard rotation at the quantization boundary: algebra, plumbing, rebuild contract.
 
-Phase 0 of ``docs/rotation_mrgptq_plan.md``. Everything here runs on the CPU. The identities are
+The gates of ``docs/rotation_stage.md``. Everything here runs on the CPU. The identities are
 checked in float64 against a dense ``kron(I, M)`` reference, the Hessian GPTQ builds from the
 rotated cache is checked against ``M^T H M``, a rebuild through the runtime applier is checked
 bit for bit against the calibrated module, and the ordering of the three input hooks -- smoothing,
