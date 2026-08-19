@@ -6,36 +6,26 @@ import typing as tp
 from abc import abstractmethod
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 # region imports
+
+import torch
 import torch.nn as nn
-from diffusers.models.activations import GEGLU, GELU, ApproximateGELU, SwiGLU
-from diffusers.models.attention import BasicTransformerBlock, FeedForward, JointTransformerBlock
-from diffusers.models.attention_processor import Attention, SanaLinearAttnProcessor2_0
+from diffusers.models.attention import BasicTransformerBlock, FeedForward
+from diffusers.models.attention_processor import Attention
 from diffusers.models.embeddings import (
-    CombinedTimestepGuidanceTextProjEmbeddings,
-    CombinedTimestepTextProjEmbeddings,
     ImageHintTimeEmbedding,
     ImageProjection,
     ImageTimeEmbedding,
-    PatchEmbed,
-    PixArtAlphaTextProjection,
     TextImageProjection,
     TextImageTimeEmbedding,
     TextTimeEmbedding,
     TimestepEmbedding,
 )
-from diffusers.models.normalization import AdaLayerNormContinuous, AdaLayerNormSingle, AdaLayerNormZero
+from diffusers.models.normalization import AdaLayerNormContinuous
 from diffusers.models.resnet import Downsample2D, ResnetBlock2D, Upsample2D
-from diffusers.models.transformers.pixart_transformer_2d import PixArtTransformer2DModel
-from diffusers.models.transformers.sana_transformer import GLUMBConv, SanaTransformer2DModel, SanaTransformerBlock
 from diffusers.models.transformers.transformer_2d import Transformer2DModel
-from diffusers.models.transformers.transformer_flux import (
-    FluxSingleTransformerBlock,
-    FluxTransformer2DModel,
-    FluxTransformerBlock,
-)
-from diffusers.models.transformers.transformer_sd3 import SD3Transformer2DModel
 from diffusers.models.unets.unet_2d import UNet2DModel
 from diffusers.models.unets.unet_2d_blocks import (
     CrossAttnDownBlock2D,
@@ -46,20 +36,10 @@ from diffusers.models.unets.unet_2d_blocks import (
     UpBlock2D,
 )
 from diffusers.models.unets.unet_2d_condition import UNet2DConditionModel
-from diffusers.pipelines import (
-    FluxControlPipeline,
-    FluxFillPipeline,
-    FluxPipeline,
-    PixArtAlphaPipeline,
-    PixArtSigmaPipeline,
-    SanaPipeline,
-    StableDiffusion3Pipeline,
-    StableDiffusionPipeline,
-    StableDiffusionXLPipeline,
-)
+from diffusers.pipelines import StableDiffusionPipeline, StableDiffusionXLPipeline
 
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear
+from deepcompressor.nn.patch.linear import FusedSwiGLUFeedForward
 from deepcompressor.nn.struct.attn import (
     AttentionConfigStruct,
     AttentionStruct,
@@ -71,53 +51,80 @@ from deepcompressor.nn.struct.attn import (
 from deepcompressor.nn.struct.base import BaseModuleStruct
 from deepcompressor.utils.common import join_name
 
-from .attention import DiffusionAttentionProcessor
+from ..models import model_plugin_registry
+from ..models.layouts import default_attention_layout, default_feed_forward_layout
+
+if TYPE_CHECKING:
+    from ..models.base import AttentionStructLayout
 
 # endregion
 
 
-__all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct"]
+__all__ = ["DiffusionModelStruct", "DiffusionBlockStruct", "DiffusionModelStruct", "EvalPlan"]
 
 
-DIT_BLOCK_CLS = tp.Union[
-    BasicTransformerBlock,
-    JointTransformerBlock,
-    FluxSingleTransformerBlock,
-    FluxTransformerBlock,
-    SanaTransformerBlock,
-]
-UNET_BLOCK_CLS = tp.Union[
+def wrap_joint_attn(attn: nn.Module, /, *, indexes: int | tuple[int, ...] = 1) -> tp.Callable:
+    if isinstance(indexes, int):
+
+        def eval(*args, **kwargs) -> torch.Tensor:
+            return attn(*args, **kwargs)[indexes]
+
+    else:
+
+        def eval(*args, **kwargs) -> tuple[torch.Tensor, ...]:
+            tensors = attn(*args, **kwargs)
+            result = torch.concat([tensors[i] for i in indexes], dim=-2)
+            return result
+
+    return eval
+
+
+@dataclass(frozen=True)
+class EvalPlan:
+    """What a struct says has to run to measure the error a quantized weight introduces."""
+
+    module: tp.Any
+    """The module, or a callable that picks one output of it."""
+    name: str
+    kwargs: dict[str, tp.Any] | None = None
+    scope: tp.Any = field(repr=False, default=None)
+    """The struct whose key modules the replay runs, if it replays more than one module.
+
+    A pass that compares against an unquantized reference has to restore the original weights
+    of everything the replay touches, not only of the weight it is calibrating.
+    """
+    reads_group_input: bool = False
+    """Whether the replay starts from the input its group shares, rather than one of its own.
+
+    A struct that replays itself to cover several projections behind one input re-reads that
+    input; a struct that replays an enclosing module reads whatever that module is given, which
+    is a different tensor and needs a cache of its own.
+    """
+
+
+UNET_BLOCK_TYPES = (
     DownBlock2D,
     CrossAttnDownBlock2D,
     UNetMidBlock2D,
     UNetMidBlock2DCrossAttn,
     UpBlock2D,
     CrossAttnUpBlock2D,
-]
-DIT_CLS = tp.Union[
-    Transformer2DModel,
-    PixArtTransformer2DModel,
-    SD3Transformer2DModel,
-    FluxTransformer2DModel,
-    SanaTransformer2DModel,
-]
-UNET_CLS = tp.Union[UNet2DModel, UNet2DConditionModel]
-MODEL_CLS = tp.Union[DIT_CLS, UNET_CLS]
-UNET_PIPELINE_CLS = tp.Union[StableDiffusionPipeline, StableDiffusionXLPipeline]
-DIT_PIPELINE_CLS = tp.Union[
-    StableDiffusion3Pipeline,
-    PixArtAlphaPipeline,
-    PixArtSigmaPipeline,
-    FluxPipeline,
-    FluxControlPipeline,
-    FluxFillPipeline,
-    SanaPipeline,
-]
-PIPELINE_CLS = tp.Union[UNET_PIPELINE_CLS, DIT_PIPELINE_CLS]
+)
+UNET_MODEL_TYPES = (UNet2DModel, UNet2DConditionModel)
+UNET_PIPELINE_TYPES = (StableDiffusionPipeline, StableDiffusionXLPipeline)
+
+
+class PluginDispatchMixin:
+    """Import model plugins before struct dispatch, since plugins own their factories."""
+
+    @classmethod
+    def construct(cls, module: nn.Module, /, *args, **kwargs):
+        model_plugin_registry.bind_struct_factories()
+        return super().construct(module, *args, **kwargs)
 
 
 @dataclass(kw_only=True)
-class DiffusionModuleStruct(BaseModuleStruct):
+class DiffusionModuleStruct(PluginDispatchMixin, BaseModuleStruct):
     def named_key_modules(self) -> tp.Generator[tuple[str, str, nn.Module, BaseModuleStruct, str], None, None]:
         if isinstance(self.module, (nn.Linear, nn.Conv2d)):
             yield self.key, self.name, self.module, self.parent, self.fname
@@ -130,7 +137,7 @@ class DiffusionModuleStruct(BaseModuleStruct):
 
 
 @dataclass(kw_only=True)
-class DiffusionBlockStruct(BaseModuleStruct):
+class DiffusionBlockStruct(PluginDispatchMixin, BaseModuleStruct):
     @abstractmethod
     def iter_attention_structs(self) -> tp.Generator["DiffusionAttentionStruct", None, None]: ...
 
@@ -247,7 +254,7 @@ class DiffusionModelStruct(DiffusionBlockStruct):
 
     @staticmethod
     def _default_construct(
-        module: tp.Union[PIPELINE_CLS, MODEL_CLS],
+        module: tp.Any,
         /,
         parent: tp.Optional[BaseModuleStruct] = None,
         fname: str = "",
@@ -256,28 +263,27 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionModelStruct":
-        if isinstance(module, UNET_PIPELINE_CLS):
+        if isinstance(module, UNET_PIPELINE_TYPES):
             module = module.unet
-        elif isinstance(module, DIT_PIPELINE_CLS):
-            module = module.transformer
-        if isinstance(module, UNET_CLS):
+        else:
+            plugin = model_plugin_registry.find_pipeline(module)
+            if plugin is not None:
+                module = plugin.extract_model(module)
+        if isinstance(module, UNET_MODEL_TYPES):
             return UNetStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
-        elif isinstance(module, DIT_CLS):
+        elif model_plugin_registry.find_model(module) is not None or isinstance(module, Transformer2DModel):
             return DiTStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
         raise NotImplementedError(f"Unsupported module type: {type(module)}")
 
     @classmethod
     def _get_default_key_map(cls) -> dict[str, set[str]]:
-        unet_key_map = UNetStruct._get_default_key_map()
-        dit_key_map = DiTStruct._get_default_key_map()
-        flux_key_map = FluxStruct._get_default_key_map()
+        struct_classes = [UNetStruct, DiTStruct, DualBlockDiTStruct]
+        for plugin in model_plugin_registry.plugins:
+            struct_classes.extend(plugin.struct_classes())
         key_map: dict[str, set[str]] = defaultdict(set)
-        for rkey, keys in unet_key_map.items():
-            key_map[rkey].update(keys)
-        for rkey, keys in dit_key_map.items():
-            key_map[rkey].update(keys)
-        for rkey, keys in flux_key_map.items():
-            key_map[rkey].update(keys)
+        for struct_cls in dict.fromkeys(struct_classes):
+            for rkey, keys in struct_cls._get_default_key_map().items():
+                key_map[rkey].update(keys)
         return {k: v for k, v in key_map.items() if v}
 
     @staticmethod
@@ -310,11 +316,123 @@ class DiffusionModelStruct(DiffusionBlockStruct):
         return sorted(skeys)
 
 
-@dataclass(kw_only=True)
-class DiffusionAttentionStruct(AttentionStruct):
+class DiffusionAttentionStruct(PluginDispatchMixin, AttentionStruct):
+    processor_owned_projections: tp.ClassVar[bool] = False
+    """Whether the projections live on the attention processor rather than the module.
+
+    Such projections cannot be calibrated by running the enclosing attention module, so each
+    one is evaluated standalone and joint-attention wrapping does not apply.
+    """
+
     module: Attention = field(repr=False, kw_only=False)
     """the module of AttentionBlock"""
     parent: tp.Optional["DiffusionTransformerBlockStruct"] = field(repr=False)
+
+    def has_separate_kv_group(self) -> bool:
+        """Whether the key/value projections consume a different input than the query."""
+        return False
+
+    def input_group_id(self, module_name: str, field_name: str) -> tp.Hashable:
+        """Return an id shared by the projections that read the same input tensor.
+
+        Attention has at most four inputs: the query stream, the key/value stream when it is
+        separate, the additional stream of a joint or cross attention, and the attention output
+        that feeds the output projections.
+        """
+        if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")):
+            return "add_qkv"
+        if field_name.endswith("add_o_proj"):
+            return "add_o"
+        if field_name.endswith("o_proj"):
+            return "o"
+        if field_name.endswith(("q_proj", "k_proj", "v_proj")):
+            if self.has_separate_kv_group() and not self.is_self_attn():
+                return "q" if field_name.endswith("q_proj") else "kv"
+            return "qkv"
+        raise RuntimeError(f"{type(self).__name__} yielded a field with no grouping rule: {field_name}")
+
+    def input_group_anchor(self, field_name: str) -> str | None:
+        """Return the field that names the group a field belongs to."""
+        # The additional stream has always been anchored at its key projection, including when
+        # the three projections are fused into one.
+        return "add_k_proj" if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")) else None
+
+    def scale_absorbers(self, field_name: str) -> list[nn.Module]:
+        """Return the modules that write this field's input, and can hold a scale for it.
+
+        Dividing a smoothing scale out of whatever writes an input is what makes the scale free
+        at inference time. Only a module whose output is its weight times something can do it,
+        which the caller checks; this answers which modules stand in front of the input.
+        """
+        if field_name.endswith("o_proj"):
+            if self.processor_owned_projections:
+                # The processor owns the path from the values to the output projection and is free
+                # to reshape it, so a scale divided out of the values need not arrive unchanged.
+                return []
+            if self.config.linear_attn:
+                # Linear attention divides by a normalizer it appends to the values as a constant
+                # row, which no scale divided out of the value projections can reach.
+                return []
+            # Attention mixes the streams, so the values of every stream carry the one scale that
+            # every output projection answers with.
+            return [v_proj for v_proj in (self.v_proj, self.add_v_proj) if v_proj is not None]
+        if self.parent is None:
+            return []
+        if field_name.endswith(("add_q_proj", "add_k_proj", "add_v_proj")):
+            return self._pre_norm_absorbers(self.parent.pre_attn_add_norms, self.parent.add_norm_type)
+        if self.has_separate_kv_group() and field_name.endswith(("k_proj", "v_proj")):
+            # The key/value stream arrives from outside the block, with no norm of ours in front.
+            return []
+        return self._pre_norm_absorbers(self.parent.pre_attn_norms, self.parent.norm_type)
+
+    def _pre_norm_absorbers(self, norms: list[nn.Module | None], norm_type: str) -> list[nn.Module]:
+        if self.idx >= len(norms) or norms[self.idx] is None:
+            return []
+        if not norm_type.startswith("layer_norm"):
+            # A modulated norm shifts by an amount that comes from the modulation layer, out of
+            # reach of the norm's own weight, so scaling that weight would not scale the shift.
+            return []
+        if getattr(self.parent.module, "pos_embed", None) is not None:
+            # The block adds a positional embedding between the norm and the projections.
+            return []
+        return [norms[self.idx]]
+
+    def shared_eval_target(self, field_names: tp.Sequence[str], layer_kwargs: dict[str, tp.Any]) -> EvalPlan | None:
+        """Return what to replay when one scale covers several of my inputs.
+
+        A scale divided out of the values reaches every output projection, so the search that
+        picks it has to see every stream's output rather than only the first one's.
+        """
+        if not self.is_joint_attn() or not all(name.endswith("o_proj") for name in field_names):
+            return None
+        return EvalPlan(wrap_joint_attn(self, indexes=(0, 1)), self.name, self.filter_kwargs(layer_kwargs), self)
+
+    def eval_target(
+        self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
+    ) -> EvalPlan:
+        """Return what to replay to measure the error of one of my projections.
+
+        Query and key projections are replayed through the attention, because their outputs go
+        through the rotary embedding and the softmax before they can be compared. The value and
+        output projections are linear in their own output, so replaying them alone suffices.
+
+        Attention reads more than the stream its queries come from, so whichever module runs the
+        replay is given inputs of its own rather than the ones the group shares.
+        """
+        if not field_name.endswith(("q_proj", "k_proj")):
+            return EvalPlan(module, module_name)
+        if self.processor_owned_projections:
+            # The projections live on the processor, so running the attention would not run them.
+            return EvalPlan(module, module_name)
+        if self.parent is not None and self.parent.parallel and self.idx == 0:
+            eval_module, eval_name, scope = self.parent.module, self.parent.name, self.parent
+            eval_kwargs = layer_kwargs
+        else:
+            eval_module, eval_name, scope = self.module, self.name, self
+            eval_kwargs = self.filter_kwargs(layer_kwargs)
+        if self.is_joint_attn() and "add_" in field_name:
+                eval_module = wrap_joint_attn(eval_module, indexes=1)
+        return EvalPlan(eval_module, eval_name, eval_kwargs, scope)
 
     def filter_kwargs(self, kwargs: dict) -> dict:
         """Filter layer kwargs to attn kwargs."""
@@ -343,49 +461,91 @@ class DiffusionAttentionStruct(AttentionStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionAttentionStruct":
-        if module.is_cross_attention:
-            q_proj, k_proj, v_proj = module.to_q, None, None
-            add_q_proj, add_k_proj, add_v_proj, add_o_proj = None, module.to_k, module.to_v, None
-            q_proj_rname, k_proj_rname, v_proj_rname = "to_q", "", ""
-            add_q_proj_rname, add_k_proj_rname, add_v_proj_rname, add_o_proj_rname = "", "to_k", "to_v", ""
+        owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
+        plugin_factory = owner_plugin.struct_factory("attention") if owner_plugin is not None else None
+        if plugin_factory is not None:
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        layout = (
+            owner_plugin.attention_layout(module, parent=parent)
+            if owner_plugin is not None
+            else default_attention_layout(module, parent=parent)
+        )
+        if layout is None:
+            raise NotImplementedError(f"No attention layout is available for module type: {type(module)}")
+        return DiffusionAttentionStruct.from_layout(
+            module, layout, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx
+        )
+
+    @staticmethod
+    def from_layout(
+        module: nn.Module,
+        layout: "AttentionStructLayout",
+        /,
+        *,
+        parent: tp.Optional["DiffusionTransformerBlockStruct"] = None,
+        fname: str = "",
+        rname: str = "",
+        rkey: str = "",
+        idx: int = 0,
+    ) -> "DiffusionAttentionStruct":
+        """Build an attention struct from a model-declared projection layout."""
+        if layout.o_proj is None:
+            raise RuntimeError(f"Cannot find the output projection for {type(module)}")
+        q_proj, k_proj, add_k_proj = layout.q_proj, layout.k_proj, layout.add_k_proj
+        v_proj, add_v_proj = layout.v_proj, layout.add_v_proj
+        k_proj_rname, v_proj_rname = layout.k_proj_rname, layout.v_proj_rname
+        add_k_proj_rname, add_v_proj_rname = layout.add_k_proj_rname, layout.add_v_proj_rname
+
+        # A model may ship its QKV already fused, leaving no split projections to name; q, k and v are
+        # then the one Linear. Where the fusion is instead something we did, the originals are still
+        # there and the plugin names them, which is what lets the struct check them once before
+        # releasing the references. The substitution happens before the geometry is measured, because
+        # `add_hidden_size` is read off `add_k_proj`.
+        natively_fused = layout.fused_qkv_proj is not None and k_proj is None
+        if natively_fused:
+            k_proj = v_proj = layout.fused_qkv_proj
+            k_proj_rname = v_proj_rname = layout.fused_qkv_proj_rname
+        if layout.fused_add_qkv_proj is not None and add_k_proj is None:
+            add_k_proj = add_v_proj = layout.fused_add_qkv_proj
+            add_k_proj_rname = add_v_proj_rname = layout.fused_add_qkv_proj_rname
+
+        # `module.heads` is the diffusers spelling. A model that stores its head geometry under any
+        # other name declares it on the layout instead, which is the only way a plugin can say it.
+        num_query_heads = layout.num_query_heads if layout.num_query_heads is not None else module.heads
+        head_size = layout.head_size or q_proj.weight.shape[0] // num_query_heads
+        if natively_fused:
+            # The fused weight is three projections wide, so its rows do not count key/value heads.
+            num_key_value_heads = num_query_heads
+        elif k_proj is not None:
+            num_key_value_heads = k_proj.weight.shape[0] // head_size
+        elif add_k_proj is not None:
+            num_key_value_heads = add_k_proj.weight.shape[0] // head_size
         else:
-            q_proj, k_proj, v_proj = module.to_q, module.to_k, module.to_v
-            add_q_proj = getattr(module, "add_q_proj", None)
-            add_k_proj = getattr(module, "add_k_proj", None)
-            add_v_proj = getattr(module, "add_v_proj", None)
-            add_o_proj = getattr(module, "to_add_out", None)
-            q_proj_rname, k_proj_rname, v_proj_rname = "to_q", "to_k", "to_v"
-            add_q_proj_rname, add_k_proj_rname, add_v_proj_rname = "add_q_proj", "add_k_proj", "add_v_proj"
-            add_o_proj_rname = "to_add_out"
-        if getattr(module, "to_out", None) is not None:
-            o_proj = module.to_out[0]
-            o_proj_rname = "to_out.0"
-            assert isinstance(o_proj, nn.Linear)
-        elif parent is not None:
-            assert isinstance(parent.module, FluxSingleTransformerBlock)
-            assert isinstance(parent.module.proj_out, ConcatLinear)
-            assert len(parent.module.proj_out.linears) == 2
-            o_proj = parent.module.proj_out.linears[0]
-            o_proj_rname = ".proj_out.linears.0"
-        else:
-            raise RuntimeError("Cannot find the output projection.")
-        if isinstance(module.processor, DiffusionAttentionProcessor):
-            with_rope = module.processor.rope is not None
-        elif module.processor.__class__.__name__.startswith("Flux"):
-            with_rope = True
-        else:
-            with_rope = False  # TODO: fix for other processors
+            num_key_value_heads = num_query_heads
+        with_qk_norm = (
+            layout.with_qk_norm if layout.with_qk_norm is not None else getattr(module, "norm_q", None) is not None
+        )
         config = AttentionConfigStruct(
             hidden_size=q_proj.weight.shape[1],
             add_hidden_size=add_k_proj.weight.shape[1] if add_k_proj is not None else 0,
-            inner_size=q_proj.weight.shape[0],
-            num_query_heads=module.heads,
-            num_key_value_heads=module.to_k.weight.shape[0] // (module.to_q.weight.shape[0] // module.heads),
-            with_qk_norm=module.norm_q is not None,
-            with_rope=with_rope,
-            linear_attn=isinstance(module.processor, SanaLinearAttnProcessor2_0),
+            inner_size=head_size * num_query_heads if natively_fused else q_proj.weight.shape[0],
+            num_query_heads=num_query_heads,
+            num_key_value_heads=num_key_value_heads,
+            with_qk_norm=with_qk_norm,
+            with_rope=layout.with_rope,
+            linear_attn=layout.linear_attn,
+            fused_qkv=natively_fused,
         )
-        return DiffusionAttentionStruct(
+        extra_fields = dict(layout.extra_fields)
+        struct_cls = layout.struct_cls
+        if layout.fused_qkv_proj is not None:
+            struct_cls = struct_cls or FusedQKVAttentionStruct
+            extra_fields.setdefault("fused_qkv_proj", layout.fused_qkv_proj)
+            extra_fields.setdefault("fused_qkv_proj_rname", layout.fused_qkv_proj_rname)
+            if layout.fused_add_qkv_proj is not None:
+                extra_fields.setdefault("fused_add_qkv_proj", layout.fused_add_qkv_proj)
+                extra_fields.setdefault("fused_add_qkv_proj_rname", layout.fused_add_qkv_proj_rname)
+        return (struct_cls or DiffusionAttentionStruct)(
             module=module,
             parent=parent,
             fname=fname,
@@ -396,30 +556,88 @@ class DiffusionAttentionStruct(AttentionStruct):
             q_proj=q_proj,
             k_proj=k_proj,
             v_proj=v_proj,
-            o_proj=o_proj,
-            add_q_proj=add_q_proj,
+            o_proj=layout.o_proj,
+            add_q_proj=layout.add_q_proj,
             add_k_proj=add_k_proj,
             add_v_proj=add_v_proj,
-            add_o_proj=add_o_proj,
+            add_o_proj=layout.add_o_proj,
             q=None,  # TODO: add q, k, v
             k=None,
             v=None,
-            q_proj_rname=q_proj_rname,
+            q_proj_rname=layout.q_proj_rname,
             k_proj_rname=k_proj_rname,
             v_proj_rname=v_proj_rname,
-            o_proj_rname=o_proj_rname,
-            add_q_proj_rname=add_q_proj_rname,
+            o_proj_rname=layout.o_proj_rname,
+            add_q_proj_rname=layout.add_q_proj_rname,
             add_k_proj_rname=add_k_proj_rname,
             add_v_proj_rname=add_v_proj_rname,
-            add_o_proj_rname=add_o_proj_rname,
+            add_o_proj_rname=layout.add_o_proj_rname,
             q_rname="",
             k_rname="",
             v_rname="",
+            **extra_fields,
         )
 
 
 @dataclass(kw_only=True)
-class DiffusionFeedForwardStruct(FeedForwardStruct):
+class FusedQKVAttentionStruct(DiffusionAttentionStruct):
+    """Attention whose shared-input QKV projections are physically fused into one Linear."""
+
+    fused_qkv_proj: nn.Linear
+    fused_qkv_proj_rname: str
+    fused_add_qkv_proj: nn.Linear | None = None
+    fused_add_qkv_proj_rname: str = ""
+
+    def __post_init__(self) -> None:
+        # Validate the original split projections once, then release their references.
+        super().__post_init__()
+        self.q_proj = self.k_proj = self.v_proj = self.fused_qkv_proj
+        fused_name = join_name(self.name, self.fused_qkv_proj_rname)
+        self.q_proj_name = self.k_proj_name = self.v_proj_name = fused_name
+        self.q_proj_rname = self.k_proj_rname = self.v_proj_rname = self.fused_qkv_proj_rname
+        if self.fused_add_qkv_proj is not None:
+            self.add_q_proj = self.add_k_proj = self.add_v_proj = self.fused_add_qkv_proj
+            fused_add_name = join_name(self.name, self.fused_add_qkv_proj_rname)
+            self.add_q_proj_name = self.add_k_proj_name = self.add_v_proj_name = fused_add_name
+            self.add_q_proj_rname = self.add_k_proj_rname = self.add_v_proj_rname = self.fused_add_qkv_proj_rname
+
+    @property
+    def qkv_proj(self) -> list[nn.Linear]:
+        return [self.fused_qkv_proj]
+
+    @property
+    def qkv_proj_rnames(self) -> list[str]:
+        return [self.fused_qkv_proj_rname]
+
+    @property
+    def qkv_proj_names(self) -> list[str]:
+        return [join_name(self.name, self.fused_qkv_proj_rname)]
+
+    @property
+    def add_qkv_proj(self) -> list[nn.Linear]:
+        return [self.fused_add_qkv_proj] if self.fused_add_qkv_proj is not None else []
+
+    @property
+    def add_qkv_proj_rnames(self) -> list[str]:
+        return [self.fused_add_qkv_proj_rname] if self.fused_add_qkv_proj is not None else []
+
+    @property
+    def add_qkv_proj_names(self) -> list[str]:
+        return [join_name(self.name, self.fused_add_qkv_proj_rname)] if self.fused_add_qkv_proj is not None else []
+
+    def named_key_modules(self):
+        yield self.qkv_proj_key, self.qkv_proj_names[0], self.fused_qkv_proj, self, "q_proj"
+        if self.fused_add_qkv_proj is not None:
+            # Use the canonical joint-attention QKV anchor.  Low-rank and
+            # activation calibration group add-Q/K/V from add_k_proj.
+            yield self.add_qkv_proj_key, self.add_qkv_proj_names[0], self.fused_add_qkv_proj, self, "add_k_proj"
+        yield self.out_proj_key, self.o_proj_name, self.o_proj, self, "o_proj"
+        if self.add_o_proj is not None:
+            yield self.add_out_proj_key, self.add_o_proj_name, self.add_o_proj, self, "add_o_proj"
+
+
+@dataclass(kw_only=True)
+class DiffusionFeedForwardStruct(PluginDispatchMixin, FeedForwardStruct):
     module: FeedForward = field(repr=False, kw_only=False)
     """the module of FeedForward"""
     parent: tp.Optional["DiffusionTransformerBlockStruct"] = field(repr=False)
@@ -460,15 +678,62 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
 
     # endregion
 
+    def input_group_id(self, module_name: str, field_name: str) -> tp.Hashable:
+        """Return an id shared by the projections that read the same input tensor.
+
+        A fused projection that was split into several linears keeps one input, and each
+        expert of a mixture reads the input its gate routed to it.
+        """
+        if field_name == "up_proj":
+            module_names = self.up_proj_names
+        elif field_name == "down_proj":
+            module_names = self.down_proj_names
+        else:
+            raise RuntimeError(f"{type(self).__name__} yielded a field with no grouping rule: {field_name}")
+        try:
+            index = module_names.index(module_name)
+        except ValueError as error:
+            raise RuntimeError(f"{module_name} is not one of the {field_name} modules of {self.name}") from error
+        return (field_name, index % self.config.num_experts)
+
+    def eval_target(
+        self, module: nn.Module, module_name: str, field_name: str, layer_kwargs: dict[str, tp.Any]
+    ) -> EvalPlan:
+        """Return what to replay to measure the error of one of my projections.
+
+        A split projection has several linears behind one input, so replaying a single split
+        would ignore the other weights; the whole feed-forward is replayed instead. It reads the
+        very input the splits share, so it replays from their cache rather than one of its own.
+        """
+        if field_name == "up_proj" and len(self.up_projs) > self.config.num_experts:
+            return EvalPlan(self.module, self.name, scope=self, reads_group_input=True)
+        return EvalPlan(module, module_name)
+
+    def scale_absorbers(self, field_name: str) -> list[nn.Module]:
+        """Return the modules that write this field's input, and can hold a scale for it."""
+        if field_name != "up_proj" or self.parent is None:
+            # Between the projections sits an activation function, which a scale does not survive.
+            return []
+        if self is self.parent.add_ffn_struct:
+            norm, norm_type = self.parent.pre_add_ffn_norm, self.parent.add_norm_type
+        else:
+            norm, norm_type = self.parent.pre_ffn_norm, self.parent.norm_type
+        if norm is None or norm_type not in ("ada_norm", "layer_norm"):
+            # A modulated norm shifts by an amount the norm's own weight cannot reach.
+            return []
+        return [norm]
+
     def __post_init__(self) -> None:
-        assert len(self.up_projs) == len(self.down_projs) == 1
-        assert len(self.up_proj_rnames) == len(self.down_proj_rnames) == 1
+        assert len(self.up_projs) >= 1
+        assert len(self.down_projs) == 1
+        assert len(self.up_proj_rnames) == len(self.up_projs)
+        assert len(self.down_proj_rnames) == 1
         self.experts = [self.module]
         super().__post_init__()
 
     @staticmethod
     def _default_construct(
-        module: FeedForward | FluxSingleTransformerBlock | GLUMBConv,
+        module: nn.Module,
         /,
         parent: tp.Optional["DiffusionTransformerBlockStruct"] = None,
         fname: str = "",
@@ -477,46 +742,24 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionFeedForwardStruct":
-        if isinstance(module, FeedForward):
-            layer_1, layer_2 = module.net[0], module.net[2]
-            assert isinstance(layer_1, (GEGLU, GELU, ApproximateGELU, SwiGLU))
-            up_proj, up_proj_rname = layer_1.proj, "net.0.proj"
-            assert isinstance(up_proj, nn.Linear)
-            down_proj, down_proj_rname = layer_2, "net.2"
-            if isinstance(layer_1, GEGLU):
-                act_type = "gelu_glu"
-            elif isinstance(layer_1, SwiGLU):
-                act_type = "swish_glu"
-            else:
-                assert layer_1.__class__.__name__.lower().endswith("gelu")
-                act_type = "gelu"
-                if isinstance(layer_2, ShiftedLinear):
-                    down_proj, down_proj_rname = layer_2.linear, "net.2.linear"
-                    act_type = "gelu_shifted"
-            assert isinstance(down_proj, nn.Linear)
-            ffn = module
-        elif isinstance(module, FluxSingleTransformerBlock):
-            up_proj, up_proj_rname = module.proj_mlp, "proj_mlp"
-            act_type = "gelu"
-            assert isinstance(module.proj_out, ConcatLinear)
-            assert len(module.proj_out.linears) == 2
-            layer_2 = module.proj_out.linears[1]
-            if isinstance(layer_2, ShiftedLinear):
-                down_proj, down_proj_rname = layer_2.linear, "proj_out.linears.1.linear"
-                act_type = "gelu_shifted"
-            else:
-                down_proj, down_proj_rname = layer_2, "proj_out.linears.1"
-            ffn = nn.Sequential(up_proj, module.act_mlp, layer_2)
-            assert not rname, f"Unsupported rname: {rname}"
-        elif isinstance(module, GLUMBConv):
-            ffn = module
-            up_proj, up_proj_rname = module.conv_inverted, "conv_inverted"
-            down_proj, down_proj_rname = module.conv_point, "conv_point"
-            act_type = "silu_conv_silu_glu"
-        else:
-            raise NotImplementedError(f"Unsupported module type: {type(module)}")
+        owner_plugin = model_plugin_registry.find_block(parent.module) if parent is not None else None
+        plugin_factory = owner_plugin.struct_factory("feed_forward") if owner_plugin is not None else None
+        if plugin_factory is not None:
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        layout = (
+            owner_plugin.feed_forward_layout(module)
+            if owner_plugin is not None
+            else default_feed_forward_layout(module)
+        )
+        if layout is None:
+            raise NotImplementedError(f"No feed-forward layout is available for module type: {type(module)}")
+        ffn = layout.module
+        up_projs = list(layout.up_projs)
+        up_proj_rnames = list(layout.up_proj_rnames)
+        down_proj, down_proj_rname = layout.down_proj, layout.down_proj_rname
+        act_type = layout.act_type
         config = FeedForwardConfigStruct(
-            hidden_size=up_proj.weight.shape[1],
+            hidden_size=up_projs[0].weight.shape[1],
             intermediate_size=down_proj.weight.shape[1],
             intermediate_act_type=act_type,
             num_experts=1,
@@ -529,9 +772,9 @@ class DiffusionFeedForwardStruct(FeedForwardStruct):
             rname=rname,
             rkey=rkey,
             config=config,
-            up_projs=[up_proj],
+            up_projs=up_projs,
             down_projs=[down_proj],
-            up_proj_rnames=[up_proj_rname],
+            up_proj_rnames=up_proj_rnames,
             down_proj_rnames=[down_proj_rname],
         )
 
@@ -541,6 +784,8 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
     # region relative keys
     norm_rkey: tp.ClassVar[str] = "transformer_norm"
     add_norm_rkey: tp.ClassVar[str] = "transformer_add_norm"
+    mod_rkey: tp.ClassVar[str] = "transformer_mod"
+    """Per-block modulation layers, for models that keep them outside the norms."""
     attn_struct_cls: tp.ClassVar[type[DiffusionAttentionStruct]] = DiffusionAttentionStruct
     ffn_struct_cls: tp.ClassVar[type[DiffusionFeedForwardStruct]] = DiffusionFeedForwardStruct
     # endregion
@@ -551,20 +796,31 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
     post_attn_add_norms: list[nn.LayerNorm] = field(init=False, repr=False, default_factory=list)
     post_ffn_norm: None = field(init=False, repr=False, default=None)
     post_add_ffn_norm: None = field(init=False, repr=False, default=None)
+    mod: nn.Module | None = None
+    """Modulation layer for the main stream."""
+    add_mod: nn.Module | None = None
+    """Modulation layer for the additional (text) stream."""
     # endregion
     # region relative names
     post_attn_norm_rnames: list[str] = field(init=False, repr=False, default_factory=list)
     post_attn_add_norm_rnames: list[str] = field(init=False, repr=False, default_factory=list)
     post_ffn_norm_rname: str = field(init=False, repr=False, default="")
     post_add_ffn_norm_rname: str = field(init=False, repr=False, default="")
+    mod_rname: str = ""
+    add_mod_rname: str = ""
     # endregion
     # region attributes
     norm_type: str
     add_norm_type: str
     # endregion
+    # region absolute names
+    mod_name: str = field(init=False, repr=False, default="")
+    add_mod_name: str = field(init=False, repr=False, default="")
+    # endregion
     # region absolute keys
     norm_key: str = field(init=False, repr=False)
     add_norm_key: str = field(init=False, repr=False)
+    mod_key: str = field(init=False, repr=False, default="")
     # endregion
     # region child structs
     pre_attn_norm_structs: list[DiffusionModuleStruct | None] = field(init=False, repr=False)
@@ -574,6 +830,8 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
     attn_structs: list[DiffusionAttentionStruct] = field(init=False, repr=False)
     ffn_struct: DiffusionFeedForwardStruct | None = field(init=False, repr=False)
     add_ffn_struct: DiffusionFeedForwardStruct | None = field(init=False, repr=False)
+    mod_struct: DiffusionModuleStruct | None = field(init=False, repr=False, default=None)
+    add_mod_struct: DiffusionModuleStruct | None = field(init=False, repr=False, default=None)
     # endregion
 
     def __post_init__(self) -> None:
@@ -604,8 +862,24 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
                 rname=self.pre_add_ffn_norm_rname,
                 rkey=self.add_norm_rkey,
             )
+        if self.mod is not None:
+            self.mod_key = join_name(self.key, self.mod_rkey, sep="_")
+            self.mod_name = join_name(self.name, self.mod_rname)
+            self.mod_struct = DiffusionModuleStruct(
+                self.mod, parent=self, fname="mod", rname=self.mod_rname, rkey=self.mod_rkey
+            )
+        if self.add_mod is not None:
+            self.add_mod_name = join_name(self.name, self.add_mod_rname)
+            self.add_mod_struct = DiffusionModuleStruct(
+                self.add_mod, parent=self, fname="add_mod", rname=self.add_mod_rname, rkey=self.mod_rkey
+            )
 
     def named_key_modules(self) -> tp.Generator[tp.Tuple[str, str, nn.Module, BaseModuleStruct, str], None, None]:
+        # Modulation layers feed the norms, so they must come first.
+        if self.mod_struct is not None:
+            yield from self.mod_struct.named_key_modules()
+        if self.add_mod_struct is not None:
+            yield from self.add_mod_struct.named_key_modules()
         for attn_norm in self.attn_norm_structs:
             if attn_norm.module is not None:
                 yield from attn_norm.named_key_modules()
@@ -625,9 +899,30 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         if self.add_ffn_struct is not None:
             yield from self.add_ffn_struct.named_key_modules()
 
+    def merge_input_group(self, group_id: tp.Hashable, parent: BaseModuleStruct, field_name: str) -> tp.Hashable:
+        """Merge the groups of children that a parallel block feeds from one tensor.
+
+        A parallel block runs its attention and its feed-forward off the same normalized
+        hidden states, so the QKV projections and the feed-forward up projections read one
+        tensor even though they belong to different child structs.
+        """
+        if not self.parallel or not self.attn_structs:
+            return group_id
+        if parent is self.attn_structs[0]:
+            if group_id[1] == "qkv":
+                return (id(self), "parallel_in")
+            if group_id[1] == "add_qkv":
+                return (id(self), "parallel_add_in")
+        elif group_id[1] == ("up_proj", 0):
+            if parent is self.ffn_struct:
+                return (id(self), "parallel_in")
+            if parent is self.add_ffn_struct:
+                return (id(self), "parallel_add_in")
+        return group_id
+
     @staticmethod
     def _default_construct(
-        module: DIT_BLOCK_CLS,
+        module: nn.Module,
         /,
         parent: tp.Optional["DiffusionTransformerStruct"] = None,
         fname: str = "",
@@ -636,77 +931,26 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         idx: int = 0,
         **kwargs,
     ) -> "DiffusionTransformerBlockStruct":
-        if isinstance(module, (BasicTransformerBlock, SanaTransformerBlock)):
-            parallel = False
-            if isinstance(module, SanaTransformerBlock):
-                norm_type = add_norm_type = "ada_norm_single"
-            else:
-                norm_type = add_norm_type = module.norm_type
-            pre_attn_norms, pre_attn_norm_rnames = [], []
-            attns, attn_rnames = [], []
-            pre_attn_add_norms, pre_attn_add_norm_rnames = [], []
-            assert module.norm1 is not None
-            assert module.attn1 is not None
-            pre_attn_norms.append(module.norm1)
-            pre_attn_norm_rnames.append("norm1")
-            attns.append(module.attn1)
-            attn_rnames.append("attn1")
-            pre_attn_add_norms.append(module.attn1.norm_cross)
-            pre_attn_add_norm_rnames.append("attn1.norm_cross")
-            if module.attn2 is not None:
-                if norm_type == "ada_norm_single":
-                    pre_attn_norms.append(None)
-                    pre_attn_norm_rnames.append("")
-                else:
-                    assert module.norm2 is not None
-                    pre_attn_norms.append(module.norm2)
-                    pre_attn_norm_rnames.append("norm2")
-                attns.append(module.attn2)
-                attn_rnames.append("attn2")
-                pre_attn_add_norms.append(module.attn2.norm_cross)
-                pre_attn_add_norm_rnames.append("attn2.norm_cross")
-            if norm_type == "ada_norm_single":
-                assert module.norm2 is not None
-                pre_ffn_norm, pre_ffn_norm_rname = module.norm2, "norm2"
-            else:
-                pre_ffn_norm, pre_ffn_norm_rname = module.norm3, "" if module.norm3 is None else "norm3"
-            ffn, ffn_rname = module.ff, "" if module.ff is None else "ff"
-            pre_add_ffn_norm, pre_add_ffn_norm_rname, add_ffn, add_ffn_rname = None, "", None, ""
-        elif isinstance(module, JointTransformerBlock):
-            parallel = False
-            norm_type = "ada_norm_zero"
-            pre_attn_norms, pre_attn_norm_rnames = [module.norm1], ["norm1"]
-            if isinstance(module.norm1_context, AdaLayerNormZero):
-                add_norm_type = "ada_norm_zero"
-            else:
-                add_norm_type = "ada_norm_continous"
-            pre_attn_add_norms, pre_attn_add_norm_rnames = [module.norm1_context], ["norm1_context"]
-            attns, attn_rnames = [module.attn], ["attn"]
-            pre_ffn_norm, pre_ffn_norm_rname = module.norm2, "norm2"
-            ffn, ffn_rname = module.ff, "ff"
-            pre_add_ffn_norm, pre_add_ffn_norm_rname = module.norm2_context, "norm2_context"
-            add_ffn, add_ffn_rname = module.ff_context, "ff_context"
-        elif isinstance(module, FluxSingleTransformerBlock):
-            parallel = True
-            norm_type = add_norm_type = "ada_norm_zero_single"
-            pre_attn_norms, pre_attn_norm_rnames = [module.norm], ["norm"]
-            attns, attn_rnames = [module.attn], ["attn"]
-            pre_attn_add_norms, pre_attn_add_norm_rnames = [], []
-            pre_ffn_norm, pre_ffn_norm_rname = module.norm, "norm"
-            ffn, ffn_rname = module, ""
-            pre_add_ffn_norm, pre_add_ffn_norm_rname, add_ffn, add_ffn_rname = None, "", None, ""
-        elif isinstance(module, FluxTransformerBlock):
-            parallel = False
-            norm_type = add_norm_type = "ada_norm_zero"
-            pre_attn_norms, pre_attn_norm_rnames = [module.norm1], ["norm1"]
-            attns, attn_rnames = [module.attn], ["attn"]
-            pre_attn_add_norms, pre_attn_add_norm_rnames = [module.norm1_context], ["norm1_context"]
-            pre_ffn_norm, pre_ffn_norm_rname = module.norm2, "norm2"
-            ffn, ffn_rname = module.ff, "ff"
-            pre_add_ffn_norm, pre_add_ffn_norm_rname = module.norm2_context, "norm2_context"
-            add_ffn, add_ffn_rname = module.ff_context, "ff_context"
-        else:
-            raise NotImplementedError(f"Unsupported module type: {type(module)}")
+        owner_plugin = model_plugin_registry.find_block(module)
+        plugin_factory = owner_plugin.struct_factory("transformer_block") if owner_plugin is not None else None
+        if plugin_factory is not None:
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        layout = owner_plugin.transformer_block_layout(module) if owner_plugin is not None else None
+        if layout is None:
+            raise NotImplementedError(f"No transformer block layout is available for module type: {type(module)}")
+        parallel = layout.parallel
+        norm_type, add_norm_type = layout.norm_type, layout.add_norm_type
+        pre_attn_norms, pre_attn_norm_rnames = list(layout.pre_attn_norms), list(layout.pre_attn_norm_rnames)
+        attns, attn_rnames = list(layout.attns), list(layout.attn_rnames)
+        pre_attn_add_norms = list(layout.pre_attn_add_norms)
+        pre_attn_add_norm_rnames = list(layout.pre_attn_add_norm_rnames)
+        pre_ffn_norm, pre_ffn_norm_rname = layout.pre_ffn_norm, layout.pre_ffn_norm_rname
+        ffn, ffn_rname = layout.ffn, layout.ffn_rname
+        pre_add_ffn_norm = layout.pre_add_ffn_norm
+        pre_add_ffn_norm_rname = layout.pre_add_ffn_norm_rname
+        add_ffn, add_ffn_rname = layout.add_ffn, layout.add_ffn_rname
+        mod, mod_rname = layout.mod, layout.mod_rname
+        add_mod, add_mod_rname = layout.add_mod, layout.add_mod_rname
         return DiffusionTransformerBlockStruct(
             module=module,
             parent=parent,
@@ -722,6 +966,8 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
             ffn=ffn,
             pre_add_ffn_norm=pre_add_ffn_norm,
             add_ffn=add_ffn,
+            mod=mod,
+            add_mod=add_mod,
             pre_attn_norm_rnames=pre_attn_norm_rnames,
             pre_attn_add_norm_rnames=pre_attn_add_norm_rnames,
             attn_rnames=attn_rnames,
@@ -729,6 +975,8 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
             ffn_rname=ffn_rname,
             pre_add_ffn_norm_rname=pre_add_ffn_norm_rname,
             add_ffn_rname=add_ffn_rname,
+            mod_rname=mod_rname,
+            add_mod_rname=add_mod_rname,
             norm_type=norm_type,
             add_norm_type=add_norm_type,
         )
@@ -772,6 +1020,8 @@ class DiffusionTransformerBlockStruct(TransformerBlockStruct, DiffusionBlockStru
         key_map[down_proj_rkey].add(down_proj_key)
         key_map[add_up_proj_rkey].add(add_up_proj_key)
         key_map[add_down_proj_rkey].add(add_down_proj_key)
+        mod_rkey = mod_key = cls.mod_rkey
+        key_map[mod_rkey].add(mod_key)
         return {k: v for k, v in key_map.items() if v}
 
 
@@ -1175,7 +1425,7 @@ class UNetBlockStruct(DiffusionBlockStruct):
 
     @staticmethod
     def _default_construct(
-        module: UNET_BLOCK_CLS,
+        module: nn.Module,
         /,
         parent: tp.Optional["UNetStruct"] = None,
         fname: str = "",
@@ -1462,7 +1712,7 @@ class UNetStruct(DiffusionModelStruct):
 
     @staticmethod
     def _default_construct(
-        module: tp.Union[UNET_PIPELINE_CLS, UNET_CLS],
+        module: tp.Any,
         /,
         parent: tp.Optional[BaseModuleStruct] = None,
         fname: str = "",
@@ -1471,7 +1721,7 @@ class UNetStruct(DiffusionModelStruct):
         idx: int = 0,
         **kwargs,
     ) -> "UNetStruct":
-        if isinstance(module, UNET_PIPELINE_CLS):
+        if isinstance(module, UNET_PIPELINE_TYPES):
             module = module.unet
         if isinstance(module, (UNet2DConditionModel, UNet2DModel)):
             input_embed, time_embed = module.conv_in, module.time_embedding
@@ -1573,6 +1823,8 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     """temb = time_embed(timesteps)"""
     text_embed_rkey: tp.ClassVar[str] = "text_embed"
     """encoder_hidden_states = text_embed(encoder_hidden_states)"""
+    text_norm_rkey: tp.ClassVar[str] = "text_embed"
+    """encoder_hidden_states = text_norm(encoder_hidden_states), share key with text_embed"""
     norm_in_rkey: tp.ClassVar[str] = "input_embed"
     """hidden_states = norm_in(hidden_states)"""
     proj_in_rkey: tp.ClassVar[str] = "input_embed"
@@ -1585,18 +1837,23 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     # endregion
 
     # region child modules
-    input_embed: PatchEmbed
-    time_embed: AdaLayerNormSingle | CombinedTimestepTextProjEmbeddings | TimestepEmbedding
-    text_embed: PixArtAlphaTextProjection | nn.Linear
+    input_embed: nn.Module
+    time_embed: nn.Module
+    text_embed: nn.Module | None
+    text_norm: nn.Module | None = None
+    """Optional normalization applied to the text stream before the blocks."""
     norm_in: None = field(init=False, repr=False, default=None)
     proj_in: None = field(init=False, repr=False, default=None)
     norm_out: nn.LayerNorm | AdaLayerNormContinuous | None
     proj_out: nn.Linear
+    extra_modules: tuple[tp.Any, ...] = ()
+    """Weights outside the blocks that the fixed slots have no room for, named by the plugin."""
     # endregion
     # region relative names
     input_embed_rname: str
     time_embed_rname: str
     text_embed_rname: str
+    text_norm_rname: str = ""
     norm_in_rname: str = field(init=False, repr=False, default="")
     proj_in_rname: str = field(init=False, repr=False, default="")
     norm_out_rname: str
@@ -1606,13 +1863,31 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     input_embed_name: str = field(init=False, repr=False)
     time_embed_name: str = field(init=False, repr=False)
     text_embed_name: str = field(init=False, repr=False)
+    text_norm_name: str = field(init=False, repr=False, default="")
     # endregion
     # region absolute keys
     input_embed_key: str = field(init=False, repr=False)
     time_embed_key: str = field(init=False, repr=False)
     text_embed_key: str = field(init=False, repr=False)
+    text_norm_key: str = field(init=False, repr=False, default="")
     norm_out_key: str = field(init=False, repr=False)
     # endregion
+
+    @property
+    def config(self):
+        """Proxy to the underlying module's config."""
+        return self.module.config
+
+    def __getattr__(self, name: str):
+        """Proxy undefined attributes to the underlying module."""
+        # Avoid infinite recursion by checking if 'module' exists
+        if name == "module":
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        # Try to get the attribute from the underlying module
+        try:
+            return getattr(self.module, name)
+        except AttributeError:
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     @property
     def num_blocks(self) -> int:
@@ -1629,7 +1904,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.pre_module_structs = {}
-        for fname in ("input_embed", "time_embed", "text_embed"):
+        for fname in ("input_embed", "time_embed", "text_embed", "text_norm"):
             module, rname, rkey = getattr(self, fname), getattr(self, f"{fname}_rname"), getattr(self, f"{fname}_rkey")
             setattr(self, f"{fname}_key", join_name(self.key, rkey, sep="_"))
             if module is not None or rname:
@@ -1650,9 +1925,29 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
                     getattr(self, f"{fname}_name"),
                     DiffusionModuleStruct(module=module, parent=self, fname=fname, rname=rname, rkey=rkey),
                 )
+        # Whatever the fixed slots above had no room for. A plugin names these; nothing is inferred,
+        # so a model that declares none is built exactly as it was before. They share one field name
+        # and are told apart by index, which is how a struct carries a variable number of children.
+        self.extra_names = [join_name(self.name, extra.rname) for extra in self.extra_modules]
+        for index, extra in enumerate(self.extra_modules):
+            structs = self.post_module_structs if extra.post else self.pre_module_structs
+            structs.setdefault(
+                self.extra_names[index],
+                DiffusionModuleStruct(
+                    module=extra.module,
+                    parent=self,
+                    fname="extra",
+                    rname=extra.rname,
+                    rkey=extra.rkey,
+                    idx=index,
+                ),
+            )
 
     def get_prev_module_keys(self) -> tuple[str, ...]:
-        return tuple({self.input_embed_key, self.time_embed_key, self.text_embed_key})
+        keys = {self.input_embed_key, self.time_embed_key, self.text_embed_key}
+        if self.text_norm_key:
+            keys.add(self.text_norm_key)
+        return tuple(keys)
 
     def get_post_module_keys(self) -> tuple[str, ...]:
         return tuple({self.norm_out_key, self.proj_out_key})
@@ -1683,7 +1978,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
 
     @staticmethod
     def _default_construct(
-        module: tp.Union[DIT_PIPELINE_CLS, DIT_CLS],
+        module: tp.Any,
         /,
         parent: tp.Optional[BaseModuleStruct] = None,
         fname: str = "",
@@ -1692,57 +1987,47 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         idx: int = 0,
         **kwargs,
     ) -> "DiTStruct":
-        if isinstance(module, DIT_PIPELINE_CLS):
-            module = module.transformer
-        if isinstance(module, FluxTransformer2DModel):
-            return FluxStruct.construct(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
-        else:
-            if isinstance(module, PixArtTransformer2DModel):
-                input_embed, input_embed_rname = module.pos_embed, "pos_embed"
-                time_embed, time_embed_rname = module.adaln_single, "adaln_single"
-                text_embed, text_embed_rname = module.caption_projection, "caption_projection"
-                norm_out, norm_out_rname = module.norm_out, "norm_out"
-                proj_out, proj_out_rname = module.proj_out, "proj_out"
-                transformer_blocks, transformer_blocks_rname = module.transformer_blocks, "transformer_blocks"
-                # ! in fact, `module.adaln_single.emb` is `time_embed`,
-                # ! `module.adaln_single.linear` is `transformer_norm`
-                # ! but since PixArt shares the `transformer_norm`, we categorize it as `time_embed`
-            elif isinstance(module, SanaTransformer2DModel):
-                input_embed, input_embed_rname = module.patch_embed, "patch_embed"
-                time_embed, time_embed_rname = module.time_embed, "time_embed"
-                text_embed, text_embed_rname = module.caption_projection, "caption_projection"
-                norm_out, norm_out_rname = module.norm_out, "norm_out"
-                proj_out, proj_out_rname = module.proj_out, "proj_out"
-                transformer_blocks, transformer_blocks_rname = module.transformer_blocks, "transformer_blocks"
-            elif isinstance(module, SD3Transformer2DModel):
-                input_embed, input_embed_rname = module.pos_embed, "pos_embed"
-                time_embed, time_embed_rname = module.time_text_embed, "time_text_embed"
-                text_embed, text_embed_rname = module.context_embedder, "context_embedder"
-                norm_out, norm_out_rname = module.norm_out, "norm_out"
-                proj_out, proj_out_rname = module.proj_out, "proj_out"
-                transformer_blocks, transformer_blocks_rname = module.transformer_blocks, "transformer_blocks"
-            else:
-                raise NotImplementedError(f"Unsupported module type: {type(module)}")
-            return DiTStruct(
-                module=module,
-                parent=parent,
-                fname=fname,
-                idx=idx,
-                rname=rname,
-                rkey=rkey,
-                input_embed=input_embed,
-                time_embed=time_embed,
-                text_embed=text_embed,
-                transformer_blocks=transformer_blocks,
-                norm_out=norm_out,
-                proj_out=proj_out,
-                input_embed_rname=input_embed_rname,
-                time_embed_rname=time_embed_rname,
-                text_embed_rname=text_embed_rname,
-                norm_out_rname=norm_out_rname,
-                proj_out_rname=proj_out_rname,
-                transformer_blocks_rname=transformer_blocks_rname,
-            )
+        pipeline_plugin = model_plugin_registry.find_pipeline(module)
+        if pipeline_plugin is not None:
+            module = pipeline_plugin.extract_model(module)
+        model_plugin = model_plugin_registry.find_model(module)
+        plugin_factory = model_plugin.struct_factory("model") if model_plugin is not None else None
+        if plugin_factory is not None:
+            return plugin_factory(module, parent=parent, fname=fname, rname=rname, rkey=rkey, idx=idx, **kwargs)
+        layout = model_plugin.dit_model_layout(module) if model_plugin is not None else None
+        if layout is None:
+            raise NotImplementedError(f"Plugin has no DiT struct layout for module type: {type(module)}")
+        extra_kwargs, struct_cls = {}, DiTStruct
+        if layout.single_transformer_blocks is not None:
+            struct_cls = DualBlockDiTStruct
+            extra_kwargs = {
+                "single_transformer_blocks": layout.single_transformer_blocks,
+                "single_transformer_blocks_rname": layout.single_transformer_blocks_rname,
+            }
+        return struct_cls(
+            module=module,
+            parent=parent,
+            fname=fname,
+            idx=idx,
+            rname=rname,
+            rkey=rkey,
+            input_embed=layout.input_embed,
+            time_embed=layout.time_embed,
+            text_embed=layout.text_embed,
+            text_norm=layout.text_norm,
+            transformer_blocks=layout.transformer_blocks,
+            norm_out=layout.norm_out,
+            proj_out=layout.proj_out,
+            extra_modules=tuple(layout.extras),
+            input_embed_rname=layout.input_embed_rname,
+            time_embed_rname=layout.time_embed_rname,
+            text_embed_rname=layout.text_embed_rname,
+            text_norm_rname=layout.text_norm_rname,
+            norm_out_rname=layout.norm_out_rname,
+            proj_out_rname=layout.proj_out_rname,
+            transformer_blocks_rname=layout.transformer_blocks_rname,
+            **extra_kwargs,
+        )
 
     @classmethod
     def _get_default_key_map(cls) -> dict[str, set[str]]:
@@ -1763,6 +2048,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
         keys.add(cls.input_embed_rkey)
         keys.add(cls.time_embed_rkey)
         keys.add(cls.text_embed_rkey)
+        keys.add(cls.text_norm_rkey)
         keys.add(cls.norm_in_rkey)
         keys.add(cls.proj_in_rkey)
         keys.add(cls.norm_out_rkey)
@@ -1774,6 +2060,7 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
             key_map["embed"].add(cls.input_embed_rkey)
             key_map["embed"].add(cls.time_embed_rkey)
             key_map["embed"].add(cls.text_embed_rkey)
+            key_map["embed"].add(cls.text_norm_rkey)
             key_map["embed"].add(cls.norm_in_rkey)
             key_map["embed"].add(cls.proj_in_rkey)
             key_map["embed"].add(cls.norm_out_rkey)
@@ -1786,7 +2073,9 @@ class DiTStruct(DiffusionModelStruct, DiffusionTransformerStruct):
 
 
 @dataclass(kw_only=True)
-class FluxStruct(DiTStruct):
+class DualBlockDiTStruct(DiTStruct):
+    """A DiT whose blocks are split into a dual-stream list and a single-stream list."""
+
     # region relative keys
     single_transformer_block_rkey: tp.ClassVar[str] = ""
     single_transformer_block_struct_cls: tp.ClassVar[type[DiffusionTransformerBlockStruct]] = (
@@ -1794,12 +2083,11 @@ class FluxStruct(DiTStruct):
     )
     # endregion
 
-    module: FluxTransformer2DModel = field(repr=False, kw_only=False)
-    """the module of FluxTransformer2DModel"""
+    module: nn.Module = field(repr=False, kw_only=False)
     # region child modules
-    input_embed: nn.Linear
-    time_embed: CombinedTimestepGuidanceTextProjEmbeddings | CombinedTimestepTextProjEmbeddings
-    text_embed: nn.Linear
+    input_embed: nn.Module
+    time_embed: nn.Module
+    text_embed: nn.Module | None
     single_transformer_blocks: nn.ModuleList = field(repr=False)
     # endregion
     # region relative names
@@ -1857,51 +2145,6 @@ class FluxStruct(DiTStruct):
         recomputes.extend([False] * len(self.single_transformer_blocks))
         return layers, layer_structs, recomputes, use_prev_layer_outputs
 
-    @staticmethod
-    def _default_construct(
-        module: tp.Union[FluxPipeline, FluxControlPipeline, FluxTransformer2DModel],
-        /,
-        parent: tp.Optional[BaseModuleStruct] = None,
-        fname: str = "",
-        rname: str = "",
-        rkey: str = "",
-        idx: int = 0,
-        **kwargs,
-    ) -> "FluxStruct":
-        if isinstance(module, (FluxPipeline, FluxControlPipeline)):
-            module = module.transformer
-        if isinstance(module, FluxTransformer2DModel):
-            input_embed, time_embed, text_embed = module.x_embedder, module.time_text_embed, module.context_embedder
-            input_embed_rname, time_embed_rname, text_embed_rname = "x_embedder", "time_text_embed", "context_embedder"
-            norm_out, norm_out_rname = module.norm_out, "norm_out"
-            proj_out, proj_out_rname = module.proj_out, "proj_out"
-            transformer_blocks, transformer_blocks_rname = module.transformer_blocks, "transformer_blocks"
-            single_transformer_blocks = module.single_transformer_blocks
-            single_transformer_blocks_rname = "single_transformer_blocks"
-            return FluxStruct(
-                module=module,
-                parent=parent,
-                fname=fname,
-                idx=idx,
-                rname=rname,
-                rkey=rkey,
-                input_embed=input_embed,
-                time_embed=time_embed,
-                text_embed=text_embed,
-                transformer_blocks=transformer_blocks,
-                single_transformer_blocks=single_transformer_blocks,
-                norm_out=norm_out,
-                proj_out=proj_out,
-                input_embed_rname=input_embed_rname,
-                time_embed_rname=time_embed_rname,
-                text_embed_rname=text_embed_rname,
-                norm_out_rname=norm_out_rname,
-                proj_out_rname=proj_out_rname,
-                transformer_blocks_rname=transformer_blocks_rname,
-                single_transformer_blocks_rname=single_transformer_blocks_rname,
-            )
-        raise NotImplementedError(f"Unsupported module type: {type(module)}")
-
     @classmethod
     def _get_default_key_map(cls) -> dict[str, set[str]]:
         """Get the default allowed keys."""
@@ -1946,24 +2189,84 @@ class FluxStruct(DiTStruct):
         return {k: v for k, v in key_map.items() if v}
 
 
+# Give each construction layer its own factory table so registration order cannot make one
+# hierarchy silently inherit another's.
+for _struct_cls in (
+    DiffusionModelStruct,
+    DiffusionAttentionStruct,
+    DiffusionFeedForwardStruct,
+    DiffusionTransformerBlockStruct,
+    DiffusionTransformerStruct,
+    UNetBlockStruct,
+    UNetStruct,
+    DiTStruct,
+):
+    _struct_cls._factories = {}
+del _struct_cls
+
+
+def register_plugin_struct_factories(plugin: tp.Any) -> None:
+    """Route the module types a model plugin declares to the generic struct constructors.
+
+    First claim wins. The core registers its own routing -- the UNet families,
+    ``Transformer2DModel`` -- at import time, before any plugin binds, and a plugin that
+    declares one of those types is naming it for pipeline resolution, not volunteering to
+    re-describe its structure: blindly rerouting it through the DiT tables is how an SD
+    plugin would break UNet construction. Skipping already-claimed types also makes binding
+    idempotent, so registering a plugin after the factories are bound, or binding twice,
+    changes nothing."""
+
+    def declared(hook: str) -> tuple[type, ...]:
+        try:
+            return tuple(getattr(plugin, hook)())
+        except ImportError:
+            return ()
+
+    def claimed(module_type: type, *tables: type) -> bool:
+        return any(module_type in getattr(table, "_factories", {}) for table in tables)
+
+    denoiser_types = declared("model_types") + declared("pipeline_types")
+    # The claim check is a snapshot taken before this plugin registers anything: a denoiser
+    # type checks against every family's table, not only the target's, because the UNet
+    # families live in UNetStruct's table and the DiT tables having no entry for them is
+    # exactly why an unchecked registration would capture them. Snapshotting first is what
+    # lets this plugin's own types land in both the model table and the DiT table.
+    already_claimed = {
+        module_type
+        for module_type in denoiser_types
+        if claimed(module_type, DiffusionModelStruct, DiTStruct, UNetStruct)
+    }
+    for struct_cls, module_types in (
+        (DiffusionModelStruct, denoiser_types),
+        (DiTStruct, denoiser_types),
+        (DiffusionTransformerBlockStruct, declared("block_types")),
+        (DiffusionAttentionStruct, declared("attention_types")),
+        (DiffusionFeedForwardStruct, declared("feed_forward_types")),
+    ):
+        for module_type in module_types:
+            if struct_cls in (DiffusionModelStruct, DiTStruct):
+                if module_type in already_claimed:
+                    continue
+            elif claimed(module_type, struct_cls):
+                continue
+            if not claimed(module_type, struct_cls):
+                struct_cls.register_factory(module_type, struct_cls._default_construct)
+
+
 DiffusionAttentionStruct.register_factory(Attention, DiffusionAttentionStruct._default_construct)
 
 DiffusionFeedForwardStruct.register_factory(
-    (FeedForward, FluxSingleTransformerBlock, GLUMBConv), DiffusionFeedForwardStruct._default_construct
+    (FeedForward, FusedSwiGLUFeedForward), DiffusionFeedForwardStruct._default_construct
 )
 
-DiffusionTransformerBlockStruct.register_factory(DIT_BLOCK_CLS, DiffusionTransformerBlockStruct._default_construct)
+UNetBlockStruct.register_factory(UNET_BLOCK_TYPES, UNetBlockStruct._default_construct)
 
-UNetBlockStruct.register_factory(UNET_BLOCK_CLS, UNetBlockStruct._default_construct)
+UNetStruct.register_factory(UNET_PIPELINE_TYPES + UNET_MODEL_TYPES, UNetStruct._default_construct)
 
-UNetStruct.register_factory(tp.Union[UNET_PIPELINE_CLS, UNET_CLS], UNetStruct._default_construct)
-
-FluxStruct.register_factory(
-    tp.Union[FluxPipeline, FluxControlPipeline, FluxTransformer2DModel], FluxStruct._default_construct
-)
-
-DiTStruct.register_factory(tp.Union[DIT_PIPELINE_CLS, DIT_CLS], DiTStruct._default_construct)
+DiTStruct.register_factory(Transformer2DModel, DiTStruct._default_construct)
 
 DiffusionTransformerStruct.register_factory(Transformer2DModel, DiffusionTransformerStruct._default_construct)
 
-DiffusionModelStruct.register_factory(tp.Union[PIPELINE_CLS, MODEL_CLS], DiffusionModelStruct._default_construct)
+DiffusionModelStruct.register_factory(
+    UNET_PIPELINE_TYPES + UNET_MODEL_TYPES + (Transformer2DModel,), DiffusionModelStruct._default_construct
+)

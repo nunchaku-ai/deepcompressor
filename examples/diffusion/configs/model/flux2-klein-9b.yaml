@@ -1,0 +1,19 @@
+pipeline:
+  name: flux2-klein-9b
+  dtype: torch.bfloat16
+eval:
+  num_steps: 50
+  guidance_scale: 4.0
+  protocol: fmeuler{num_steps}-g{guidance_scale}
+quant:
+  calib:
+    batch_size: 16
+    sample_sharding: true
+  wgts:
+    calib_range: &range_calib {element_batch_size: 64, element_size: 512}
+  ipts:
+    calib_range: *range_calib
+  opts:
+    calib_range: *range_calib
+  smooth:
+    task_parallel: true

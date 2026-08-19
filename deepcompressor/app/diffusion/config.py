@@ -15,6 +15,7 @@ from deepcompressor.utils.config.output import OutputConfig
 
 from .cache import DiffusionPtqCacheConfig, DiffusionQuantCacheConfig
 from .eval import DiffusionEvalConfig
+from .models import model_plugin_registry
 from .nn.struct import DiffusionModelStruct
 from .pipeline import DiffusionPipelineConfig
 from .quant import DiffusionQuantConfig
@@ -57,6 +58,15 @@ class DiffusionPtqRunConfig:
             Directory path to save the model checkpoint.
         copy_on_save (`bool`, *optional*, defaults to `False`):
             Whether to copy the quantization cache on save.
+        resume (`str`, *optional*, defaults to `""`):
+            Directory for per-block stage checkpoints. Set, each calibration pass records
+            every block's result as it finishes, and a run that dies part way through a
+            pass resumes at the block it died in instead of restarting the pass. Empty
+            disables checkpointing, which is the old behaviour.
+        graph_spec (`str`, *optional*, defaults to `""`):
+            Path to a validated graph transform specification.
+        refresh_graph_spec (`bool`, *optional*, defaults to `False`):
+            Whether to probe the current model and overwrite the graph transform specification.
     """
 
     cache: DiffusionPtqCacheConfig | None
@@ -70,8 +80,11 @@ class DiffusionPtqRunConfig:
     skip_gen: bool = False
     skip_eval: bool = False
     load_from: str = ""
+    resume: str = ""
     save_model: str = ""
     copy_on_save: bool = False
+    graph_spec: str = ""
+    refresh_graph_spec: bool = False
 
     def __post_init__(self):
         # region set text encoder quanatization scale default dtype
@@ -121,6 +134,12 @@ class DiffusionPtqRunConfig:
                 self.cache.dirpath = self.quant.generate_cache_dirpath(
                     root=self.cache.root, shift=self.pipeline.shift_activations, default_dtype=self.pipeline.dtype
                 )
+                if self.pipeline.lora is not None:
+                    self.cache.dirpath.add_children("lora", self.pipeline.lora.cache_identity)
+                plugin = model_plugin_registry.maybe_get(self.pipeline.name)
+                plugin_identity = plugin.cache_identity(self.pipeline) if plugin is not None else ""
+                if plugin_identity:
+                    self.cache.dirpath.add_children("plugin", plugin_identity)
                 self.cache.path = self.cache.dirpath.clone().add_children(f"{self.pipeline.name}.pt")
             else:
                 self.cache.dirpath = self.cache.path = None

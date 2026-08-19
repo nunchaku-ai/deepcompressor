@@ -1,0 +1,56 @@
+# MiniMax-H3: 33B omni transformer, audio-synchronised video from one packed sequence.
+#
+# The denoiser alone is 62 GiB in bf16 and the text encoder another 63 GiB, so nothing here fits
+# one card. Two different placements do the two jobs: sample collection shards the whole pipeline
+# across every visible device (device_map), because it has to run the model end to end; the
+# quantization passes stream one block at a time from the host (offload_layers), because they
+# only ever work on one block and read the rest from cache.
+pipeline:
+  name: minimax-h3
+  dtype: torch.bfloat16
+  device_map: balanced
+eval:
+  num_steps: 8
+  guidance_scale: 5.0
+  # H3 generates between 5 and 15 seconds at 24 fps, and the video VAE only encodes 17n+5
+  # frames, so 124 is the shortest clip it will make. Height and width are left unset: with no
+  # keyframe to take an aspect ratio from, the model resolves its own 16:9 canvas.
+  # Attention over the packed sequence is what the smoothing search pays for, and it is
+  # quadratic in the rows: 1344x768 packs 37296 video rows, 640x384 packs 8880. Both are
+  # multiples of 32, which the model requires.
+  height: 384
+  width: 640
+  num_frames: 124
+  protocol: fmeuler{num_steps}-g{guidance_scale}
+  batch_size: 1
+  batch_size_per_gpu: 1
+  num_gpus: 1
+quant:
+  calib:
+    data: h3t2va
+    num_samples: 32
+    batch_size: 1
+    # Every prompt tokenizes to the same length, so every rank sees the same packed sequence
+    # shape and the forward-kwargs fingerprint check passes. That is the whole reason the
+    # prompts are fixed-length: H3 packs video, audio and text with no padding, so unequal
+    # prompts are unequal shapes and sharding refuses them.
+    sample_sharding: true
+    # No forked loader workers. Each rank holds a 64GiB heap of weights; a forked worker
+    # shares that heap copy-on-write, and any stage that then rewrites the weights -- the
+    # low-rank branch pass rewrites all of them -- privatizes the shared pages one write at
+    # a time. 8 workers per rank turned that into ~230GiB of duplicated heap at the OOM.
+    # Loading the cached forwards inline costs far less than the compute between loads.
+    num_workers: 0
+    # The stock template pins s128; the collected set is 32.
+    path: datasets/{dtype}/{model}/{protocol}/{data}/s32
+  layers:
+  # The AdaLN table is the largest weight in this model: adaln_proj.linear projects the time
+  # embedding to 6 * hidden * 3 (six modulation terms for each of three modalities), roughly
+  # 260M parameters in every one of the 50 blocks -- about 13B of the model's 33B. It reads one
+  # vector per sample, so the op is a GEMV: quantizing its activations buys neither memory nor
+  # speed and only costs accuracy, while quantizing its weights buys 13B parameters of memory.
+  # Left unnamed it defaults to w4a4 on every axis, which is the wrong trade for 40% of the model.
+  - {match: "role:transformer_mod", tier: w4a16}
+  - {match: "role:down_transformer_mod", tier: w4a16}
+  - {match: "role:mid_transformer_mod", tier: w4a16}
+  - {match: "role:up_transformer_mod", tier: w4a16}

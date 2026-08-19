@@ -6,3 +6,4 @@ quant:
       block_size: 128
       num_inv_tries: 250
       hessian_block_size: 512
+      task_parallel: true

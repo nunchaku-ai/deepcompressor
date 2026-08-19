@@ -1,0 +1,10 @@
+# Only the collection entry point registers this scope; the quantization one rejects it.
+collect:
+  data_path: examples/diffusion/prompts/h3-t2va.yaml
+  dataset_name: h3t2va
+  num_samples: 32
+pipeline:
+  # The decode stage turns latents into 124 frames of video. Calibration records the
+  # denoiser input and never looks at the picture, and decoding on cards the shards
+  # already fill is what runs them out of memory.
+  skip_blocks: [decode]

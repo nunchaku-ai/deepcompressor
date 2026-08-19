@@ -37,6 +37,12 @@ class Codebook:
     def round(self, tensor: torch.Tensor) -> torch.Tensor:
         """Round the tensor to the nearest value in the codebook.
 
+        The extension kernel is a CUDA one, and handing it host pointers does not fail where it
+        is called -- it corrupts the context, and the next unrelated CUDA call is what reports
+        an illegal access. A tensor on the host is therefore rounded on the host, which is the
+        same answer: the value book is sorted, so the nearest entry is one of the two the
+        search brackets it between.
+
         Args:
             tensor (`torch.Tensor`):
                 A tensor to round.
@@ -47,7 +53,18 @@ class Codebook:
         """
         dtype = tensor.dtype
         tensor = tensor.to(self.values.dtype).contiguous()
+        if tensor.device.type != "cuda":
+            return self._round_on_host(tensor).to(dtype=dtype)
         return _C.round_to_nearest_in_codebook_cuda(tensor, self.values).to(dtype=dtype)
+
+    def _round_on_host(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Round to the nearest value in the book without leaving the host."""
+        values = self.values[: self.size]
+        upper = torch.searchsorted(values, tensor.reshape(-1).contiguous())
+        upper = upper.clamp_(max=values.numel() - 1)
+        lower = (upper - 1).clamp_(min=0)
+        pick_upper = (values[upper] - tensor.reshape(-1)).abs() <= (tensor.reshape(-1) - values[lower]).abs()
+        return values[torch.where(pick_upper, upper, lower)].view(tensor.shape)
 
     def to(self, *, device: torch.device | None = None, dtype: torch.dtype | None = None) -> "Codebook":
         """Move the codebook to the specified device and dtype.

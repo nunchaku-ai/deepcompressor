@@ -2,6 +2,7 @@
 """Smooth quantization module."""
 
 import gc
+import os
 import typing as tp
 from dataclasses import _MISSING_TYPE, MISSING, dataclass
 
@@ -13,10 +14,16 @@ from ..data.common import TensorType
 from ..quantizer.processor import Quantizer
 from ..utils import math, tools
 from ..utils.common import split_sequence
+from ..utils.distributed import get_distributed_runtime
 from ..utils.hooks import BaseInputPackager, BaseOutputPackager, BaseTensorProcessor
 from .config import SearchBasedCalibObjective, SmoothCalibConfig, SmoothSpanMode
 from .metric import ChannelMetric
 from .search import SearchBasedCalibrator
+from .smooth_parallel import (
+    choose_smooth_parallel_axis,
+    get_local_smooth_candidate_ids,
+    get_local_smooth_sample_ids,
+)
 
 __all__ = [
     "smooth_linear_modules",
@@ -217,12 +224,89 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         self.w_group_shape, self.x_group_shape, self.y_group_shape = w_group_shape, x_group_shape, y_group_shape
         # endregion
         self.alpha_beta_pairs = self.config.get_alpha_beta_pairs()
+        self._dist = get_distributed_runtime(initialize=False)
+        self._task_parallel = (
+            self.config.task_parallel
+            and self._dist.is_distributed
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        )
+        self._global_population_size = len(self.alpha_beta_pairs) * len(self.span_mode_pairs)
+        # Which axis the ranks divide is only settled once the batch count is known, in
+        # plan_parallelism. Until then assume the axis that needs no batches, so that a
+        # calibrator used without going through calibrate() still divides the work.
+        self._parallel_axis = "candidate" if self._task_parallel else "none"
+        self._num_eval_batches = 0
+        self._set_local_candidate_ids()
+        self._last_global_candidate_id = 0
+        self._best_global_candidate_id: int | None = None
         self.num_iters = 1
 
     @property
     def population_size(self) -> int:
         """Get the population size."""
-        return len(self.alpha_beta_pairs) * len(self.span_mode_pairs)
+        return len(self._local_candidate_ids)
+
+    def _set_local_candidate_ids(self) -> None:
+        """Take the candidates this rank searches from the axis in force.
+
+        Dividing the samples means every rank searches the whole population, each over its
+        own share of the batches; dividing the candidates means each searches its share of
+        the population over all of the batches.
+        """
+        if self._parallel_axis == "candidate" and self._global_population_size > 0:
+            self._local_candidate_ids = get_local_smooth_candidate_ids(
+                self._global_population_size, self._dist.rank, self._dist.world_size
+            )
+        else:
+            self._local_candidate_ids = list(range(self._global_population_size))
+
+    def plan_parallelism(self, num_eval_batches: int) -> None:
+        """Pick the axis to divide this search along, now that the batch count is known."""
+        self._parallel_axis = choose_smooth_parallel_axis(
+            task_parallel=self._task_parallel,
+            world_size=self._dist.world_size,
+            population_size=self._global_population_size,
+            num_samples=num_eval_batches,
+            splits_samples=self.objective == SearchBasedCalibObjective.OutputsError,
+            # The sample axis is the better one wherever it applies, so this exists to get
+            # back to the old behaviour without editing a recipe, not to be tuned.
+            override=os.environ.get("DEEPCOMPRESSOR_SMOOTH_PARALLEL_AXIS") or None,
+        )
+        self._num_eval_batches = num_eval_batches
+        self._set_local_candidate_ids()
+        if self._task_parallel:
+            self.logger.debug(
+                "+ dividing the search over %d ranks along the %s axis (%d candidates, %d batches)",
+                self._dist.world_size,
+                self._parallel_axis,
+                self._global_population_size,
+                num_eval_batches,
+            )
+
+    def local_sample_ids(self, num_samples: int) -> list[int]:
+        """Which cached batches this rank evaluates, and computes the reference for."""
+        if self._parallel_axis != "sample":
+            return list(range(num_samples))
+        if num_samples != self._num_eval_batches:
+            # The axis was chosen against a batch count that the loops then disagreed with,
+            # so the split this would hand out is not the one that was checked to be safe.
+            raise RuntimeError(
+                f"the sample axis was planned for {self._num_eval_batches} calibration batches "
+                f"but the search is iterating {num_samples}"
+            )
+        return get_local_smooth_sample_ids(num_samples, self._dist.rank, self._dist.world_size)
+
+    def reduce_error(self, error: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Sum a rank's share of the error with every other rank's.
+
+        The error is a sum over batches, so the totals agree with the serial value and with
+        each other, which is what lets every rank pick the same best candidate without
+        comparing notes afterwards.
+        """
+        if self._parallel_axis != "sample":
+            return error
+        return [self._dist.sum_tensor_(value.contiguous()) for value in error]
 
     @property
     def allows_x_quant_for_wgts(self) -> bool:
@@ -298,9 +382,9 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         else:
             self.num_unique_heads = 0
         # region get x spans
-        assert (
-            x_acts.num_tensors == 1
-        ), f"Only one input is allowed, got {x_acts.num_tensors}=len({list(x_acts.keys())})"
+        assert x_acts.num_tensors == 1, (
+            f"Only one input is allowed, got {x_acts.num_tensors}=len({list(x_acts.keys())})"
+        )
         x_tensors = x_acts.front().get_standardized_data(reshape=False)
         assert all(x.shape[1] == self.num_in_channels for x in x_tensors)
         x_spans = {}
@@ -403,10 +487,38 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
     def get_best(self) -> torch.Tensor:
         """Get the best candidate.
 
+        Dividing the samples needs nothing here: every rank scored every candidate against
+        the same summed error, so they already hold the same winner. Only dividing the
+        candidates leaves each rank knowing the best of its own share.
+
         Returns:
             `torch.Tensor`:
                 The best candidate.
         """
+        if self._parallel_axis == "candidate":
+            local = {
+                "candidate_id": self._best_global_candidate_id,
+                "error": [error.detach().cpu() for error in self.best_error] if self.best_error is not None else None,
+                "scale": self.best_scale.detach().cpu() if self.best_scale is not None else None,
+            }
+            gathered = self._dist.all_gather_object(local)
+            best_error, best_scale = None, None
+            for record in sorted(gathered, key=lambda item: item["candidate_id"]):
+                if record["error"] is None:
+                    continue
+                error = [value.to(device=self.best_scale.device) for value in record["error"]]
+                scale = record["scale"].to(device=self.best_scale.device)
+                best_error, best_scale = self._update_best(
+                    best_error=best_error,
+                    best_scale=best_scale,
+                    error=error,
+                    scale=scale,
+                    numel=error[0].numel(),
+                    num_channels=self.num_in_channels,
+                    num_heads=self.num_heads,
+                    num_head_repeats=self.num_head_repeats,
+                )
+            self.best_error, self.best_scale = best_error, best_scale
         return self.best_scale
 
     def _ask(self) -> torch.Tensor:
@@ -416,13 +528,15 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             `torch.Tensor`:
                 The next candidate.
         """
-        alpha_beta_id, span_pair_id = self._split_candidate_id(self.candidate_id)
+        global_candidate_id = self._local_candidate_ids[self.candidate_id]
+        alpha_beta_id, span_pair_id = self._split_candidate_id(global_candidate_id)
         alpha, beta = self.alpha_beta_pairs[alpha_beta_id]
         a_span, b_span = self.span_pairs[span_pair_id]
         if alpha == 0 and beta == 0:
             scale = torch.ones_like(a_span, dtype=self.develop_dtype)
         else:
             scale = get_smooth_scale(alpha_base=a_span, beta_base=b_span, alpha=alpha, beta=beta)
+        self._last_global_candidate_id = global_candidate_id
         return scale
 
     def _tell(self, error: list[torch.Tensor]) -> None:  # noqa: C901
@@ -435,6 +549,7 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         numel = error[0].numel()
         assert all(e.numel() == numel for e in error)
         scale = self.candidate
+        previous_best_scale = self.best_scale
         self.best_error, self.best_scale = self._update_best(
             best_error=self.best_error,
             best_scale=self.best_scale,
@@ -445,14 +560,33 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
             num_heads=self.num_heads,
             num_head_repeats=self.num_head_repeats,
         )
+        if previous_best_scale is not self.best_scale:
+            self._best_global_candidate_id = self._last_global_candidate_id
         if self.logger.level <= tools.logging.DEBUG:
-            self.error_history.append(
-                (
-                    sum(math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error),
-                    sum(math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error),
-                )
+            error_value = sum(math.root_(e.to(torch.float64).sum(), self.config.degree).item() for e in error)
+            best_error_value = sum(
+                math.root_(b.to(torch.float64).sum(), self.config.degree).item() for b in self.best_error
             )
-            if self.is_last_candidate_in_iter():
+            self.error_history.append((error_value, best_error_value))
+            # Only a rank searching its own candidates has something of its own to report.
+            # Ranks dividing the samples all hold the same summed errors, so one of them
+            # logs the whole grid below instead of every one repeating each line.
+            if self._parallel_axis == "candidate":
+                alpha_beta_id, span_pair_id = self._split_candidate_id(self._last_global_candidate_id)
+                alpha, beta = self.alpha_beta_pairs[alpha_beta_id]
+                a_span_mode, b_span_mode = self.span_mode_pairs[span_pair_id]
+                self.logger.debug(
+                    "  - rank=%d candidate=%d alpha=%.4f beta=%.4f x/w=%s/%s error=%.6e local_best=%.6e",
+                    self._dist.rank,
+                    self._last_global_candidate_id,
+                    alpha,
+                    beta,
+                    a_span_mode.name,
+                    b_span_mode.name,
+                    error_value,
+                    best_error_value,
+                )
+            if self.is_last_candidate_in_iter() and self._parallel_axis != "candidate" and self._dist.is_main_process:
                 logs: list[list[list[tuple]]] = [[] for _ in range(len(self.span_mode_pairs))]
                 for i in range(self.population_size):
                     c, r = self._split_candidate_id(i)
@@ -667,7 +801,10 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
         if best_error is None:
             return error, scale
         elif numel == 1:  # tensor wise quantization error
-            if all(e <= b for b, e in zip(best_error, error, strict=True)):
+            # By the total over the group's weights, not by beating the incumbent on every one of
+            # them. Dominance lets a single weight veto a scale that is better overall, and what
+            # survives the veto is usually the candidate that happened to come first.
+            if sum(e.sum() for e in error) <= sum(b.sum() for b in best_error):
                 return error, scale
             return best_error, best_scale
         else:  # channel group wise quantization error
@@ -698,14 +835,19 @@ class SmoothCalibrator(SearchBasedCalibrator[SmoothCalibConfig, torch.Tensor]):
                 num_uniques = num_unique_heads // num_unqiue_heads_per_group
             needs_reduction = needs_reduction and num_repeats > 1
 
-            pos = torch.full((numel,), True, device=error[0][0].device)
+            # Summed over the group's weights before the comparison, for the same reason as the
+            # tensor-wise branch above: a group is taken when the total improves, not when every
+            # weight in it does.
+            best_total, total = None, None
             for b, e in zip(best_error, error, strict=True):
                 if needs_reduction:
                     b = b.view(num_uniques, num_repeats, num_groups_per_head).sum(dim=1, keepdim=True)
+                    b = b.expand(num_uniques, num_repeats, num_groups_per_head).reshape(numel)
                     e = e.view(num_uniques, num_repeats, num_groups_per_head).sum(dim=1, keepdim=True)
-                    pos = pos & (e < b).expand(num_uniques, num_repeats, num_groups_per_head).reshape_as(pos)
-                else:
-                    pos = pos & (e < b)
+                    e = e.expand(num_uniques, num_repeats, num_groups_per_head).reshape(numel)
+                best_total = b.clone() if best_total is None else best_total + b
+                total = e.clone() if total is None else total + e
+            pos = total < best_total
             for b, e in zip(best_error, error, strict=True):
                 b[pos] = e[pos]
             pos = pos.view(num_groups, 1).expand(num_groups, group_size)
@@ -863,8 +1005,8 @@ def smooth_upscale_param(param: nn.Parameter, scale: torch.Tensor, channels_dim:
     dtype = param.dtype
     view_shape = [1] * param.ndim
     view_shape[channels_dim] = -1
-    scale = scale.to(device=param.device).view(view_shape)
-    param.data = param.data.to(dtype=scale.dtype).mul_(scale).to(dtype=dtype)
+    scale = scale.to(device=param.device, dtype=dtype).view(view_shape)
+    param.data.mul_(scale)
     assert not param.data.isnan().any(), "NaN found in param when smoothing"
     assert not param.data.isinf().any(), "Inf found in param when smoothing"
 
@@ -883,10 +1025,8 @@ def smooth_downscale_param(param: nn.Parameter, scale: torch.Tensor, channels_di
     dtype = param.dtype
     view_shape = [1] * param.ndim
     view_shape[channels_dim] = -1
-    scale = scale.to(device=param.device).view(view_shape)
-    param_data = param.data.to(dtype=scale.dtype)
-    param_data.narrow(channels_dim, 0, scale.numel()).div_(scale)
-    param.data = param_data.to(dtype=dtype)
+    scale = scale.to(device=param.device, dtype=dtype).view(view_shape)
+    param.data.narrow(channels_dim, 0, scale.numel()).div_(scale)
     assert not param.data.isnan().any(), "NaN found in param when smoothing"
     assert not param.data.isinf().any(), "Inf found in param when smoothing"
 
@@ -977,6 +1117,7 @@ def smooth_linear_modules(
     if not isinstance(modules, (list, tuple)):
         modules = [modules]
     extra_modules = [] if extra_modules is None else extra_modules
+    stream_ref = any(getattr(module, "is_fused_swiglu_fc1", False) for module in modules)
     if scale is None:
         assert inputs is not None or eval_inputs is not None, "inputs or eval_inputs must be provided"
         scale = SmoothLinearCalibrator(
@@ -994,6 +1135,7 @@ def smooth_linear_modules(
             eval_module=eval_module,
             eval_kwargs=eval_kwargs,
             splits=splits,
+            stream_ref=stream_ref,
         )
         gc.collect()
         torch.cuda.empty_cache()

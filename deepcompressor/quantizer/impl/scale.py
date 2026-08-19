@@ -9,7 +9,7 @@ import torch
 
 from ...data.dtype import QuantDataType
 from ...data.range import DynamicRange, QuantRange, RangeBound
-from ...data.scale import QuantScale
+from ...data.scale import QuantScale, _join_scale_tensor
 from ...data.utils import ScaleUtils
 from ...data.zero import ZeroPointDomain
 from .simple import simple_quantize
@@ -139,6 +139,70 @@ class QuantScaleInfo:
         self.exponent_scale_view_shapes = exp_s_view_shapes
         self.exponent_scale_quant_spans = exp_s_spans
 
+    def _sweep_last_scale(
+        self, tensor: torch.Tensor, scale: QuantScale, weights: torch.Tensor | None = None
+    ) -> QuantScale:
+        """Re-pick the last-level scale by per-group reconstruction error.
+
+        The last level is stored in a narrow format (e.g. per-16 FP8-E4M3 for NVFP4), and
+        ``quantize_scale`` keeps the representable value nearest to ``amax / span`` -- nearest in
+        scale space, not in what the tensor loses by being quantized with it. This enumerates
+        every representable positive value and keeps, per group, the one whose quantized
+        reconstruction error is smallest, judged by the same ``simple_quantize`` and quant range
+        the kernel will use. Needs the tensor, so it only runs on the range-based path.
+        """
+        quant_dtype = self.linear_scale_quant_dtypes[-1]
+        if not isinstance(quant_dtype, QuantDataType) or not quant_dtype.is_float_point or not scale._leaves:
+            return scale
+        view = tensor.view(self.tensor_view_shape)
+        group_dims = list(range(1, view.ndim, 2))
+        if weights is not None:
+            # per-column weights (e.g. input second moments): broadcast over rows, then into the
+            # same grouped layout as the tensor so the error sum can weight element-wise
+            weights = weights.to(device=view.device, dtype=view.dtype)
+            weights = weights.expand(tensor.shape).reshape(self.tensor_view_shape)
+        # the product of the levels above the swept one; zeros only happen for an all-zero
+        # tensor, where every candidate reconstructs exactly, so pinning them to 1 is safe
+        outer = None
+        for leaf in scale._leaves[:-1]:
+            outer = _join_scale_tensor(outer, leaf)
+        if outer is not None:
+            outer = torch.where(outer == 0, torch.ones_like(outer), outer)
+
+        def reconstruction_error(joined: torch.Tensor) -> torch.Tensor:
+            quantized = simple_quantize(
+                view / joined,
+                has_zero_point=False,
+                quant_dtype=self.tensor_quant_dtype,
+                quant_range=self.tensor_quant_range,
+            )
+            error = quantized.mul_(joined).sub_(view).square_()
+            if weights is not None:
+                error = error.mul_(weights)
+            return error.sum(dim=group_dims, keepdim=True)
+
+        # every representable positive value of the scale format: a log grid dense enough that
+        # each value has a grid point rounding to it, deduplicated after rounding
+        log2_max = math.log2(quant_dtype.max_value)
+        grid = torch.linspace(log2_max - 24, log2_max, 8192, dtype=view.dtype, device=view.device).exp2_()
+        candidates = simple_quantize(grid, has_zero_point=False, quant_dtype=quant_dtype).unique()
+        candidates = candidates[candidates > 0]
+
+        best_leaf = scale._leaves[-1]
+        best_error = reconstruction_error(scale.data)
+        for candidate in candidates.tolist():
+            leaf = torch.full_like(best_leaf, candidate)
+            error = reconstruction_error(_join_scale_tensor(outer, leaf))
+            better = error < best_error
+            best_error = torch.where(better, error, best_error)
+            best_leaf = torch.where(better, leaf, best_leaf)
+
+        swept = QuantScale()
+        for leaf in scale._leaves[:-1]:
+            swept.append(leaf)
+        swept.append(best_leaf)
+        return swept.remove_zero()
+
     def quantize(
         self,
         *,
@@ -148,6 +212,8 @@ class QuantScaleInfo:
         # range-based quantization related arguments
         tensor: torch.Tensor | None = None,
         dynamic_range: DynamicRange | None = None,
+        scale_sweep: bool = False,
+        sweep_weights: torch.Tensor | None = None,
     ) -> tuple[QuantScale, torch.Tensor]:
         """Get the quantization scale and zero point of the tensor to be quantized.
 
@@ -160,6 +226,12 @@ class QuantScaleInfo:
                 Ten tensor to be quantized. This is only used for range-based quantization.
             dynamic_range (`DynamicRange` or `None`, *optional*, defaults to `None`):
                 The dynamic range of the tensor to be quantized.
+            scale_sweep (`bool`, *optional*, defaults to `False`):
+                Whether to re-pick the last-level scale by reconstruction error instead of
+                keeping the representable value nearest to ``amax / span``.
+            sweep_weights (`torch.Tensor` or `None`, *optional*, defaults to `None`):
+                Per-element weights for the sweep's error, broadcastable against the tensor
+                (e.g. per-input-channel second moments). Unweighted when `None`.
 
         Returns:
             `tuple[QuantScale, torch.Tensor]`:
@@ -224,6 +296,8 @@ class QuantScaleInfo:
         assert s.data is not None, "Scale tensor is None."
         assert not s.data.isnan().any(), "Scale tensor contains NaN."
         assert not s.data.isinf().any(), "Scale tensor contains Inf."
+        if scale_sweep and range_based and not self.has_zero_point and not self.exponent_scale_quant_dtypes:
+            s = self._sweep_last_scale(tensor, s, weights=sweep_weights)
         # endregion
         # region step 3: get the zero point
         if self.has_zero_point:

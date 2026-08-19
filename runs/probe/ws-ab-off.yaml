@@ -1,0 +1,14 @@
+# A/B probe, side A: offload without the weight store. Small calibration so the whole
+# smooth -> lowrank -> gptq chain runs in minutes; side B shares the stage caches, so the
+# only variable between the two runs is where the weights live between layer visits.
+save_model: runs/probe/ws-ab/off-model
+skip_gen: true
+skip_eval: true
+quant:
+  calib:
+    num_samples: 8
+    batch_size: 8
+    sample_sharding: false
+    num_workers: 0
+    offload_layers: true
+graph_spec: reports/flux2-klein.graph.regen.yaml

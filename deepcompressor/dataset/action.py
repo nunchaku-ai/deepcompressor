@@ -53,7 +53,6 @@ class CacheHook(IOHook):
         tensors = self.input_packager.unpack(module, input_args, input_kwargs)
         if self.info_mode:
             self.action.info(self.name, module, tensors, self.cache)
-        assert len(tensors) == self.cache.num_tensors, f"Expected {self.cache.num_tensors} args, but got {len(tensors)}"
         if not self.info_mode:
             self.action.apply(self.name, module, tensors, self.cache)
 
@@ -67,7 +66,6 @@ class CacheHook(IOHook):
         tensors = self.output_packager.unpack(module, input_args, input_kwargs, output)
         if self.info_mode:
             self.action.info(self.name, module, tensors, self.cache)
-        assert len(tensors) == self.cache.num_tensors, f"Expected {self.cache.num_tensors} args, but got {len(tensors)}"
         if not self.info_mode:
             self.action.apply(self.name, module, tensors, self.cache)
 
@@ -206,6 +204,23 @@ class CacheAction(ABC):
 class ConcatCacheAction(CacheAction):
     """Action for concatenating cached activations for calibration."""
 
+    @staticmethod
+    def _record_shared_tensors(tensors: dict[int | str, torch.Tensor], cache: TensorsCache) -> None:
+        """Note which of these streams are one tensor under two names.
+
+        Recorded at capture because it cannot be recovered afterwards: two caches holding equal
+        numbers say nothing about whether they held one object. Replaying them as two is what
+        breaks a module that fuses its projections only when its inputs are literally shared.
+        """
+        seen: dict[int, int | str] = {}
+        for key in cache.tensors:
+            tensor = tensors.get(key, None) if isinstance(tensors, dict) else tensors[key]
+            if not torch.is_tensor(tensor):
+                continue
+            first = seen.setdefault(id(tensor), key)
+            if first != key:
+                cache.aliases[key] = first
+
     def apply(
         self,
         name: str,
@@ -225,8 +240,11 @@ class ConcatCacheAction(CacheAction):
             cache (`TensorsCache`):
                 Cache.
         """
+        self._record_shared_tensors(tensors, cache)
         for k, c in cache.tensors.items():
-            x = tensors[k]
+            x = tensors.get(k, None) if isinstance(tensors, dict) else tensors[k]
+            if x is None:
+                continue
             shape, device = x.shape, self.device or x.device
             num_prev_cached = c.num_cached
             c.num_cached += shape[0]
@@ -254,7 +272,10 @@ class ConcatCacheAction(CacheAction):
             cache (`TensorsCache`):
                 Cache.
         """
+        self._record_shared_tensors(tensors, cache)
         for k, c in cache.tensors.items():
-            x = tensors[k]
+            x = tensors.get(k, None) if isinstance(tensors, dict) else tensors[k]
+            if x is None:
+                continue
             c.num_total += x.shape[0]
             c.orig_device = x.device

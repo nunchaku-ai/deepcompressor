@@ -94,6 +94,7 @@ class SmoothCalibConfig(SearchBasedCalibConfig):
     beta: float = -1
     num_grids: int = 20
     allow_low_rank: bool = False
+    task_parallel: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:  # noqa: C901
         # region remove duplicates of ranges
@@ -358,6 +359,12 @@ class SmoothTransfomerConfig:
 
     proj: SkipBasedSmoothCalibConfig | None = None
     attn: SmoothAttentionCalibConfig | None = None
+    task_parallel: bool = False
+
+    def __post_init__(self) -> None:
+        for config in (self.proj, self.attn):
+            if config is not None:
+                config.task_parallel = self.task_parallel
 
     @property
     def enabled_proj(self) -> bool:

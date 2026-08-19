@@ -1,0 +1,41 @@
+pipeline:
+  name: sd1.5-dreamshaper-7
+  path: Lykon/dreamshaper-7
+  dtype: torch.float16
+eval:
+  num_steps: 30
+  guidance_scale: 7.0
+  protocol: dpmpp{num_steps}-g{guidance_scale}
+quant:
+  # What the inference engine can run low-bit, and nothing more. Nunchaku's SDXL UNet
+  # (nunchaku/models/unets/unet_sdxl.py) patches only the linears inside each
+  # BasicTransformerBlock -- self-attention QKV and out, cross-attention query and out,
+  # and the feed-forward. Its resnet-conv patch is committed but never called ("support
+  # from the inference engine is not completed"), and cross-attention keys and values,
+  # which read the text encoder rather than the latent, stay in full precision. On SD 1.5
+  # the resnet convolutions are 57% of the parameters; quantizing them costs quality and
+  # buys nothing a deployment can use, because they run in FP16 regardless.
+  layers:
+    - {match: "role:resblock_conv", tier: bf16}
+    - {match: "role:attn_add", tier: bf16}
+  calib:
+    batch_size: 16
+  wgts:
+    calib_range: &range_calib
+      {element_batch_size: 64, sample_batch_size: 16, element_size: 512, sample_size: -1}
+    low_rank:
+      sample_batch_size: 16
+      sample_size: -1
+  ipts:
+    calib_range: *range_calib
+  opts:
+    calib_range: *range_calib
+  smooth:
+    proj:
+      element_batch_size: -1
+      sample_batch_size: 16
+      element_size: -1
+      sample_size: -1
+    attn:
+      sample_batch_size: 16
+      sample_size: -1

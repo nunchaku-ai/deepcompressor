@@ -1,0 +1,22 @@
+pipeline:
+  name: qwenimage
+  dtype: torch.bfloat16
+eval:
+  num_steps: 50
+  guidance_scale: 4.0
+  protocol: fmeuler{num_steps}-g{guidance_scale}
+  num_gpus: 1
+  batch_size_per_gpu: 1
+  negative_prompt: " "
+  txt_seq_lens: 512
+quant:
+  layers:
+  - {match: "role:transformer_mod", tier: w4a16}
+  calib:
+    batch_size: 8
+  wgts:
+    calib_range: &range_calib {element_batch_size: 64, element_size: 512}
+  ipts:
+    calib_range: *range_calib
+  opts:
+    calib_range: *range_calib

@@ -1,0 +1,10 @@
+# DreamShaper 7, W4A4 int4 SVDQuant+GPTQ, 128 calibration samples, block Hadamard rotation
+# (G=64) on the feed-forward down projection. Pairs with int4-s128.yaml as the A/B.
+save_model: runs/ds7/int4-s128-rot64-model
+skip_gen: true
+skip_eval: true
+quant:
+  calib:
+    num_samples: 128
+    batch_size: 8
+    num_workers: 0

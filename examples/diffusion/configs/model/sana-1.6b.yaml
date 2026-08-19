@@ -7,6 +7,13 @@ eval:
   guidance_scale: 4.5
   protocol: flowdpm{num_steps}-g{guidance_scale}
 quant:
+  # Sana writes its cross-attention and its second stream into the same modules the builtin table
+  # quantizes, and folds its modulation into `transformer_norm`; both stay in bf16 here.
+  layers:
+  - {match: "role:transformer_norm", tier: bf16}
+  - {match: "role:transformer_add_norm", tier: bf16}
+  - {match: "role:attn_add", tier: bf16}
+  - {match: "role:ffn_add", tier: bf16}
   calib:
     batch_size: 256
   wgts:
@@ -18,36 +25,12 @@ quant:
     low_rank:
       sample_batch_size: 32
       sample_size: -1
-    skips: 
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - transformer_norm
-    - transformer_add_norm
-    - attn_add
-    - ffn_add
-    - down_sample
-    - up_sample
   ipts:
     calib_range:
       element_batch_size: 64
       sample_batch_size: 32
       element_size: 512
       sample_size: -1
-    skips: 
-    - embed
-    - resblock_shortcut
-    - resblock_time_proj
-    - transformer_proj_in
-    - transformer_proj_out
-    - transformer_norm
-    - transformer_add_norm
-    - attn_add
-    - ffn_add
-    - down_sample
-    - up_sample
   opts:
     calib_range:
       element_batch_size: 64

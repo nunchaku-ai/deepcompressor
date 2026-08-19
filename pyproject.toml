@@ -34,6 +34,7 @@ rouge = ">= 1.0.1"
 python-Levenshtein = ">=0.26.1"
 protobuf = ">= 5.26.0"
 diffusers = ">= 0.32.0"
+peft = ">= 0.18.1"
 clean-fid = ">= 0.1.35"
 dominate = ">= 2.9.1"
 opencv-python = ">= 4.10.0"
@@ -43,14 +44,22 @@ rotary-embedding-torch = ">= 0.6.4"
 bs4 = ">= 0.0.2"
 ftfy = ">= 6.2.0"
 cd-fvd = ">= 0.1.1"
-xformers = ">= 0.0.26"
-pyav = ">= 13.0.0"
 clip = ">= 0.2.0"
-image_reward = { git = "https://github.com/THUDM/ImageReward.git", branch = "main" }
+
+[tool.poetry.group.graph]
+optional = true
+
+[tool.poetry.group.graph.dependencies]
+# Only the graph exporter and its viewer need these: deepcompressor.graph.export writes
+# .onnx graph descriptions, and tools/graph_viewer serves them through Netron. A run that
+# only quantizes never imports either.
+onnx = ">= 1.16.0"
+netron = ">= 7.0.0"
 
 [tool.poetry.group.dev.dependencies]
 matplotlib = ">= 3.8.4"
 ipython = ">= 8.0.0"
+pytest = ">= 8.0.0"
 
 [build-system]
 requires = ["poetry-core"]

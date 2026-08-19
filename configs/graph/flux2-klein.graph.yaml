@@ -1,0 +1,688 @@
+model: diffusers.models.transformers.transformer_flux2.Flux2Transformer2DModel
+graph_fingerprint: 4d6ce2cc4487393366947ad5e49efea3cb9be3c72645a39eba1d7338b8992b91
+transforms:
+- kind: fuse_qkv
+  target: transformer_blocks.0.attn.to_qkv
+  sources:
+  - transformer_blocks.0.attn.to_q
+  - transformer_blocks.0.attn.to_k
+  - transformer_blocks.0.attn.to_v
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.0.attn.to_added_qkv
+  sources:
+  - transformer_blocks.0.attn.add_q_proj
+  - transformer_blocks.0.attn.add_k_proj
+  - transformer_blocks.0.attn.add_v_proj
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.1.attn.to_qkv
+  sources:
+  - transformer_blocks.1.attn.to_q
+  - transformer_blocks.1.attn.to_k
+  - transformer_blocks.1.attn.to_v
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.1.attn.to_added_qkv
+  sources:
+  - transformer_blocks.1.attn.add_q_proj
+  - transformer_blocks.1.attn.add_k_proj
+  - transformer_blocks.1.attn.add_v_proj
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.2.attn.to_qkv
+  sources:
+  - transformer_blocks.2.attn.to_q
+  - transformer_blocks.2.attn.to_k
+  - transformer_blocks.2.attn.to_v
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.2.attn.to_added_qkv
+  sources:
+  - transformer_blocks.2.attn.add_q_proj
+  - transformer_blocks.2.attn.add_k_proj
+  - transformer_blocks.2.attn.add_v_proj
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.3.attn.to_qkv
+  sources:
+  - transformer_blocks.3.attn.to_q
+  - transformer_blocks.3.attn.to_k
+  - transformer_blocks.3.attn.to_v
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.3.attn.to_added_qkv
+  sources:
+  - transformer_blocks.3.attn.add_q_proj
+  - transformer_blocks.3.attn.add_k_proj
+  - transformer_blocks.3.attn.add_v_proj
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.4.attn.to_qkv
+  sources:
+  - transformer_blocks.4.attn.to_q
+  - transformer_blocks.4.attn.to_k
+  - transformer_blocks.4.attn.to_v
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: fuse_qkv
+  target: transformer_blocks.4.attn.to_added_qkv
+  sources:
+  - transformer_blocks.4.attn.add_q_proj
+  - transformer_blocks.4.attn.add_k_proj
+  - transformer_blocks.4.attn.add_v_proj
+  parameters:
+    remove_sources: true
+    dispatch: native_fuse_projections
+  reason: linear projections share the same runtime input tensor
+- kind: shift_unsigned
+  target: time_guidance_embed.timestep_embedder.linear_2
+  sources:
+  - time_guidance_embed.timestep_embedder.linear_2
+  parameters:
+    shift: 0.2734375
+    activation: silu
+    unsigned: true
+  reason: input follows silu with known lower bound -0.2734375
+- kind: shift_unsigned
+  target: double_stream_modulation_img.linear
+  sources:
+  - double_stream_modulation_img.linear
+  parameters:
+    shift: 0.2734375
+    activation: silu
+    unsigned: true
+  reason: input follows silu with known lower bound -0.2734375
+- kind: shift_unsigned
+  target: double_stream_modulation_txt.linear
+  sources:
+  - double_stream_modulation_txt.linear
+  parameters:
+    shift: 0.2734375
+    activation: silu
+    unsigned: true
+  reason: input follows silu with known lower bound -0.2734375
+- kind: shift_unsigned
+  target: single_stream_modulation.linear
+  sources:
+  - single_stream_modulation.linear
+  parameters:
+    shift: 0.2734375
+    activation: silu
+    unsigned: true
+  reason: input follows silu with known lower bound -0.2734375
+- kind: split_output
+  target: transformer_blocks.0.ff.linear_in
+  sources:
+  - transformer_blocks.0.ff.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.0.ff_context.linear_in
+  sources:
+  - transformer_blocks.0.ff_context.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.1.ff.linear_in
+  sources:
+  - transformer_blocks.1.ff.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.1.ff_context.linear_in
+  sources:
+  - transformer_blocks.1.ff_context.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.2.ff.linear_in
+  sources:
+  - transformer_blocks.2.ff.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.2.ff_context.linear_in
+  sources:
+  - transformer_blocks.2.ff_context.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.3.ff.linear_in
+  sources:
+  - transformer_blocks.3.ff.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.3.ff_context.linear_in
+  sources:
+  - transformer_blocks.3.ff_context.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.4.ff.linear_in
+  sources:
+  - transformer_blocks.4.ff.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: transformer_blocks.4.ff_context.linear_in
+  sources:
+  - transformer_blocks.4.ff_context.linear_in
+  parameters:
+    widths:
+    - 9216
+    - 9216
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_output
+  target: single_transformer_blocks.0.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.0.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.0.attn.to_out
+  sources:
+  - single_transformer_blocks.0.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.1.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.1.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.1.attn.to_out
+  sources:
+  - single_transformer_blocks.1.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.2.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.2.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.2.attn.to_out
+  sources:
+  - single_transformer_blocks.2.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.3.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.3.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.3.attn.to_out
+  sources:
+  - single_transformer_blocks.3.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.4.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.4.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.4.attn.to_out
+  sources:
+  - single_transformer_blocks.4.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.5.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.5.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.5.attn.to_out
+  sources:
+  - single_transformer_blocks.5.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.6.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.6.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.6.attn.to_out
+  sources:
+  - single_transformer_blocks.6.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.7.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.7.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.7.attn.to_out
+  sources:
+  - single_transformer_blocks.7.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.8.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.8.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.8.attn.to_out
+  sources:
+  - single_transformer_blocks.8.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.9.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.9.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.9.attn.to_out
+  sources:
+  - single_transformer_blocks.9.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.10.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.10.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.10.attn.to_out
+  sources:
+  - single_transformer_blocks.10.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.11.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.11.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.11.attn.to_out
+  sources:
+  - single_transformer_blocks.11.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.12.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.12.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.12.attn.to_out
+  sources:
+  - single_transformer_blocks.12.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.13.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.13.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.13.attn.to_out
+  sources:
+  - single_transformer_blocks.13.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.14.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.14.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.14.attn.to_out
+  sources:
+  - single_transformer_blocks.14.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.15.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.15.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.15.attn.to_out
+  sources:
+  - single_transformer_blocks.15.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.16.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.16.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.16.attn.to_out
+  sources:
+  - single_transformer_blocks.16.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.17.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.17.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.17.attn.to_out
+  sources:
+  - single_transformer_blocks.17.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.18.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.18.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.18.attn.to_out
+  sources:
+  - single_transformer_blocks.18.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+- kind: split_output
+  target: single_transformer_blocks.19.attn.to_qkv_mlp_proj
+  sources:
+  - single_transformer_blocks.19.attn.to_qkv_mlp_proj
+  parameters:
+    widths:
+    - 3072
+    - 3072
+    - 3072
+    - 18432
+    dim: -1
+  reason: linear output is split into independently consumed tensor partitions
+- kind: split_input
+  target: single_transformer_blocks.19.attn.to_out
+  sources:
+  - single_transformer_blocks.19.attn.to_out
+  parameters:
+    widths:
+    - 3072
+    - 9216
+    dim: -1
+  reason: linear input is produced by cat from distinct tensor sources
+skipped:
+- kind: split_output
+  sources:
+  - norm_out.linear
+  reason: 'split axis/widths do not match Linear features: dim=1, widths=[3072, 3072]'
+probe:
+  sample: datasets/torch.bfloat16/flux2-klein/fmeuler50-g4.0/qdiff/s128/caches/0006-00000-0.pt
+  device: cuda
+schema_version: 1

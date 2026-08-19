@@ -1,18 +1,14 @@
 import torch.nn as nn
-from diffusers.models.attention_processor import Attention
-from diffusers.models.transformers.transformer_flux import FluxSingleTransformerBlock
 
 from deepcompressor.nn.patch.conv import ConcatConv2d, ShiftedConv2d
-from deepcompressor.nn.patch.linear import ConcatLinear, ShiftedLinear
+from deepcompressor.nn.patch.linear import ShiftedLinear
 from deepcompressor.utils import patch, tools
 
-from .attention import DiffusionAttentionProcessor
 from .struct import DiffusionFeedForwardStruct, DiffusionModelStruct, DiffusionResnetStruct, UNetStruct
 
 __all__ = [
     "replace_up_block_conv_with_concat_conv",
     "replace_fused_linear_with_concat_linear",
-    "replace_attn_processor",
     "shift_input_activations",
 ]
 
@@ -55,18 +51,16 @@ def replace_up_block_conv_with_concat_conv(model: nn.Module) -> None:
 
 
 def replace_fused_linear_with_concat_linear(model: nn.Module) -> None:
-    """Replace fused Linear in FluxSingleTransformerBlock with ConcatLinear."""
+    """Split the fused projections the model's plugin declares, so each part quantizes on its own."""
+    from ..models import model_plugin_registry
+
     logger = tools.logging.getLogger(__name__)
-    logger.info("Replacing fused Linear with ConcatLinear.")
+    logger.info("Splitting fused projections.")
     tools.logging.Formatter.indent_inc()
     for name, module in model.named_modules():
-        if isinstance(module, FluxSingleTransformerBlock):
-            logger.info(f"+ Replacing fused Linear in {name} with ConcatLinear.")
-            tools.logging.Formatter.indent_inc()
-            logger.info(f"- in_features = {module.proj_out.out_features}/{module.proj_out.in_features}")
-            logger.info(f"- out_features = {module.proj_out.out_features}")
-            tools.logging.Formatter.indent_dec()
-            module.proj_out = ConcatLinear.from_linear(module.proj_out, [module.proj_out.out_features])
+        plugin = model_plugin_registry.find_owner(module)
+        if plugin is not None and plugin.split_fused_projections(module):
+            logger.info(f"+ Split the fused projections in {name}.")
     tools.logging.Formatter.indent_dec()
 
 
@@ -105,14 +99,3 @@ def shift_input_activations(model: nn.Module) -> None:
             tools.logging.Formatter.indent_dec()
     tools.logging.Formatter.indent_dec()
 
-
-def replace_attn_processor(model: nn.Module) -> None:
-    """Replace Attention processor with DiffusionAttentionProcessor."""
-    logger = tools.logging.getLogger(__name__)
-    logger.info("Replacing Attention processors.")
-    tools.logging.Formatter.indent_inc()
-    for name, module in model.named_modules():
-        if isinstance(module, Attention):
-            logger.info(f"+ Replacing {name} processor with DiffusionAttentionProcessor.")
-            module.set_processor(DiffusionAttentionProcessor(module.processor))
-    tools.logging.Formatter.indent_dec()

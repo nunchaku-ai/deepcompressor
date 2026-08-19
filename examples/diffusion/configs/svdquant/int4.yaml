@@ -1,4 +1,5 @@
 quant:
+  format: int4
   wgts:
     dtype: sint4
     group_shapes:

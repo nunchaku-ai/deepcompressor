@@ -2,6 +2,8 @@
 """Diffusion pipeline configuration module."""
 
 import gc
+import hashlib
+import os
 import typing as tp
 from dataclasses import dataclass, field
 
@@ -9,9 +11,6 @@ import torch
 from diffusers.pipelines import (
     AutoPipelineForText2Image,
     DiffusionPipeline,
-    FluxControlPipeline,
-    FluxFillPipeline,
-    SanaPipeline,
 )
 from omniconfig import configclass
 from torch import nn
@@ -29,6 +28,7 @@ from ..nn.patch import (
     replace_up_block_conv_with_concat_conv,
     shift_input_activations,
 )
+from ..models import model_plugin_registry
 
 __all__ = ["DiffusionPipelineConfig"]
 
@@ -50,6 +50,11 @@ class LoRAConfig:
     path: str
     weight_name: str
     alpha: float = 1.0
+
+    @property
+    def cache_identity(self) -> str:
+        payload = f"{os.path.abspath(os.path.expanduser(self.path))}\0{self.weight_name}\0{self.alpha}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 @configclass
@@ -87,6 +92,20 @@ class DiffusionPipelineConfig:
         default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False, with_none=False)
     )
     device: str = "cuda"
+    # Shard the pipeline across every visible device instead of placing it on one. A model whose
+    # components do not fit a single card has no other way to stay resident, and staying resident
+    # is what makes sample collection tractable -- streaming from the host would reload the whole
+    # denoiser on every diffusion step.
+    device_map: str = ""
+    # Which components to load, for pipelines that can load them selectively. Empty loads what
+    # the pipeline loads by default. A quantization run reads cached activations and only ever
+    # touches the denoiser, so naming it alone is the difference between one 62 GiB copy per
+    # rank and one 135 GiB copy per rank.
+    components: list[str] = field(default_factory=list)
+    # Stages of a modular pipeline to leave out. Calibration records the denoiser's input, so
+    # decoding the result is work whose only product is a picture nobody looks at -- and on a
+    # model whose shards already fill the cards, the decode is what runs them out of memory.
+    skip_blocks: list[str] = field(default_factory=list)
     shift_activations: bool = False
     lora: LoRAConfig | None = None
     family: str = field(init=False)
@@ -94,16 +113,14 @@ class DiffusionPipelineConfig:
 
     def __post_init__(self):
         self.family = self.name.split("-")[0]
-
-        if self.name == "flux.1-canny-dev":
-            self.task = "canny-to-image"
-        elif self.name == "flux.1-depth-dev":
-            self.task = "depth-to-image"
-        elif self.name == "flux.1-fill-dev":
-            self.task = "inpainting"
+        self.task = model_plugin_registry.default_task(self.name) or self.task
 
     def build(
-        self, *, dtype: str | torch.dtype | None = None, device: str | torch.device | None = None
+        self,
+        *,
+        dtype: str | torch.dtype | None = None,
+        device: str | torch.device | None = None,
+        apply_patches: bool = True,
     ) -> DiffusionPipeline:
         """Build the diffusion pipeline.
 
@@ -119,11 +136,36 @@ class DiffusionPipelineConfig:
         """
         if dtype is None:
             dtype = self.dtype
+        _factory = self._pipeline_factories.get(self.name)
+        if _factory is not None:
+            if not apply_patches:
+                raise ValueError(f"Pipeline factory {self.name} does not support apply_patches=False")
+            return _factory(
+                name=self.name,
+                path=self.path,
+                dtype=dtype,
+                device=device,
+                shift_activations=self.shift_activations,
+            )
+        plugin = model_plugin_registry.maybe_get(self.name)
+        if plugin is not None:
+            if device is None:
+                device = plugin.build_device(self)
+            return plugin.build_pipeline(
+                self,
+                dtype=dtype,
+                device=device,
+                apply_patches=apply_patches,
+            )
         if device is None:
             device = self.device
-        _factory = self._pipeline_factories.get(self.name, self._default_build)
-        return _factory(
-            name=self.name, path=self.path, dtype=dtype, device=device, shift_activations=self.shift_activations
+        return self._default_build(
+            name=self.name,
+            path=self.path,
+            dtype=dtype,
+            device=device,
+            shift_activations=self.shift_activations,
+            apply_patches=apply_patches,
         )
 
     def extract_text_encoders(
@@ -141,8 +183,13 @@ class DiffusionPipelineConfig:
             `list[tuple[str, PreTrainedModel, PreTrainedTokenizer]]`:
                 The list of text encoder name, model, and tokenizer.
         """
-        _extractor = self._text_extractors.get(self.name, self._default_extract_text_encoders)
-        return _extractor(pipeline, supported)
+        _extractor = self._text_extractors.get(self.name)
+        if _extractor is not None:
+            return _extractor(pipeline, supported)
+        plugin = model_plugin_registry.maybe_get(self.name)
+        if plugin is not None:
+            return plugin.extract_text_encoders(pipeline, supported)
+        return self._default_extract_text_encoders(pipeline, supported)
 
     @classmethod
     def register_pipeline_factory(
@@ -325,46 +372,34 @@ class DiffusionPipelineConfig:
 
     @staticmethod
     def _default_build(
-        name: str, path: str, dtype: str | torch.dtype, device: str | torch.device, shift_activations: bool
+        name: str,
+        path: str,
+        dtype: str | torch.dtype,
+        device: str | torch.device,
+        shift_activations: bool,
+        apply_patches: bool = True,
     ) -> DiffusionPipeline:
         if not path:
             if name == "sdxl":
                 path = "stabilityai/stable-diffusion-xl-base-1.0"
             elif name == "sdxl-turbo":
                 path = "stabilityai/sdxl-turbo"
-            elif name == "pixart-sigma":
-                path = "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
-            elif name == "flux.1-dev":
-                path = "black-forest-labs/FLUX.1-dev"
-            elif name == "flux.1-canny-dev":
-                path = "black-forest-labs/FLUX.1-Canny-dev"
-            elif name == "flux.1-depth-dev":
-                path = "black-forest-labs/FLUX.1-Depth-dev"
-            elif name == "flux.1-fill-dev":
-                path = "black-forest-labs/FLUX.1-Fill-dev"
-            elif name == "flux.1-schnell":
-                path = "black-forest-labs/FLUX.1-schnell"
             else:
                 raise ValueError(f"Path for {name} is not specified.")
-        if name in ["flux.1-canny-dev", "flux.1-depth-dev"]:
-            pipeline = FluxControlPipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name == "flux.1-fill-dev":
-            pipeline = FluxFillPipeline.from_pretrained(path, torch_dtype=dtype)
-        elif name.startswith("sana-"):
-            if dtype == torch.bfloat16:
-                pipeline = SanaPipeline.from_pretrained(path, variant="bf16", torch_dtype=dtype, use_safetensors=True)
-                pipeline.vae.to(dtype)
-                pipeline.text_encoder.to(dtype)
-            else:
-                pipeline = SanaPipeline.from_pretrained(path, torch_dtype=dtype)
-        else:
-            pipeline = AutoPipelineForText2Image.from_pretrained(path, torch_dtype=dtype)
+        pipeline = AutoPipelineForText2Image.from_pretrained(path, torch_dtype=dtype)
+        print(f"[pipeline] moving {name} to {device}", flush=True)
         pipeline = pipeline.to(device)
+        print(f"[pipeline] moved {name} to {device}", flush=True)
         model = pipeline.unet if hasattr(pipeline, "unet") else pipeline.transformer
-        replace_fused_linear_with_concat_linear(model)
-        replace_up_block_conv_with_concat_conv(model)
-        if shift_activations:
-            shift_input_activations(model)
+        if apply_patches:
+            print(f"[pipeline] patch fused linear for {name}", flush=True)
+            replace_fused_linear_with_concat_linear(model)
+            print(f"[pipeline] patch up block conv for {name}", flush=True)
+            replace_up_block_conv_with_concat_conv(model)
+            if shift_activations:
+                print(f"[pipeline] shift activations for {name}", flush=True)
+                shift_input_activations(model)
+        print(f"[pipeline] build complete for {name}", flush=True)
         return pipeline
 
     @staticmethod
@@ -384,7 +419,7 @@ class DiffusionPipelineConfig:
                 The list of text encoder name, model, and tokenizer.
         """
         results: list[tuple[str, PreTrainedModel, PreTrainedTokenizer]] = []
-        for key in vars.__dict__.keys():
+        for key in vars(pipeline):
             if key.startswith("text_encoder"):
                 suffix = key[len("text_encoder") :]
                 encoder, tokenizer = getattr(pipeline, f"text_encoder{suffix}"), getattr(pipeline, f"tokenizer{suffix}")

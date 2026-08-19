@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 
 from ..utils.hooks import BaseInputPackager, IOHook
+from ..utils.hooks.processor import ProcessHook
 from ..utils.math import HadamardMatrix, hardmard_transform, random_hadamard_matrix
 
 __all__ = [
@@ -17,7 +18,167 @@ __all__ = [
     "transform_rms_norm_and_linear",
     "transform_layer_norm_to_rms_norm",
     "transform_norm_and_linear",
+    "BlockHadamard",
+    "BlockHadamardHook",
+    "block_hadamard_matrix",
+    "fold_block_hadamard",
+    "hook_block_hadamard",
+    "settle_input_hook_order",
 ]
+
+
+# region block Hadamard rotation at the quantization boundary
+
+
+def block_hadamard_matrix(
+    group_size: int,
+    signs: torch.Tensor | None = None,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """The ``G x G`` orthogonal matrix ``M`` a block Hadamard rotation applies to every ``G``-wide block.
+
+    Row-vector convention throughout: an input row ``x`` becomes ``x @ M`` and a weight ``W`` of shape
+    ``[out, in]`` becomes ``W @ M`` block by block, so that ``(W M)(x M)^T == W x^T``. ``M`` is the
+    scaled Sylvester Hadamard for a power-of-two ``G`` and the Kronecker construction the rest of the
+    repository already uses otherwise; with ``signs`` it is ``diag(signs) @ H`` -- the input channels
+    are sign-flipped before they are mixed, which is the randomised Hadamard of QuIP.
+
+    Args:
+        group_size (`int`):
+            ``G``, the width of a rotated block.
+        signs (`torch.Tensor` or `None`, *optional*, defaults to `None`):
+            A vector of ``G`` entries in ``{-1, +1}``. `None` is the plain transform.
+        dtype (`torch.dtype`, *optional*, defaults to `torch.float64`):
+            The dtype of the returned matrix.
+        device (`torch.device` or `str`, *optional*, defaults to `"cpu"`):
+            The device of the returned matrix.
+
+    Returns:
+        `torch.Tensor`:
+            The ``[G, G]`` matrix.
+    """
+    matrix = get_rotation_matrix(group_size, random=False, compatible=True)
+    if signs is not None:
+        signs = torch.as_tensor(signs).to(dtype=torch.float64, device=matrix.device).flatten()
+        if signs.numel() != group_size or not bool(((signs == 1) | (signs == -1)).all()):
+            raise ValueError(f"signs must be {group_size} entries in {{-1, +1}}, got {tuple(signs.shape)}")
+        matrix = signs[:, None] * matrix
+    return matrix.to(dtype=dtype, device=device)
+
+
+class BlockHadamard(nn.Module):
+    """``x -> x @ M`` on every ``G``-wide block of the last axis.
+
+    A module rather than a bare tensor so that the hook that owns it is moved with its block:
+    residency finds hook-owned modules and moves them, and finds nothing else. The multiply runs
+    in float32 (or the input's precision, if higher) and is cast back to the input's dtype, which
+    is what a fused kernel doing the rotation in its prologue would produce.
+    """
+
+    def __init__(self, matrix: torch.Tensor):
+        super().__init__()
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+            raise ValueError(f"the rotation must be square, got {tuple(matrix.shape)}")
+        self.register_buffer("matrix", matrix.to(dtype=torch.float32).contiguous(), persistent=False)
+
+    @property
+    def group_size(self) -> int:
+        return int(self.matrix.shape[0])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        group_size = self.group_size
+        if x.shape[-1] % group_size != 0:
+            raise ValueError(f"the last axis ({x.shape[-1]}) is not a multiple of the rotation width {group_size}")
+        shape = x.shape
+        # float32 for the half-precision inputs the model runs in; the input's own precision when
+        # it is higher, so a float64 check of the algebra is not limited by the hook.
+        dtype = torch.promote_types(x.dtype, self.matrix.dtype)
+        y = torch.matmul(x.reshape(-1, group_size).to(dtype=dtype), self.matrix.to(dtype=dtype))
+        return y.to(dtype=x.dtype).view(shape)
+
+
+class BlockHadamardHook(IOHook):
+    """Pre-forward hook applying a `BlockHadamard` to a module's input tensors."""
+
+    def __init__(self, rotation: BlockHadamard, packager: BaseInputPackager | None = None):
+        super().__init__(pre=True, post=False, input_packager=packager, output_packager=None)
+        self.rotation = rotation
+
+    @property
+    def group_size(self) -> int:
+        return self.rotation.group_size
+
+    def pre_forward(
+        self,
+        module: nn.Module,
+        input_args: tuple[torch.Tensor, ...],
+        input_kwargs: dict[str, tp.Any],
+    ) -> tuple[tuple[torch.Tensor, ...], dict[str, tp.Any]]:
+        tensors = self.input_packager.unpack(module, input_args, input_kwargs)
+        for k, x in tensors.items():
+            tensors[k] = self.rotation(x)
+        return self.input_packager.repack(tensors, module, input_args, input_kwargs)
+
+
+def fold_block_hadamard(module: nn.Linear, matrix: torch.Tensor) -> None:
+    """``W <- W M`` block by block, in float64, in place. The weight half of the rotation."""
+    if not isinstance(module, nn.Linear):
+        raise TypeError(f"block Hadamard rotation folds into nn.Linear only, got {type(module).__name__}")
+    group_size = matrix.shape[0]
+    if module.in_features % group_size != 0:
+        raise ValueError(f"in_features {module.in_features} is not a multiple of the rotation width {group_size}")
+    weight = module.weight
+    shape, dtype, device = weight.shape, weight.dtype, weight.device
+    rotated = torch.matmul(
+        weight.data.reshape(-1, group_size).to(dtype=torch.float64),
+        matrix.to(device=device, dtype=torch.float64),
+    )
+    weight.data = rotated.to(dtype=dtype).view(shape)
+
+
+def hook_block_hadamard(
+    module: nn.Module, matrix: torch.Tensor, packager: BaseInputPackager | None = None
+) -> BlockHadamardHook:
+    """``x <- x M`` block by block, at runtime. The input half of the rotation, registered as a pre-hook."""
+    device = module.weight.device if getattr(module, "weight", None) is not None else None
+    hook = BlockHadamardHook(BlockHadamard(matrix.to(device=device)), packager=packager)
+    hook.register(module)
+    return hook
+
+
+def _is_smoother(hook: tp.Any) -> bool:
+    from .smooth import ActivationSmoother  # imported here to keep calib.smooth free of any edge back to this module
+
+    return isinstance(hook, ProcessHook) and isinstance(getattr(hook, "processor", None), ActivationSmoother)
+
+
+def settle_input_hook_order(module: nn.Module) -> None:
+    """Smoothing hook first, block rotation second, everything else after -- whatever order they were installed in.
+
+    Pre-hooks fire in registration order, and this is the one place that order carries meaning:
+    a smoothing scale is per input channel and was searched in the unrotated basis, so it has to
+    divide the input before the rotation mixes the channels; a low-rank branch's ``L1`` was fitted
+    on the rotated input, so its pre-hook has to read it after. Every installer of one of these
+    hooks calls this afterwards, which is what lets the rebuild contract stay "load the weights and
+    apply the runtime halves in any order". The reordering uses the same ``move_to_end`` on the
+    module's pre-hook registry that ``register_forward_pre_hook(prepend=True)`` uses.
+    """
+    registry = module._forward_pre_hooks
+
+    def rank(hook: tp.Any) -> int:
+        if _is_smoother(hook):
+            return 0
+        if isinstance(hook, BlockHadamardHook):
+            return 1
+        return 2
+
+    for handle_id, _ in sorted(registry.items(), key=lambda item: rank(item[1])):
+        registry.move_to_end(handle_id)
+
+
+# endregion
 
 
 # Copied from transformers.models.llama.modeling_llama.LlamaRMSNorm

@@ -173,3 +173,42 @@ runs/
 exps/
 wandb
 wandb/
+
+# Local model assets and generated diffusion artifacts
+/Boogu-Image/
+/datasets/
+/outputs/
+/save_model/
+/badcase*/
+/*.png
+
+# Local debugging leftovers: one-off analysis scripts, their dumps, and job runners
+# pinned to a single checkpoint. Kept on disk, out of the history.
+/scratch_*
+/*.plan.md
+/tools/run_klein_nvfp4_r256.py
+
+# OpenSpec / Claude
+openspec/
+# AGENTS.md is tracked on purpose: it is the entry point an agent reads when it lands in this
+# repository, which makes it project documentation rather than a personal scratch file.
+CLAUDE.md
+# Personal Claude Code settings, but not the skills: those are project knowledge. Git cannot
+# re-include a path underneath an excluded directory, so the contents are excluded rather than
+# the directory itself.
+.claude/*
+!.claude/skills/
+
+# Calibration images
+images/
+
+# Rendered graph views: the ONNX pair per block, the viewer payload and the outline. All are
+# regenerated from the model by `deepcompressor.graph.export` and `tools/diffusion/model_outline.py`,
+# run to megabytes, and go stale the moment the model or the spec moves.
+/configs/graph/*.views/
+/tools/graph_viewer/data/
+/reports/*.outline.md
+!docs/images/
+
+# Plans, audits and measurement notes: working documents, not documentation
+plan/

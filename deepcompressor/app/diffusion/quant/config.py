@@ -14,15 +14,28 @@ from deepcompressor.calib.config import (
     SearchBasedCalibStrategy,
     SmoothTransfomerConfig,
 )
+from deepcompressor.data.dtype import QuantDataType
 from deepcompressor.data.utils.dtype import eval_dtype
 from deepcompressor.quantizer.config import QuantLowRankConfig
 from deepcompressor.utils.common import num2str
 
 from ..cache.config import DiffusionQuantCacheConfig
 from ..dataset.calib import DiffusionCalibCacheLoaderConfig
+from .layers import LayerQuantOverride, expand_layer_overrides
 from .quantizer.config import DiffusionModuleQuantizerConfig
 
 __all__ = ["DiffusionQuantConfig"]
+
+
+def _looks_like_nvfp4(quantizer) -> bool:
+    """A 4-bit float element under an FP8 e4m3 block scale, whatever the recipe calls it."""
+    dtype = getattr(quantizer, "quant_dtype", None)
+    if not isinstance(dtype, QuantDataType) or not dtype.is_float_point or dtype.total_bits != 4:
+        return False
+    for scale_dtype in getattr(quantizer, "scale_dtypes", ()) or ():
+        if isinstance(scale_dtype, QuantDataType) and scale_dtype.exponent_bits == 4 and scale_dtype.mantissa_bits == 3:
+            return True
+    return False
 
 
 @configclass
@@ -48,10 +61,20 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
     calib: DiffusionCalibCacheLoaderConfig
     rotation: QuantRotationConfig | None = None
     smooth: SmoothTransfomerConfig | None = None
+    layers: list[LayerQuantOverride] = field(default_factory=list)
+    format: str = ""
+    recipe: str = ""
+    preset: str = ""
     develop_dtype: torch.dtype = field(default_factory=lambda s=torch.float32: eval_dtype(s, with_quant_dtype=False))
 
     def __post_init__(self) -> None:  # noqa: C901
         super().__post_init__()
+        self.layers = [
+            rule if isinstance(rule, LayerQuantOverride) else LayerQuantOverride(**rule)
+            for rule in self.layers
+        ]
+        self._apply_recipe()
+        self.propagate_calib_settings()
         if self.rotation is not None and not self.rotation.transforms:
             self.rotation = None
         if self.smooth is not None:
@@ -76,6 +99,82 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 assert self.opts.smallest_group_shape[0] == -1, "static quantization requires batch group size to be -1"
         self.organize()
         self.unsigned_ipts = self.ipts.for_unsigned()
+        self._check_rotation()
+
+    def _check_rotation(self) -> None:
+        """Refuse the block Hadamard rotation where it is known not to help.
+
+        Measured (``docs/rotation_stage.md`` section 2): under NVFP4 -- a per-16 FP8 block scale -- the
+        rotation makes both the weight and the activation slightly worse in every configuration,
+        while it helps INT4 and MXFP4 substantially. Accepting it silently would cost accuracy and
+        an online transform for nothing, so it is an error rather than a warning.
+        """
+        if not (self.enabled_wgts and self.wgts.enabled_rotation):
+            return
+        if self.format == "nvfp4":
+            raise ValueError("quant.wgts.rotation is refused for the nvfp4 format: it measures worse there")
+        for side, quantizer in (("wgts", self.wgts), ("ipts", self.ipts)):
+            if quantizer is not None and _looks_like_nvfp4(quantizer):
+                raise ValueError(
+                    f"quant.wgts.rotation is refused when quant.{side} quantizes to a 4-bit float with an "
+                    "FP8 e4m3 block scale (NVFP4): it measures worse there"
+                )
+
+    def _apply_recipe(self) -> None:
+        if self.format and self.format not in ("int4", "nvfp4", "mxfp4"):
+            raise ValueError(f"Unknown quantization format: {self.format}")
+        if self.preset and self.preset not in ("accurate", "fast"):
+            raise ValueError(f"Unknown quantization preset: {self.preset}")
+        if not self.recipe:
+            return
+        if self.recipe not in ("w4a4-svd-gptq", "w4a4-gptq", "w4a16-gptq", "bf16"):
+            raise ValueError(f"Unknown quantization recipe: {self.recipe}")
+        if self.recipe == "w4a4-gptq":
+            self.wgts.low_rank = None
+        elif self.recipe == "w4a16-gptq":
+            self.wgts.low_rank = None
+            self.ipts.dtype = None
+            self.ipts.static = False
+            self.ipts.calib_range = None
+            self.smooth = None
+        elif self.recipe == "bf16":
+            self.wgts.dtype = None
+            self.wgts.kernel_gptq = None
+            self.wgts.low_rank = None
+            self.wgts.calib_range = None
+            self.wgts.skips.clear()
+            self.ipts.dtype = None
+            self.ipts.static = False
+            self.ipts.calib_range = None
+            self.ipts.skips.clear()
+            self.opts.dtype = None
+            self.opts.static = False
+            self.opts.calib_range = None
+            self.opts.skips.clear()
+            self.extra_wgts = None
+            self.smooth = None
+        if self.recipe.endswith("gptq") and self.wgts.kernel_gptq is None:
+            raise ValueError(f"Recipe {self.recipe} requires a GPTQ configuration")
+
+    def propagate_calib_settings(self) -> None:
+        """Fill unset search limits from the single calibration dataset declaration."""
+        targets = [
+            self.wgts.calib_range,
+            self.wgts.low_rank,
+            self.ipts.calib_range,
+            self.opts.calib_range,
+        ]
+        if self.smooth is not None:
+            targets.extend((self.smooth.proj, self.smooth.attn))
+        for target in targets:
+            if target is None:
+                continue
+            if target.sample_batch_size < 0:
+                target.sample_batch_size = self.calib.batch_size
+            for field_name in ("element_batch_size", "element_size", "sample_size"):
+                inherited = getattr(self.calib, field_name)
+                if inherited >= 0 and getattr(target, field_name) < 0:
+                    setattr(target, field_name, inherited)
 
     @property
     def enabled_rotation(self) -> bool:
@@ -138,6 +237,12 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
         if self.enabled_smooth:
             quant_names.extend(self.smooth.generate_dirnames(prefix="smooth"))
             smooth_dirpath = os.path.join("smooth", *quant_names)
+        # After smoothing on purpose: the smoothing scales are searched in the unrotated basis and
+        # do not depend on the rotation, so ``smooth.pt`` stays shared; everything after it does.
+        rotate_dirpath = ""
+        if self.enabled_wgts and self.wgts.enabled_rotation:
+            quant_names.extend(self.wgts.rotation.generate_dirnames(prefix="w.rot"))
+            rotate_dirpath = os.path.join("rotate", *quant_names)
         branch_dirpath = ""
         if self.enabled_wgts and self.wgts.enabled_low_rank:
             quant_names.extend(self.wgts.low_rank.generate_dirnames(prefix="lowrank"))
@@ -156,7 +261,7 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 quant_names.extend(self.opts.calib_range.generate_dirnames(prefix="y.range"))
             acts_dirpath = os.path.join("acts", *quant_names)
         cache_dirpath = DiffusionQuantCacheConfig(
-            smooth=smooth_dirpath, branch=branch_dirpath, wgts=wgts_dirpath, acts=acts_dirpath
+            smooth=smooth_dirpath, rotate=rotate_dirpath, branch=branch_dirpath, wgts=wgts_dirpath, acts=acts_dirpath
         ).simplify(type(self)._key_map)
         cache_dirpath = cache_dirpath.add_parent_dirs(*self.calib.generate_dirnames())
         cache_dirpath = cache_dirpath.add_parent_dirs(root, "diffusion", "cache", "quant")
@@ -427,6 +532,30 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
             dict[str, bool]: The organized flags.
         """
         key_map = type(self)._key_map
+        # The ordered role table decides every skip list, always and on its own. It is not gated on
+        # a configuration opting in, because then whether a layer is quantized would depend on
+        # whether some unrelated rule happens to be present; and it replaces rather than extends the
+        # lists a configuration file wrote, so that the table is the one place to read. A
+        # configuration says what it wants differently by adding a `layers` rule, not by listing
+        # keys a second time.
+        body_tier = "w4a16" if self.recipe == "w4a16-gptq" else "w4a4"
+        decisions = expand_layer_overrides(key_map, self.layers, body_tier=body_tier)
+
+        def disabled(field: str) -> list[str]:
+            return sorted(key for key, decision in decisions.items() if not getattr(decision, field))
+
+        if self.wgts is not None:
+            self.wgts.skips = disabled("wgts")
+            if self.wgts.low_rank is not None:
+                self.wgts.low_rank.skips = disabled("svd")
+            if self.wgts.kernel_gptq is not None:
+                self.wgts.kernel_gptq.skips = disabled("gptq")
+        if self.ipts is not None:
+            self.ipts.skips = disabled("ipts")
+        if self.opts is not None and self.enabled_opts:
+            self.opts.skips = disabled("opts")
+        if self.smooth is not None and self.smooth.proj is not None:
+            self.smooth.proj.skips = disabled("smooth")
         wgts_skip_set, ipts_skip_set, opts_skip_set = set(), set(), set()
         if self.wgts is not None:
             wgts_skips = []
@@ -449,6 +578,19 @@ class DiffusionQuantConfig(DiffusionModuleQuantizerConfig):
                 for skip in self.wgts.calib_range.skips:
                     wgts_calib_range_skips.extend(list(key_map[skip]))
                 self.wgts.calib_range.skips = sorted(set(wgts_calib_range_skips) - wgts_skip_set)
+            if self.wgts.rotation is not None:
+                # Like the extra-weight includes: a role ("ffn_down_proj") expands to the concrete
+                # keys every family spells it with ("down_ffn_down_proj" on a UNet), so one recipe
+                # names the same modules on every model.
+                rotation_includes: set[str] = set()
+                for include in self.wgts.rotation.includes:
+                    if include not in key_map:
+                        raise KeyError(
+                            f"quant.wgts.rotation includes {include!r}, which is neither a layer role nor a "
+                            "quantization key of any supported model"
+                        )
+                    rotation_includes.update(key_map[include])
+                self.wgts.rotation.includes = sorted(rotation_includes)
             if self.extra_wgts is not None:
                 extra_includes = []
                 for include in self.extra_wgts.includes:

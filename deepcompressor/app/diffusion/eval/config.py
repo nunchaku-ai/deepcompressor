@@ -95,17 +95,45 @@ class DiffusionEvalConfig:
     ref_root: str = ""
     gt_stats_root: str = ""
     control_root: str | None = None
-
+    negative_prompt : str = ""
+    txt_seq_lens : int | None = None
+    num_frames: int = 81  # For I2V generation
+    image_path: str | None = None  # For I2V input image
+    transformer_stage: str | None = None  # For Wan I2V two-stage quantization ("high_noise" or "low_noise")
     chunk_start: int = 0
     chunk_step: int = 1
     chunk_only: bool = False
 
     def __post_init__(self):
         assert self.protocol
-        self.protocol = self.protocol.lower().format(num_steps=self.num_steps, guidance_scale=self.guidance_scale)
+        self._protocol_template = self.protocol.lower()
+        self.protocol = self._protocol_template.format(
+            num_steps=self.num_steps, guidance_scale=self.guidance_scale
+        )
         assert 0 <= self.chunk_start < self.chunk_step
         if self.chunk_start == 0 and self.chunk_step == 1:
             self.chunk_only = False
+
+    def update_sampling(
+        self,
+        *,
+        num_steps: int | None = None,
+        guidance_scale: float | None = None,
+    ) -> None:
+        """Update collection sampling parameters and refresh their dataset identity."""
+        if num_steps is not None and num_steps != self.num_steps:
+            if "{num_steps}" not in self._protocol_template:
+                raise ValueError("Protocol must contain {num_steps} when collection steps are overridden")
+            self.num_steps = num_steps
+        if guidance_scale is not None and guidance_scale != self.guidance_scale:
+            if "{guidance_scale}" not in self._protocol_template:
+                raise ValueError(
+                    "Protocol must contain {guidance_scale} when collection guidance is overridden"
+                )
+            self.guidance_scale = guidance_scale
+        self.protocol = self._protocol_template.format(
+            num_steps=self.num_steps, guidance_scale=self.guidance_scale
+        )
 
     def get_pipeline_kwargs(self) -> dict[str, tp.Any]:
         kwargs = {}
@@ -119,6 +147,8 @@ class DiffusionEvalConfig:
             kwargs["num_inference_steps"] = self.num_steps
         if self.guidance_scale is not None:
             kwargs["guidance_scale"] = self.guidance_scale
+        if self.num_frames is not None:
+            kwargs["num_frames"] = self.num_frames
         return kwargs
 
     def _generate(
@@ -133,7 +163,13 @@ class DiffusionEvalConfig:
         control_root: str | None = None,
     ) -> None:
         if self.num_gpus > 1:
-            pipeline = pipeline.to(rank)
+            if getattr(pipeline, "_offload_device", None) is not None:
+                # `enable_sequential_cpu_offload` pinned the modules to their offload device;
+                # `.to(rank)` on such a pipeline raises inside diffusers.
+                if rank == 0:
+                    logger.warning("  sequential CPU offload is active; generation stays on its offload device")
+            else:
+                pipeline = pipeline.to(rank)
         if rank == 0:
             logger.info(
                 f"  {dataset.config_name} has {len(dataset)} samples "

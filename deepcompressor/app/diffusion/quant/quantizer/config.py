@@ -14,10 +14,59 @@ from deepcompressor.utils.config import EnableConfig, IncludeBasedConfig, SkipBa
 
 __all__ = [
     "DiffusionQuantizerConfig",
+    "DiffusionWeightRotationConfig",
     "DiffusionWeightQuantizerConfig",
     "DiffusionActivationQuantizerConfig",
     "DiffusionModuleQuantizerConfig",
 ]
+
+
+@configclass
+@dataclass
+class DiffusionWeightRotationConfig(IncludeBasedConfig):
+    """Block Hadamard rotation at the quantization boundary of the included weights.
+
+    Every ``group_size``-wide block of a target's input channels is rotated by the same
+    Hadamard: the weight is folded (``W <- W M``) once, before any weight pass reads it, and the
+    input is rotated (``x <- x M``) by a pre-hook that sits after the smoothing hook and before
+    the low-rank branch. The scale search, the branch and GPTQ then all work in the rotated
+    basis, and the Hessian GPTQ builds from the cached inputs is already ``M^T H M``.
+
+    Args:
+        includes (`list[str]`, *optional*, defaults to `[]`):
+            The keys of the modules to rotate. Members of a group that reads one input tensor
+            must all be included or all be left out.
+        group_size (`int`, *optional*, defaults to `64`):
+            The width of a rotated block; the target's ``in_features`` must be a multiple.
+        random (`bool`, *optional*, defaults to `False`):
+            Whether to sign-flip the input channels of every block before mixing them. The
+            signs are drawn per module from `seed`, and the drawn vector -- not the seed -- is
+            what the rotation record keeps.
+        seed (`int`, *optional*, defaults to `0`):
+            The seed the sign vectors are drawn from when `random` is set.
+    """
+
+    group_size: int = 64
+    random: bool = False
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.group_size <= 0:
+            raise ValueError(f"the rotation group size must be positive, got {self.group_size}")
+
+    def generate_dirnames(self, *, prefix: str = "", **kwargs) -> list[str]:
+        """The path components the rotation contributes to a cache directory: the width, then the
+        included keys in the ``include.[...]`` form the cache-path simplifier abbreviates."""
+        if not self.is_enabled():
+            return []
+        name = f"g{self.group_size}"
+        if self.random:
+            name += f".rnd{self.seed}"
+        names = [name, "include.[{}]".format("+".join(self.includes))]
+        if prefix:
+            names = [f"{prefix}.{name}" for name in names]
+        return names
 
 
 @configclass
@@ -34,10 +83,12 @@ class DiffusionGPTQConfig(SkipBasedConfig, QuantGptqConfig):
             The number of tries for the inverse.
         hessian_block_size (`int`, *optional*, defaults to `-1`):
             The block size when calculing the Hessian.
+        task_parallel (`bool`, *optional*, defaults to `False`):
+            Whether to spread the key modules of a block over the available ranks.
         skips: list[str] = field(default_factory=list)
     """
 
-    pass
+    task_parallel: bool = False
 
 
 @configclass
@@ -168,9 +219,28 @@ class DiffusionWeightQuantizerConfig(SkipBasedDiffusionQuantizerConfig):
             The quantization low-rank branch calibration configuration.
         calib_range (`DynamicRangeCalibConfig` or `None`, *optional*, defaults to `None`):
             The quantizatizer dynamic range calibration configuration.
+        rotation (`DiffusionWeightRotationConfig` or `None`, *optional*, defaults to `None`):
+            The block Hadamard rotation applied at the quantization boundary of the included
+            weights, before any weight pass runs. Distinct from the model-wide ``quant.rotation``
+            stage, which rotates whole hidden dimensions before smoothing.
     """
 
     static: bool = field(init=False, default=True)
+    scale_sweep: bool = False
+    scale_sweep_imatrix: bool = False
+    rotation: DiffusionWeightRotationConfig | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.quant_dtype is None:
+            self.rotation = None
+        if self.rotation is not None and not self.rotation.is_enabled():
+            self.rotation = None
+
+    @property
+    def enabled_rotation(self) -> bool:
+        """Whether the block Hadamard rotation is enabled for any weight."""
+        return self.rotation is not None and self.rotation.is_enabled()
 
     @property
     def needs_calib_data(self) -> bool:
@@ -283,6 +353,9 @@ class DiffusionExtraWeightQuantizerConfig(IncludeBasedConfig, DiffusionQuantizer
         calib_range (`DynamicRangeCalibConfig` or `None`, *optional*, defaults to `None`):
             The quantizatizer dynamic range calibration configuration.
     """
+
+    scale_sweep: bool = False
+    scale_sweep_imatrix: bool = False
 
     static: bool = field(init=False, default=True)
     kernel_gptq: DiffusionGPTQConfig | None = field(init=False, default=None)

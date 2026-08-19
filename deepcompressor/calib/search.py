@@ -2,6 +2,7 @@
 """Search-based uantization calibrator module."""
 
 import gc
+import os
 import typing as tp
 from abc import ABC, abstractmethod
 from dataclasses import _MISSING_TYPE, MISSING
@@ -186,6 +187,50 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         self._state_dict: list[tuple[nn.Parameter, torch.Tensor]] = []
         self._hooks: list[Hook | torch.utils.hooks.RemovableHandle] = []
 
+    def plan_parallelism(self, num_eval_batches: int) -> None:
+        """Settle how this calibration divides over the ranks, before any of it runs.
+
+        Called once per calibration, after the arguments are parsed and so after the batch
+        count is known, and before anything reads ``population_size``. A calibrator that
+        does not run distributed leaves this alone.
+
+        Args:
+            num_eval_batches (`int`):
+                The number of cached activation batches the error is summed over, or 0 when
+                the objective has no sample axis.
+        """
+        pass
+
+    def local_sample_ids(self, num_samples: int) -> list[int]:
+        """Which of the cached activation batches this process evaluates.
+
+        Args:
+            num_samples (`int`):
+                The number of batches.
+
+        Returns:
+            `list[int]`:
+                The batch indices, all of them unless the ranks divide the sample axis.
+        """
+        return list(range(num_samples))
+
+    def reduce_error(self, error: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Complete a partial error with the shares the other ranks computed.
+
+        The error is a sum over batches, so a rank that evaluated a subset holds a term of
+        it; adding the terms up reproduces the serial value exactly. Identity unless the
+        ranks divide the sample axis.
+
+        Args:
+            error (`list[torch.Tensor]`):
+                This process's share of the error.
+
+        Returns:
+            `list[torch.Tensor]`:
+                The whole error.
+        """
+        return error
+
     def is_done(self) -> bool:
         """Check if the calibration is done."""
         return self.iter >= self.num_iters
@@ -266,20 +311,23 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             assert self.objective == SearchBasedCalibObjective.TensorError
             batch_size = -1
             calib_size = -1
-        prev_size = len(ipts.front().data)
-        parsed_ipts = TensorsCache(
-            {
-                key: ipt.repartition(
-                    max_batch_size=batch_size,
-                    max_size=calib_size,
-                    standardize=self.objective == SearchBasedCalibObjective.ProductsError,
-                    reshape=self.tensor_type == TensorType.Weights,
-                )
-                for key, ipt in ipts.items()
-            }
-        )
-        curr_size = len(parsed_ipts.front().data)
-        assert all(len(ipt.data) == curr_size for ipt in parsed_ipts.values())
+        non_empty_ipts = {key: ipt for key, ipt in ipts.items() if len(ipt.data) > 0}
+        assert len(non_empty_ipts) > 0, "All input caches are empty, no data to parse."
+        prev_size = len(next(iter(non_empty_ipts.values())).data)
+        parsed_non_empty = {
+            key: ipt.repartition(
+                max_batch_size=batch_size,
+                max_size=calib_size,
+                standardize=self.objective == SearchBasedCalibObjective.ProductsError,
+                reshape=self.tensor_type == TensorType.Weights,
+                samplewise=self.objective == SearchBasedCalibObjective.OutputsError,
+            )
+            for key, ipt in non_empty_ipts.items()
+        }
+        empty_ipts = {key: ipt for key, ipt in ipts.items() if len(ipt.data) == 0}
+        parsed_ipts = ipts.derive({**parsed_non_empty, **empty_ipts})
+        curr_size = len(next(iter(parsed_non_empty.values())).data)
+        assert all(len(ipt.data) == curr_size for ipt in parsed_non_empty.values())
         if set_device and prev_size != curr_size:
             self.opts_device = self.config.outputs_device
         return parsed_ipts
@@ -484,6 +532,73 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             hook.remove()
         self._hooks.clear()
 
+    def _set_hooks_activated(self, activated: bool) -> list[tuple[Hook, bool]]:
+        states: list[tuple[Hook, bool]] = []
+        for hook in self._hooks:
+            if isinstance(hook, Hook):
+                states.append((hook, hook.activated))
+                if activated:
+                    hook.activate()
+                else:
+                    hook.deactivate()
+        return states
+
+    @staticmethod
+    def _restore_hooks_activated(states: list[tuple[Hook, bool]]) -> None:
+        for hook, activated in states:
+            if activated:
+                hook.activate()
+            else:
+                hook.deactivate()
+
+    @staticmethod
+    def _eval_module_output(eval_module: nn.Module, ipt: tp.Any) -> torch.Tensor:
+        output = eval_module(*ipt.args, **ipt.kwargs)
+        output = output[0] if not isinstance(output, torch.Tensor) else output
+        assert isinstance(output, torch.Tensor), "eval_mod should return a tensor"
+        return output
+
+    #: How much a search may spend on holding reference outputs before it recomputes them instead.
+    REFERENCE_BUDGET_BYTES = int(os.environ.get("DEEPCOMPRESSOR_REFERENCE_BUDGET_GIB", "4") or 4) * 2**30
+
+    def _reference_set_exceeds_budget(self, reference: torch.Tensor, num_samples: int) -> bool:
+        """Whether keeping one of these per sample would cost more than recomputing them.
+
+        Measured from the first reference the search computes anyway, so deciding costs nothing.
+        The alternative is one recomputation per candidate per sample -- the same tensor for more
+        arithmetic -- which is worth it only when the memory is genuinely large. A stage whose
+        outputs are small keeps them and pays neither.
+        """
+        if self.REFERENCE_BUDGET_BYTES <= 0 or num_samples <= 1:
+            return False
+        total = reference.numel() * reference.element_size() * num_samples
+        if total <= self.REFERENCE_BUDGET_BYTES:
+            return False
+        self.logger.debug(
+            "+ streaming reference outputs: %d x %.1f MiB would be %.1f GiB",
+            num_samples,
+            reference.numel() * reference.element_size() / 2**20,
+            total / 2**30,
+        )
+        return True
+
+    def _eval_stream_ref_output(
+        self,
+        eval_module: nn.Module,
+        ipt: tp.Any,
+        orig_wgts: list[tuple[nn.Parameter, torch.Tensor]],
+    ) -> torch.Tensor:
+        hook_states = self._set_hooks_activated(False)
+        param_states = [(p, p.data) for p, _ in orig_wgts]
+        try:
+            for p, w in orig_wgts:
+                p.data = w
+            return self._eval_module_output(eval_module, ipt)
+        finally:
+            for p, w in param_states:
+                p.data = w
+            self._restore_hooks_activated(hook_states)
+
     def _process_wgts_centric_mod(
         self, wgts: list[nn.Parameter], mods: list[nn.Module], update_state_dict: bool = True, **kwargs
     ) -> None:
@@ -630,6 +745,13 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         )
         eval_kwargs = eval_kwargs or {}
         self.logger.debug(f"+ finished parsing calibration arguments, ram usage: {psutil.virtual_memory().percent}")
+        # Only the outputs-error objective evaluates one cached batch at a time, so it is the only
+        # one with a sample axis for the ranks to divide.
+        self.plan_parallelism(
+            len(eval_inputs.front().data)
+            if self.objective == SearchBasedCalibObjective.OutputsError and eval_inputs is not None
+            else 0
+        )
         self.reset(
             x_wgts=x_wgts,
             y_wgts=y_wgts,
@@ -687,6 +809,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
         **kwargs,
     ) -> tp.Any:
         # region Step 1: Calculate the baseline
+        stream_ref = bool(kwargs.get("stream_ref", False))
         if self.objective == SearchBasedCalibObjective.TensorError:
             if orig_wgts is None:
                 orig_wgts = [(None, w.detach().data) for w in wgts]
@@ -711,7 +834,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             if orig_ipts is None:
                 orig_ipts = ipts
             same_ipts = orig_ipts is ipts
-            orig_ipts = TensorsCache(
+            orig_ipts = orig_ipts.derive(
                 {
                     key: TensorCache(
                         [_reshape_x(x, view_shape=w_view_shapes[0], fn=ipt.reshape) for x in ipt.data],
@@ -733,7 +856,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 if same_ipts:
                     ipts = orig_ipts
                 else:
-                    ipts = TensorsCache(
+                    ipts = ipts.derive(
                         {
                             key: TensorCache(
                                 [_reshape_x(x, view_shape=w_view_shapes[0], fn=ipt.reshape) for x in ipt.data],
@@ -745,24 +868,50 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
             del orig_wgts, orig_ipts, same_ipts
         elif self.objective == SearchBasedCalibObjective.OutputsError:
             w_view_shapes, _state_dict = [], []
-            if orig_wgts is not None:
-                _state_dict = [(p, p.data) for p, _ in orig_wgts]
-                for p, w in orig_wgts:
-                    p.data = w.to(device=p.data.device)
+            assert eval_module is not None, "eval_module should not be None for OutputsError"
             if orig_ipts is None:
                 orig_ipts = ipts
             assert isinstance(orig_ipts, TensorsCache), "orig_ipts should not be None for OutputsError"
-            orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_ipts.front().data)):
-                ipt = orig_ipts.extract(i, eval_kwargs)
-                y = eval_module(*ipt.args, **ipt.kwargs)
-                y = y[0] if not isinstance(y, torch.Tensor) else y
-                assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
-                del ipt, y
-            for p, s in _state_dict:
-                p.data = s
-            del orig_wgts, orig_ipts, _state_dict
+            num_eval_samples = len(orig_ipts.front().data)
+            stream_ref = stream_ref and orig_ipts is not None
+            if stream_ref:
+                orig_opts = None
+                if orig_wgts is None:
+                    orig_wgts = [(p, p.data) for p in wgts]
+                else:
+                    orig_wgts = [(p, w.to(device=p.data.device, non_blocking=True)) for p, w in orig_wgts]
+                self.logger.debug("+ enabled streaming reference outputs for weight OutputsError")
+            elif orig_wgts is not None:
+                _state_dict = [(p, p.data) for p, _ in orig_wgts]
+                for p, w in orig_wgts:
+                    p.data = w.to(device=p.data.device)
+            if not stream_ref:
+                orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
+                for i in self.local_sample_ids(num_eval_samples):
+                    ipt = orig_ipts.extract(i, eval_kwargs)
+                    y = self._eval_module_output(eval_module, ipt)
+                    # The first reference says how big the whole set would be. Deciding here rather
+                    # than from a forward of its own is what keeps the cost of the decision at zero:
+                    # this reference had to be computed either way.
+                    if not orig_opts and self._reference_set_exceeds_budget(y, num_eval_samples):
+                        stream_ref = True
+                        del ipt, y
+                        break
+                    orig_opts[(i,)] = y.to(device=self.opts_device or y.device, non_blocking=True)
+                    del ipt, y
+                for p, s in _state_dict:
+                    p.data = s
+                if stream_ref:
+                    # Give up on keeping them and recompute instead. The weights are back to what
+                    # the search is measuring; orig_wgts still holds the originals, which is what
+                    # the streaming reference swaps in.
+                    orig_opts = None
+                    if orig_wgts is None:
+                        orig_wgts = [(p, p.data) for p in wgts]
+                    else:
+                        orig_wgts = [(p, w.to(device=p.data.device, non_blocking=True)) for p, w in orig_wgts]
+                else:
+                    del orig_wgts, orig_ipts, _state_dict
         else:
             raise ValueError(f"Unknown objective {self.objective}")
         gc.collect()
@@ -802,12 +951,12 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                             y = y.view(*y.shape[:-2], y.shape[-2] * y.shape[-1])
                             y = y.sub_(orig_opts[(i, s, j)].to(device=w.device, non_blocking=True))
                             if self.granularity == SearchBasedCalibGranularity.Group:
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum(dim=-1)
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum(dim=-1)
                             elif self.granularity == SearchBasedCalibGranularity.ChannelGroup:
                                 y = y.view(y.shape[0], y.shape[1], -1)
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum(dim=(0, 2))
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum(dim=(0, 2))
                             elif self.granularity == SearchBasedCalibGranularity.Layer:
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum().view(-1)
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum().view(-1)
                             else:
                                 raise ValueError(f"Unknown granularity {self.granularity}")
                             if e[j] is None:
@@ -816,24 +965,31 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                                 e[j].add_(y)
             elif self.objective == SearchBasedCalibObjective.OutputsError:
                 self._process_wgts_centric_mod(wgts=wgts, mods=mods, **kwargs)
-                e = [None]
-                for i in range(len(ipts.front().data)):
-                    ipt = ipts.extract(i, eval_kwargs)
-                    y = eval_module(*ipt.args, **ipt.kwargs)
-                    y = y[0] if not isinstance(y, torch.Tensor) else y
-                    assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                    y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
-                    y = y.pow_(self.config.degree).sum().view(-1)
-                    if e[0] is None:
-                        e[0] = y
-                    else:
-                        e[0].add_(y)
-                    del ipt, y
-                self._recover_mod()
+                try:
+                    e = [None]
+                    for i in self.local_sample_ids(len(ipts.front().data)):
+                        ipt = ipts.extract(i, eval_kwargs)
+                        y = self._eval_module_output(eval_module, ipt)
+                        if stream_ref:
+                            ref_ipt = orig_ipts.extract(i, eval_kwargs)
+                            ref = self._eval_stream_ref_output(eval_module, ref_ipt, orig_wgts)
+                        else:
+                            ref = orig_opts[(i,)].to(device=y.device, non_blocking=True)
+                        y = (y - ref).to(self.develop_dtype)
+                        y = y.abs_().pow_(self.config.degree).sum().view(-1)
+                        if e[0] is None:
+                            e[0] = y
+                        else:
+                            e[0].add_(y)
+                        del ipt, ref, y
+                        if stream_ref:
+                            del ref_ipt
+                finally:
+                    self._recover_mod()
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()
 
     def _calibrate_ipts(  # noqa: C901
@@ -906,7 +1062,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 for p, w in orig_wgts:
                     p.data = w.to(device=p.data.device)
             orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_ipts.front().data)):
+            for i in self.local_sample_ids(len(orig_ipts.front().data)):
                 ipt = orig_ipts.extract(i, eval_kwargs)
                 y = eval_module(*ipt.args, **ipt.kwargs)
                 y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -959,12 +1115,12 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                             y = y.view(*y.shape[:-2], y.shape[-2] * y.shape[-1])
                             y = y.sub_(orig_opts[(i, s, j)].to(device=w.device, non_blocking=True))
                             if self.granularity == SearchBasedCalibGranularity.Group:
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum(dim=-1)
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum(dim=-1)
                             elif self.granularity == SearchBasedCalibGranularity.ChannelGroup:
                                 y = y.view(y.shape[0], y.shape[1], -1)
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum(dim=(0, 2))
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum(dim=(0, 2))
                             elif self.granularity == SearchBasedCalibGranularity.Layer:
-                                y = y.to(self.develop_dtype).pow_(self.config.degree).sum().view(-1)
+                                y = y.to(self.develop_dtype).abs_().pow_(self.config.degree).sum().view(-1)
                             else:
                                 raise ValueError(f"Unknown granularity {self.granularity}")
                             if e[s] is None:
@@ -973,24 +1129,26 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                                 e[s].add_(y)
             elif self.objective == SearchBasedCalibObjective.OutputsError:
                 self._process_ipts_centric_mod(wgts=wgts, mods=mods, **kwargs)
-                e = [None]
-                for i in range(len(ipts.front().data)):
-                    ipt = ipts.extract(i, eval_kwargs)
-                    y = eval_module(*ipt.args, **ipt.kwargs)
-                    y = y[0] if not isinstance(y, torch.Tensor) else y
-                    assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                    y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
-                    y = y.pow_(self.config.degree).sum().view(-1)
-                    if e[0] is None:
-                        e[0] = y
-                    else:
-                        e[0].add_(y)
-                    del ipt, y
-                self._recover_mod()
+                try:
+                    e = [None]
+                    for i in self.local_sample_ids(len(ipts.front().data)):
+                        ipt = ipts.extract(i, eval_kwargs)
+                        y = eval_module(*ipt.args, **ipt.kwargs)
+                        y = y[0] if not isinstance(y, torch.Tensor) else y
+                        assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
+                        y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
+                        y = y.abs_().pow_(self.config.degree).sum().view(-1)
+                        if e[0] is None:
+                            e[0] = y
+                        else:
+                            e[0].add_(y)
+                        del ipt, y
+                finally:
+                    self._recover_mod()
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()
 
     def _calibrate_opts(  # noqa: C901
@@ -1028,7 +1186,7 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                 for p, w in orig_y_wgts:
                     p.data = w.to(device=p.data.device)
             orig_opts: dict[tuple[int, ...], torch.Tensor] = {}
-            for i in range(len(orig_eval_inputs.front().data)):
+            for i in self.local_sample_ids(len(orig_eval_inputs.front().data)):
                 ipt = orig_eval_inputs.extract(i, eval_kwargs)
                 y = eval_module(*ipt.args, **ipt.kwargs)
                 y = y[0] if not isinstance(y, torch.Tensor) else y
@@ -1057,22 +1215,24 @@ class SearchBasedCalibrator(ABC, tp.Generic[_CONFIG, _CANDIDATE]):
                     y_mods=y_mods,
                     **kwargs,
                 )
-                e = [None]
-                for i in range(len(eval_inputs.front().data)):
-                    ipt = eval_inputs.extract(i, eval_kwargs)
-                    y = eval_module(*ipt.args, **ipt.kwargs)
-                    y = y[0] if not isinstance(y, torch.Tensor) else y
-                    assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
-                    y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
-                    y = y.pow_(self.config.degree).sum().view(-1)
-                    if e[0] is None:
-                        e[0] = y
-                    else:
-                        e[0].add_(y)
-                    del ipt, y
-                self._recover_mod()
+                try:
+                    e = [None]
+                    for i in self.local_sample_ids(len(eval_inputs.front().data)):
+                        ipt = eval_inputs.extract(i, eval_kwargs)
+                        y = eval_module(*ipt.args, **ipt.kwargs)
+                        y = y[0] if not isinstance(y, torch.Tensor) else y
+                        assert isinstance(y, torch.Tensor), "eval_mod should return a tensor"
+                        y = (y - orig_opts[(i,)].to(device=y.device, non_blocking=True)).to(self.develop_dtype)
+                        y = y.abs_().pow_(self.config.degree).sum().view(-1)
+                        if e[0] is None:
+                            e[0] = y
+                        else:
+                            e[0].add_(y)
+                        del ipt, y
+                finally:
+                    self._recover_mod()
             else:
                 raise ValueError(f"Unknown objective {self.objective}")
             # endregion
-            self.tell(e)
+            self.tell(self.reduce_error(e))
         return self.get_best()

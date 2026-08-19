@@ -1,0 +1,16 @@
+# A/B probe, side B: identical except the weights live in the on-disk store.
+save_model: runs/probe/ws-ab/on-model
+skip_gen: true
+skip_eval: true
+quant:
+  calib:
+    num_samples: 8
+    batch_size: 8
+    sample_sharding: false
+    num_workers: 0
+    offload_layers: true
+    # Point at the directory holding the model's .safetensors shards, e.g. the HF snapshot's
+    # transformer/ directory.
+    weight_store_checkpoint: /path/to/FLUX.2-klein-base-4B/transformer
+    weight_store_scratch: runs/probe/ws-ab/scratch
+graph_spec: reports/flux2-klein.graph.regen.yaml
